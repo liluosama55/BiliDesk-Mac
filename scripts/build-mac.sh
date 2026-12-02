@@ -43,6 +43,6 @@ if [[ "${PACKAGE_DMG:-1}" == 1 ]]; then
     STAGE="$(mktemp -d "$ROOT/artifacts/dmg-stage.XXXXXX")"
     ditto "$APP" "$STAGE/BiliDesk Mac.app"
     ln -s /Applications "$STAGE/Applications"
-    hdiutil create -volname "BiliDesk Mac" -srcfolder "$STAGE" -ov -format UDZO "$ROOT/dist/BiliDesk-Mac-$VERSION-$ARCH.dmg"
+    hdiutil create -volname "BiliDesk Mac" -srcfolder "$STAGE" -ov -format ULMO "$ROOT/dist/BiliDesk-Mac-$VERSION-$ARCH.dmg"
     rm -rf "$STAGE"
 fi

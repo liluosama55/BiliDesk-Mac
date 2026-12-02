@@ -1870,6 +1870,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         detailPanel.onSeek = { [weak self] secs, label in self?.seekToTimestamp(secs, label: label) }
         detailPanel.onToast = { [weak self] msg in self?.showBriefToast(msg) }
         detailPanel.onPlayBvid = { [weak self] bvid in self?.navigate(path: "play-bvid", body: ["bvid": bvid]) }
+        detailPanel.onOpenSpace = { [weak self] mid in
+            guard let self, mid > 0 else { return }
+            self.showBriefToast("正在主窗口打开 UP 主主页…")
+            Task { [weak self] in
+                guard let self else { return }
+                do { _ = try await self.bridgeRequest(path: "open-space", body: ["mid": mid]) }
+                catch { self.showBriefToast("打开主页失败：\(error.localizedDescription)") }
+            }
+        }
         detailPanel.onInteract = { [weak self] action, extra in
             guard let self else { return }
             var body = extra; body["action"] = action
@@ -2515,6 +2524,28 @@ MainActor.assumeIsolated {
         print("{\"cookieBoundaryPassed\":\(ok)}"); exit(ok ? 0 : 1)
     }
     let application = NSApplication.shared
+    func makeMacDockIcon(_ source: NSImage) -> NSImage {
+        let canvasSize = NSSize(width: 512, height: 512)
+        let image = NSImage(size: canvasSize)
+        image.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        let iconRect = NSRect(x: 50, y: 50, width: 412, height: 412)
+        let radius: CGFloat = 92
+        let path = NSBezierPath(roundedRect: iconRect, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        shadow.shadowOffset = NSSize(width: 0, height: -8)
+        shadow.shadowBlurRadius = 16
+        shadow.set()
+        NSColor.black.setFill()
+        path.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        path.addClip()
+        source.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        image.unlockFocus()
+        return image
+    }
     func applyAppIcon() {
         let exeDir = Bundle.main.executableURL?.deletingLastPathComponent()
         let candidates: [URL?] = [
@@ -2524,7 +2555,7 @@ MainActor.assumeIsolated {
         ]
         for url in candidates.compactMap({ $0 }) {
             if FileManager.default.fileExists(atPath: url.path), let icon = NSImage(contentsOf: url) {
-                application.applicationIconImage = icon
+                application.applicationIconImage = makeMacDockIcon(icon)
                 return
             }
         }

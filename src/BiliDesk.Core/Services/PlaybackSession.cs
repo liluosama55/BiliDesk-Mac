@@ -210,6 +210,7 @@ public sealed class PlaybackBridge : IDisposable
     private readonly HttpListener listener = new();
     private readonly PlaybackSession session;
     private readonly Func<string, Task>? openDetails;
+    private readonly Func<long, Task>? openSpace;
     private readonly Func<Task<DanmakuPayload>>? danmaku;
     private readonly Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks;
     private readonly Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues;
@@ -224,9 +225,10 @@ public sealed class PlaybackBridge : IDisposable
         Func<Task<DanmakuPayload>>? danmaku = null,
         Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks = null,
         Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues = null,
-        ApiClient? api = null)
+        ApiClient? api = null,
+        Func<long, Task>? openSpace = null)
     {
-        this.session = session; this.openDetails = openDetails; this.danmaku = danmaku;
+        this.session = session; this.openDetails = openDetails; this.openSpace = openSpace; this.danmaku = danmaku;
         this.subtitleTracks = subtitleTracks; this.subtitleCues = subtitleCues; this.api = api;
         for (int attempt = 0; ; attempt++)
         {
@@ -352,6 +354,24 @@ public sealed class PlaybackBridge : IDisposable
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/open-info") {
                 if (openDetails is null) throw new InvalidOperationException("该播放会话没有详情窗口回调");
                 var state = await session.StateAsync(); await openDetails(state.currentBvid); result = new { opened = true };
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/open-space") {
+                if (openSpace is null) throw new InvalidOperationException("该播放会话没有 UP 主主页回调");
+                long mid = 0;
+                if (r.ContentLength64 > 0 && r.ContentLength64 <= 2048) {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                    var bytes = new byte[(int)r.ContentLength64]; await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                    using var body = JsonDocument.Parse(bytes);
+                    if (body.RootElement.TryGetProperty("mid", out var mEl) && mEl.TryGetInt64(out var parsed)) mid = parsed;
+                }
+                if (mid <= 0 && api is not null) {
+                    var state = await session.StateAsync();
+                    var v = await api.GetVideoAsync(state.currentBvid);
+                    if (v.ok && v.data is not null) mid = v.data.OwnerMid;
+                }
+                if (mid <= 0) throw new InvalidOperationException("缺少 UP 主编号");
+                await openSpace(mid);
+                result = new { opened = true, mid };
             }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/detail") {
                 if (api is null) throw new InvalidOperationException("未接入详情接口");

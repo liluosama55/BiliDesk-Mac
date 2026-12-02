@@ -278,6 +278,7 @@ final class DetailPanelView: NSView {
     var onInteract: ((String, [String: Any]) async throws -> Void)!
     var onFetchFavFolders: (() async throws -> [FavFolderItem])!
     var onPlayBvid: ((String) -> Void)!
+    var onOpenSpace: ((Int64) -> Void)?
     var onSeek: ((Double, String) -> Void)!
     var onToast: ((String) -> Void)!
     var maxDurationSeconds: Double = .infinity
@@ -366,6 +367,16 @@ final class DetailPanelView: NSView {
         upName.textColor = .white
         upName.lineBreakMode = .byTruncatingTail
         upName.translatesAutoresizingMaskIntoConstraints = false
+        if d.ownerMid > 0 {
+            let tip = "点击查看 \(d.owner) 的主页"
+            avatar.toolTip = tip
+            upName.toolTip = tip
+            let mid = d.ownerMid
+            let avatarTap = NSClickGestureRecognizer(target: ClosureTarget.attach(to: avatar) { [weak self] in self?.onOpenSpace?(mid) }, action: #selector(ClosureTarget.invoke))
+            avatar.addGestureRecognizer(avatarTap)
+            let nameTap = NSClickGestureRecognizer(target: ClosureTarget.attach(to: upName) { [weak self] in self?.onOpenSpace?(mid) }, action: #selector(ClosureTarget.invoke))
+            upName.addGestureRecognizer(nameTap)
+        }
 
         let followBtn = NSButton(title: d.followed ? "已关注" : "+ 关注", target: self, action: #selector(toggleFollow))
         followBtn.isBordered = false

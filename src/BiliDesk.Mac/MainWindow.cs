@@ -651,7 +651,18 @@ public sealed class MainWindow : Window
                 () => DanmakuService.LoadAsync(api, session),
                 (videoBvid, videoCid, ct) => SubtitleService.GetTracksAsync(api, videoBvid, videoCid, ct),
                 (url, ct) => SubtitleService.GetCuesByUrlAsync(api, url, ct),
-                api);
+                api,
+                mid => {
+                    Dispatcher.UIThread.Post(async () => {
+                        if (closed) return;
+                        if (!IsVisible) Show();
+                        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+                        Activate();
+                        featurePages ??= new FeaturePages(api, PlayVideoItemAsync, v => status.Text = v, OpenDetails);
+                        await featurePages.ShowSpaceDialog(mid);
+                    });
+                    return Task.CompletedTask;
+                });
             descriptor = bridge.Attach(descriptor);
             string helper = Path.Combine(AppContext.BaseDirectory, "BiliDeskPlayer");
             if (!File.Exists(helper)) helper = Path.GetFullPath("native/build/BiliDeskPlayer");
