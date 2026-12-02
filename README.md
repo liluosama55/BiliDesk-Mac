@@ -1,8 +1,20 @@
 # BiliDesk for Mac
 
-> **致谢与来源声明**：本项目是基于原作者 **[ABING1111](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
+> **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 
 **v1.0.0 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.0.0-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+
+## 原作者主页与展示视频
+
+- **原作者 GitHub**：[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)
+- **原作者 B 站主页**：[_ABing_（space.bilibili.com/697238372）](https://space.bilibili.com/697238372)
+- **BiliDesk 展示视频**：
+  - [轻量重构，流畅进化（BV18V4w6xEhW）](https://www.bilibili.com/video/BV18V4w6xEhW/)
+  - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
+  - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
+  - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
 
 ## v1.0.0 正式版亮点
 
