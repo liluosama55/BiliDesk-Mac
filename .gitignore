@@ -1,0 +1,8 @@
+**/bin/
+**/obj/
+tooling/
+upstream/
+dist/
+artifacts/
+native/build/
+.DS_Store

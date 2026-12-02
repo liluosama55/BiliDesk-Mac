@@ -1,0 +1,2604 @@
+import AppKit
+import AVKit
+import AVFoundation
+import Foundation
+import ImageIO
+
+struct Descriptor: Decodable {
+    var title: String?
+    var videoUrl: String
+    var audioUrl: String?
+    var referer: String?
+    var userAgent: String?
+    var bridgeUrl: String?
+    var bridgeToken: String?
+    var autoAdvance: Bool?
+    var navigationLabel: String?
+    var volume: Int?
+    var danmakuAvailable: Bool?
+    var danmakuEnabled: Bool?
+    var bvid: String?
+    var cid: Int64?
+    var resumeSeconds: Int64?
+    var durationSeconds: Int?
+    var qualityQn: Int?
+    var qualityOptions: [QualityOption]?
+    var backupUrls: [String]?
+    var cacheDirectory: String?
+    var progressiveUrl: String?
+    var chromeHideSeconds: Double?
+    var liveDanmakuUrl: String?
+    var liveDanmakuToken: String?
+}
+struct QualityOption: Decodable { var qn: Int; var label: String }
+struct SkipSegment: Decodable { var start: Double; var end: Double; var category: String }
+struct NavigationItem: Decodable { var index: Int; var title: String; var current: Bool; var cover: String?; var author: String?; var duration: String? }
+struct NavigationGroup: Decodable { var kind: String; var title: String; var items: [NavigationItem]; var hasMore: Bool }
+struct NavigationState: Decodable { var title: String; var groups: [NavigationGroup] }
+final class CoverRowCell: NSTableCellView {
+    let coverView = NSImageView()
+    let titleLabel = NSTextField(wrappingLabelWithString: "")
+    let authorLabel = NSTextField(labelWithString: "")
+    let durationLabel = NSTextField(labelWithString: "")
+    var coverKey = ""
+    var thumbnailTask: Task<Void, Never>?
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true; layer?.cornerRadius = 7
+        coverView.wantsLayer = true; coverView.layer?.cornerRadius = 6; coverView.layer?.masksToBounds = true
+        coverView.layer?.backgroundColor = NSColor(calibratedWhite: 0.22, alpha: 1).cgColor
+        coverView.imageScaling = .scaleProportionallyUpOrDown
+        titleLabel.maximumNumberOfLines = 2; titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        authorLabel.font = .systemFont(ofSize: 11); authorLabel.textColor = .secondaryLabelColor; authorLabel.lineBreakMode = .byTruncatingTail
+        durationLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium); durationLabel.textColor = .white
+        durationLabel.drawsBackground = true; durationLabel.backgroundColor = NSColor.black.withAlphaComponent(0.7)
+        for child in [coverView, titleLabel, authorLabel, durationLabel] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
+        NSLayoutConstraint.activate([
+            coverView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), coverView.centerYAnchor.constraint(equalTo: centerYAnchor), coverView.widthAnchor.constraint(equalToConstant: 120), coverView.heightAnchor.constraint(equalToConstant: 68),
+            titleLabel.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 10), titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8), titleLabel.topAnchor.constraint(equalTo: coverView.topAnchor, constant: 1), titleLabel.heightAnchor.constraint(equalToConstant: 38),
+            authorLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor), authorLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor), authorLabel.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -1),
+            durationLabel.trailingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: -4), durationLabel.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -4)
+        ])
+        textField = titleLabel
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    deinit { thumbnailTask?.cancel() }
+}
+
+struct PlayerError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+struct ChapterEntry: Decodable {
+    let content: String
+    let fromMs: Int64
+    let toMs: Int64
+    let timeText: String
+    let imageUrl: String?
+}
+
+struct VideoShotPayload: Decodable {
+    let imageUrls: [String]
+    let indexSeconds: [Int]
+    let xLen: Int
+    let yLen: Int
+    let xSize: Int
+    let ySize: Int
+}
+
+final class DownloadProgress: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    let update: @Sendable (Int64, Int64) -> Void
+    init(update: @escaping @Sendable (Int64, Int64) -> Void) { self.update = update }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        // Preview limits: avoid an unbounded full-download on large DASH videos.
+        if totalBytesWritten > 2_147_483_648 || totalBytesExpectedToWrite > 2_147_483_648 {
+            downloadTask.cancel()
+        }
+        update(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+}
+
+// A second presentation layer rotates only the picture, never AVKit's controls or danmaku.
+final class RotatedVideoOverlay: NSView {
+    let videoLayer = AVPlayerLayer()
+    var quarterTurns = 0
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
+        layer?.addSublayer(videoLayer)
+        autoresizingMask = [.width, .height]
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let sideways = quarterTurns % 2 != 0
+        videoLayer.bounds = CGRect(origin: .zero, size: sideways
+            ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
+        videoLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        videoLayer.setAffineTransform(CGAffineTransform(rotationAngle: -CGFloat(quarterTurns) * .pi / 2))
+        CATransaction.commit()
+    }
+}
+
+final class VerticallyCenteredTextFieldCell: NSTextFieldCell {
+    private func adjustedRect(for rect: NSRect) -> NSRect {
+        let inset = rect.insetBy(dx: 10, dy: 0)
+        let textSize = cellSize(forBounds: inset)
+        let dy = max(0, floor((inset.height - textSize.height) / 2))
+        return NSRect(x: inset.minX, y: inset.minY + dy, width: inset.width, height: min(inset.height, textSize.height))
+    }
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        adjustedRect(for: super.drawingRect(forBounds: rect))
+    }
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: adjustedRect(for: rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: adjustedRect(for: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+}
+
+final class HorizontalToolbarScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        if abs(dx) >= abs(dy) {
+            super.scrollWheel(with: event)
+            return
+        }
+        guard let doc = documentView else { return }
+        let maxX = max(0, doc.bounds.width - contentView.bounds.width)
+        guard maxX > 0 else { return }
+        let delta = event.hasPreciseScrollingDeltas ? dy : dy * 18
+        let nextX = min(maxX, max(0, contentView.bounds.origin.x - delta))
+        contentView.scroll(to: NSPoint(x: nextX, y: 0))
+        reflectScrolledClipView(contentView)
+    }
+}
+
+@MainActor
+final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcurrency AVPlayerViewPictureInPictureDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    var window: NSWindow!
+    var pictureInPictureActive = false
+    let player = AVPlayer()
+    let view = AVPlayerView()
+    let rotatedVideo = RotatedVideoOverlay(frame: .zero)
+    let rotateButton = NSButton(title: "旋转 0°", target: nil, action: nil)
+    let sleepTimerButton = NSButton(title: "", target: nil, action: nil)
+    let floatButton = NSButton(title: "", target: nil, action: nil)
+    let fullScreenButton = NSButton(title: "全屏", target: nil, action: nil)
+    var floatingMenuItem: NSMenuItem?
+    var sleepTimerMenu: NSMenu?
+    var sleepTimer: Timer?
+    var sleepDeadline: Date?
+    var sleepStopAfterCurrent = false
+    var sleepCloseWindow = false
+    let qualityButton = NSButton(title: "画质", target: nil, action: nil)
+    let rateButton = NSButton(title: "1×", target: nil, action: nil)
+    let subtitleButton = NSButton(title: "字幕", target: nil, action: nil)
+    let chapterButton = NSButton(title: "章节", target: nil, action: nil)
+    var chapters: [ChapterEntry] = []
+    var chapterTask: Task<Void, Never>?
+    var lastChapterIndex: Int = -1
+    var videoShot: VideoShotPayload?
+    var videoShotTask: Task<Void, Never>?
+    var spriteCache: [Int: CGImage] = [:]
+    var spriteLoading: Set<Int> = []
+    let hoverPreviewPill = NSVisualEffectView()
+    let hoverPreviewImage = NSImageView()
+    let hoverPreviewLabel = NSTextField(labelWithString: "")
+    let toolbarContainer = NSVisualEffectView()
+    let toolbarScroll = HorizontalToolbarScrollView()
+    var toolbar: NSStackView!
+    var chromeHidden = false
+    var chromeHideDelay: Double = 1.5
+    var chromeHideMenu: NSMenu?
+    var chromeTimer: Timer?
+    var activityMonitor: Any?
+    let statusPill = NSVisualEffectView()
+    let status = NSTextField(wrappingLabelWithString: "正在载入…")
+    var observation: NSKeyValueObservation?
+    var timer: Timer?
+    var monitor: Any?
+    var keyUpMonitor: Any?
+    var rightArrowHoldTimer: Timer?
+    var rightArrowDown = false
+    var rightArrowBoostActive = false
+    var rateBeforeBoost: Float = 1.0
+    var tempDirectory: URL?
+    var task: Task<Void, Never>?
+    var cacheTask: Task<Void,Never>?
+    var cacheStarted = false
+    var cacheDone = false
+    var preparedAsset: AVAsset?
+    var streamingAssets: [AVURLAsset] = []
+    var preloading = false
+    var firstFrameSeconds: Double?
+    var prepareSeconds: Double = 0
+    var videoOutput: AVPlayerItemVideoOutput?
+    var startedAt = Date()
+    var initialTime: Double?
+    var hasFrame = false
+    var playbackFailed = false
+    var playingSince: Date?
+    var trackCounts = (video: 0, audio: 0)
+    var finished = false
+    var selfTest = false
+    let testProgress: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["BILIDESK_TEST_PROGRESS"], let value = Double(raw), value.isFinite else { return 0.75 }
+        return max(0.75, min(30, value))
+    }()
+    var downloadProgress: [String: String] = [:]
+    var descriptor: Descriptor?
+    var descriptorBase: URL?
+    var generation = 0
+    var endObserver: NSObjectProtocol?
+    var stallObserver: NSObjectProtocol?
+    var navigationTask: Task<Void, Never>?
+    let selectButton = NSButton(title: "选集", target: nil, action: nil)
+    let nextButton = NSButton(title: "下一集", target: nil, action: nil)
+    let detailsButton = NSButton(title: "简介", target: nil, action: nil)
+    let commentsButton = NSButton(title: "评论", target: nil, action: nil)
+    let danmakuButton = NSButton(title: "弹幕", target: nil, action: nil)
+    let danmakuInput = NSTextField(string: "")
+    let danmakuSendButton = NSButton(title: "", target: nil, action: nil)
+    var danmakuSending = false
+    let danmakuOverlay = DanmakuOverlay(frame: .zero)
+    var danmakuTask: Task<Void, Never>?
+    var danmakuLoaded = false
+    var danmakuScreenshotSaved = false
+    let subtitleOverlay = SubtitleOverlay(frame: .zero)
+    var subtitleListTask: Task<Void, Never>?
+    var subtitleCueTask: Task<Void, Never>?
+    var subtitleTracks: [SubtitleTrackSummary] = []
+    var subtitleHasLogin = true
+    var activePrimarySubtitleLan: String?
+    var activeSecondarySubtitleLan: String?
+    var usingNativeCC = false
+    var subtitleMenu: NSMenu?
+    var rateMenu: NSMenu?
+    var sponsorTask: Task<Void, Never>?
+    var sponsorSegments: [SkipSegment] = []
+    var lastSkipEnd: Double = -1
+    var skipToastUntil: Date?
+    var lastProgressSent = Date.distantPast
+    var wasPlaying = false
+    var resumed = false
+    var playbackMode = 0 // 0 single, 1 loop, 2 sequential
+    var playbackRate: Float = 1
+    var modeMenu: NSMenu?
+    var qualityMenu: NSMenu?
+    let navigationLabel = NSTextField(labelWithString: "")
+    var navigationBusy = false
+    var pendingEndGeneration: Int?
+    var queueSelfTest = false
+    var danmakuSelfTest = false
+    var selectionSelfTest = false
+    var selectionTestSteps = 0
+    var loadedItems = 0
+    var endEvents = 0
+    var picker: NSView?
+    let sidebar = NSVisualEffectView()
+    let edgeToggle = NSButton(title: "", target: nil, action: nil)
+    let drawerTabs = NSSegmentedControl(labels: ["简介", "评论", "选集"], trackingMode: .selectOne, target: nil, action: nil)
+    let detailPanel = DetailPanelView(frame: .zero)
+    let commentsPanel = CommentsPanelView(frame: .zero)
+    let episodesContainer = NSView()
+    var activeDrawerTab = 2
+    var detailLoadedBvid: String?
+    var commentsLoadedBvid: String?
+    var detailLoadTask: Task<Void, Never>?
+    let sidebarHeader = NSTextField(labelWithString: "选集 / 合集")
+    let sidebarClose = NSButton(title: "›", target: nil, action: nil)
+    var sidebarBuilt = false
+    let coverCache = NSCache<NSString, NSImage>()
+    var coverTasks: [String: Task<Void, Never>] = [:]
+    var coverDecodeCount = 0
+    var sidebarToggleTestPassed = false
+    var pickerGroups: [NavigationGroup] = []
+    let groupSelector = NSPopUpButton()
+    let pickerTable = NSTableView()
+    let pickerSearch = NSSearchField()
+    let pickerProgress = NSTextField(labelWithString: "")
+    let pickerRetry = NSButton(title: "重试加载", target: nil, action: nil)
+    var pickerItems: [NavigationItem] = []
+    var pickerLoadTask: Task<Void, Never>?
+    var pickerLoadError: String?
+    var fullListSelfTest = false
+    var fullListTestStarted = false
+    var fullListSelectionSent = false
+    var verifiedListCounts: [String: Int] = [:]
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = Array(CommandLine.arguments.dropFirst())
+        queueSelfTest = args.first == "--self-test-queue"
+        selectionSelfTest = args.first == "--self-test-select"
+        fullListSelfTest = args.first == "--self-test-full-list"
+        danmakuSelfTest = args.first == "--self-test-danmaku"
+        selfTest = args.first == "--self-test" || queueSelfTest || selectionSelfTest || fullListSelfTest || danmakuSelfTest
+        if selfTest { player.isMuted = true }
+        let inputs = selfTest ? Array(args.dropFirst()) : args
+        guard inputs.count == 1 else {
+            fail("Usage: BiliDeskPlayer [--self-test] descriptor.json (self-test also accepts local MP4)")
+            return
+        }
+        setupWindow()
+        timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(timer!, forMode: .common)
+        do {
+            let path = URL(fileURLWithPath: inputs[0]).standardizedFileURL
+            let descriptor: Descriptor
+            if selfTest && path.pathExtension.lowercased() != "json" {
+                descriptor = Descriptor(title: "Self-test", videoUrl: path.absoluteString)
+            } else {
+                descriptor = try JSONDecoder().decode(Descriptor.self, from: Data(contentsOf: path))
+            }
+            descriptorBase = path.deletingLastPathComponent()
+            load(descriptor)
+        } catch { fail(error.localizedDescription) }
+    }
+
+    func load(_ descriptor: Descriptor, preload: Bool = false) {
+        if selfTest { FileHandle.standardError.write(Data("load item: \(loadedItems + 1)\n".utf8)) }
+        flushProgress(wait: true)
+        generation += 1
+        let version = generation
+        wasPlaying = false; resumed = false; lastProgressSent = Date()
+        let oldTask = task, oldCacheTask = cacheTask
+        oldTask?.cancel(); oldCacheTask?.cancel(); cacheTask = nil
+        for asset in streamingAssets { asset.cancelLoading() }; streamingAssets = []
+        preparedAsset = nil; cacheStarted = false; cacheDone = false
+        preloading = preload; firstFrameSeconds = nil; prepareSeconds = 0
+        observation = nil
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver); self.stallObserver = nil }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        VideoCache.release()
+        let initialPlayback = self.descriptor == nil
+        self.descriptor = descriptor
+        updateQualityMenu()
+        if initialPlayback {
+            player.volume = Float(min(100,max(0,descriptor.volume ?? 80))) / 100
+            playbackMode = descriptor.autoAdvance == true ? 2 : 0
+            if let delay = descriptor.chromeHideSeconds, delay.isFinite {
+                chromeHideDelay = min(8.0, max(0.5, delay))
+            }
+            updateModeMenu()
+            updateChromeHideMenu()
+        }
+        hasFrame = false; playbackFailed = false; playingSince = nil; initialTime = nil
+        startedAt = Date(); downloadProgress = [:]
+        window.title = descriptor.title ?? "BiliDesk Player"
+        window.subtitle = descriptor.navigationLabel ?? ""
+        navigationLabel.stringValue = descriptor.navigationLabel ?? ""
+        setStatus("正在载入…")
+        updateButtons()
+        sponsorTask?.cancel(); sponsorSegments = []; lastSkipEnd = -1; skipToastUntil = nil
+        if descriptor.bridgeUrl != nil {
+            sponsorTask = Task { [weak self] in
+                guard let self else { return }
+                do { let (data, _) = try await self.bridgeRequest(path: "sponsor"); let segments = try JSONDecoder().decode([SkipSegment].self, from: data); guard version == self.generation, !Task.isCancelled else { return }; self.sponsorSegments = segments }
+                catch { /* Optional third-party lookup never affects playback. */ }
+            }
+        }
+        danmakuTask?.cancel(); danmakuOverlay.clear(); danmakuLoaded = false; danmakuScreenshotSaved = false
+        danmakuButton.isHidden = descriptor.danmakuAvailable != true
+        let dmOn = descriptor.danmakuEnabled != false
+        danmakuOverlay.enabled = descriptor.danmakuAvailable == true && dmOn
+        updateDanmakuButtonStyle()
+        if danmakuOverlay.enabled { reloadDanmaku() }
+        subtitleListTask?.cancel(); subtitleCueTask?.cancel()
+        subtitleOverlay.clear(); subtitleOverlay.enabled = false
+        subtitleTracks = []; activePrimarySubtitleLan = nil; activeSecondarySubtitleLan = nil; usingNativeCC = false
+        subtitleButton.isHidden = descriptor.bridgeUrl == nil
+        updateSubtitleMenu()
+        chapterTask?.cancel(); chapters = []; lastChapterIndex = -1; chapterButton.isHidden = true
+        videoShotTask?.cancel(); videoShot = nil; spriteCache = [:]; spriteLoading = []; hoverPreviewPill.isHidden = true
+        layoutPlayer()
+        if descriptor.bridgeUrl != nil {
+            reloadSubtitleList()
+            reloadChapters()
+            reloadVideoShot()
+        }
+        detailLoadTask?.cancel(); detailLoadedBvid = nil; commentsLoadedBvid = nil
+        if picker != nil && descriptor.bridgeUrl != nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.picker != nil else { return }
+                if self.activeDrawerTab == 0 { self.loadDetailTabIfNeeded(force: true) }
+                else if self.activeDrawerTab == 1 { self.loadCommentsTabIfNeeded(force: true) }
+            }
+        }
+        task = Task { [self] in
+            await oldTask?.value; await oldCacheTask?.value
+            guard version == generation, !Task.isCancelled else { return }
+            if let directory = tempDirectory { try? FileManager.default.removeItem(at: directory); tempDirectory = nil }
+            do {
+                let asset = try await (preload ? preparePreloaded(descriptor,relativeTo:descriptorBase!) : prepare(descriptor,relativeTo:descriptorBase!))
+                try Task.checkCancellation()
+                guard version == generation else { return }
+                let isHLS = !preload && !VideoCache.hit && (descriptor.progressiveUrl != nil || URL(string:descriptor.videoUrl)?.pathExtension.lowercased() == "m3u8")
+                trackCounts = (0,0)
+                if !isHLS {
+                trackCounts = (try await asset.loadTracks(withMediaType: .video).count,
+                               try await asset.loadTracks(withMediaType: .audio).count)
+                guard trackCounts.video > 0 else { throw PlayerError(message: "媒体没有视频轨道") }
+                for track in try await asset.loadTracks(withMediaType: .video) {
+                    for format in try await track.load(.formatDescriptions) {
+                        if CMFormatDescriptionGetMediaSubType(format) == 0x68657631 {
+                            throw PlayerError(message: "该视频采用 hev1，AVKit 可能只播放声音。请关闭播放器，在更新版客户端重新打开以获取 H.264 视频。")
+                        }
+                    }
+                }
+                if selfTest && trackCounts.audio == 0 { throw PlayerError(message: "Self-test requires an audio track") }
+                }
+                preparedAsset = asset; prepareSeconds = Date().timeIntervalSince(startedAt)
+                let item = AVPlayerItem(asset: asset)
+                // Let AVFoundation manage VOD forward buffering and wait for buffer/audio clock readiness;
+                // disabling automaticallyWaitsToMinimizeStalling can wedge AVPlayer in (.playing, rate == 0) on seek or Bluetooth audio wake.
+                item.preferredForwardBufferDuration = 0
+                player.automaticallyWaitsToMinimizeStalling = true
+                // Only attach 32BGRA videoOutput during self-tests: attaching 8-bit 32BGRA readback on normal playback
+                // interferes with 10-bit HEVC HDR hardware decoding on macOS AVKit.
+                if selfTest {
+                    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+                    item.add(output)
+                    videoOutput = output
+                } else {
+                    videoOutput = nil
+                }
+                observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                    let state = item.status
+                    let error = item.error?.localizedDescription
+                    Task { @MainActor in
+                        guard let self, !self.finished, version == self.generation else { return }
+                        if state == .failed { self.fail(error ?? "AVPlayerItem failed") }
+                        if state == .readyToPlay {
+                            if isHLS { self.trackCounts = (item.tracks.filter { $0.assetTrack?.mediaType == .video }.count,item.tracks.filter { $0.assetTrack?.mediaType == .audio }.count) }
+                            self.hideStatus()
+                            if !self.resumed, let resume = descriptor.resumeSeconds, resume >= 3 {
+                                self.resumed = true
+                                self.player.seek(to: CMTime(seconds: Double(resume), preferredTimescale: 600)) { [weak self] _ in Task { @MainActor in guard let self, version == self.generation else { return }; self.player.play() } }
+                            } else { self.player.play() }
+                        }
+                    }
+                }
+                endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, version == self.generation, !self.finished else { return }
+                        self.endEvents += 1; self.startBackgroundCache()
+                        if self.sleepStopAfterCurrent { self.triggerSleepStop(); return }
+                        if self.playbackMode == 1 { self.player.seek(to: .zero); self.player.play(); return }
+                        if self.playbackMode == 2 {
+                            if self.navigationBusy { self.pendingEndGeneration = version }
+                            else { self.navigate(path: "next", body: [:]) }
+                        }
+                    }
+                }
+                stallObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        guard let self, version == self.generation, !self.finished, !self.playbackFailed else { return }
+                        if self.player.timeControlStatus != .paused && self.player.rate == 0 {
+                            self.player.play()
+                        }
+                    }
+                }
+                loadedItems += 1
+                player.replaceCurrentItem(with: item)
+            } catch is CancellationError { }
+              catch { if version == generation && !Task.isCancelled { fail(error.localizedDescription) } }
+        }
+    }
+
+    func styleCapsuleButton(_ button: NSButton, title: String? = nil, symbol: String? = nil, tooltip: String? = nil) {
+        if let title { button.title = title }
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 8
+        button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            button.image = img
+            button.imagePosition = (title?.isEmpty == false) ? .imageLeading : .imageOnly
+            button.imageHugsTitle = true
+        }
+        if let tooltip { button.toolTip = tooltip }
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.heightAnchor.constraint(equalToConstant: 28),
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: (title?.isEmpty == false) ? 56 : 32)
+        ])
+    }
+
+    func setStatus(_ message: String) {
+        status.stringValue = message
+        statusPill.isHidden = false
+        status.isHidden = false
+    }
+
+    func hideStatus() {
+        statusPill.isHidden = true
+        status.isHidden = true
+    }
+
+    func updateDanmakuButtonStyle() {
+        let on = danmakuOverlay.enabled
+        let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
+        danmakuButton.contentTintColor = on ? pink : NSColor.white.withAlphaComponent(0.75)
+        danmakuButton.layer?.backgroundColor = on
+            ? pink.withAlphaComponent(0.22).cgColor
+            : NSColor.white.withAlphaComponent(0.08).cgColor
+        if let img = NSImage(systemSymbolName: on ? "text.bubble.fill" : "text.bubble", accessibilityDescription: "弹幕") {
+            danmakuButton.image = img
+        }
+    }
+
+    func updateSubtitleButtonStyle() {
+        let on = subtitleOverlay.enabled || usingNativeCC
+        let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
+        subtitleButton.contentTintColor = on ? pink : NSColor.white.withAlphaComponent(subtitleTracks.isEmpty ? 0.55 : 0.92)
+        subtitleButton.layer?.backgroundColor = on
+            ? pink.withAlphaComponent(0.22).cgColor
+            : NSColor.white.withAlphaComponent(0.08).cgColor
+        if let img = NSImage(systemSymbolName: on ? "captions.bubble.fill" : "captions.bubble", accessibilityDescription: "字幕") {
+            subtitleButton.image = img
+        }
+        if activePrimarySubtitleLan != nil && activeSecondarySubtitleLan != nil {
+            subtitleButton.title = "双语"
+        } else if on {
+            subtitleButton.title = "字幕开"
+        } else {
+            subtitleButton.title = subtitleTracks.isEmpty ? "字幕" : "字幕(\(subtitleTracks.count))"
+        }
+    }
+
+    func setupWindow() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 730),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.minSize = NSSize(width: 420, height: 260)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = .black
+        window.titlebarAppearsTransparent = true
+        coverCache.countLimit = 100; coverCache.totalCostLimit = 40 * 1024 * 1024
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.title = "BiliDesk Player"
+        window.center()
+        let content = window.contentView!
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.black.cgColor
+        view.frame = content.bounds
+        view.autoresizingMask = []
+        view.player = player
+        view.controlsStyle = .floating
+        // AVKit's button opens its own presentation window; use our system-window toggle instead.
+        view.showsFullScreenToggleButton = false
+        view.allowsPictureInPicturePlayback = true
+        view.pictureInPictureDelegate = self
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(toggleFullScreen)); doubleClick.numberOfClicksRequired = 2; doubleClick.delaysPrimaryMouseButtonEvents = false; view.addGestureRecognizer(doubleClick)
+        content.addSubview(view)
+        let overlayHost = view.contentOverlayView ?? view
+        rotatedVideo.frame = overlayHost.bounds
+        rotatedVideo.isHidden = true
+        overlayHost.addSubview(rotatedVideo)
+        subtitleOverlay.frame = overlayHost.bounds
+        overlayHost.addSubview(subtitleOverlay)
+        danmakuOverlay.frame = overlayHost.bounds
+        overlayHost.addSubview(danmakuOverlay)
+        danmakuOverlay.attach(to: player)
+
+        sidebar.isHidden = true
+        sidebar.material = .hudWindow
+        sidebar.blendingMode = .withinWindow
+        sidebar.state = .active
+        sidebar.wantsLayer = true
+        sidebar.appearance = NSAppearance(named: .darkAqua)
+        sidebar.layer?.borderWidth = 0.5
+        sidebar.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        content.addSubview(sidebar)
+
+        edgeToggle.target = self; edgeToggle.action = #selector(showPicker)
+        edgeToggle.bezelStyle = .regularSquare
+        edgeToggle.wantsLayer = true; edgeToggle.layer?.cornerRadius = 10
+        edgeToggle.isBordered = false; edgeToggle.appearance = NSAppearance(named: .darkAqua)
+        edgeToggle.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.74).cgColor
+        edgeToggle.layer?.borderWidth = 0.75
+        edgeToggle.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        edgeToggle.contentTintColor = .white
+        edgeToggle.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "展开选集")
+        edgeToggle.imagePosition = .imageOnly
+        edgeToggle.toolTip = "展开选集 / 合集"; edgeToggle.setButtonType(.momentaryPushIn)
+        content.addSubview(edgeToggle)
+
+        styleCapsuleButton(selectButton, title: "选集", symbol: "list.bullet.rectangle", tooltip: "展开 / 收起选集与合集栏")
+        styleCapsuleButton(nextButton, title: "", symbol: "forward.end.fill", tooltip: "下一集")
+        styleCapsuleButton(qualityButton, title: "画质", symbol: "sparkles.tv", tooltip: "切换清晰度")
+        styleCapsuleButton(rateButton, title: "1×", symbol: "gauge.with.dots.needle.67percent", tooltip: "调整播放倍速")
+        styleCapsuleButton(subtitleButton, title: "字幕", symbol: "captions.bubble", tooltip: "字幕轨道与双语设置（也支持播放器原生 CC 按钮）")
+        styleCapsuleButton(chapterButton, title: "章节", symbol: "list.number", tooltip: "视频章节跳转")
+        chapterButton.isHidden = true
+        styleCapsuleButton(danmakuButton, title: "弹幕", symbol: "text.bubble.fill", tooltip: "开关弹幕")
+        let inputCell = VerticallyCenteredTextFieldCell(textCell: "")
+        inputCell.isEditable = true
+        inputCell.isSelectable = true
+        inputCell.usesSingleLineMode = true
+        inputCell.isScrollable = true
+        inputCell.wraps = false
+        inputCell.lineBreakMode = .byTruncatingTail
+        inputCell.drawsBackground = false
+        inputCell.isBordered = false
+        inputCell.isBezeled = false
+        inputCell.placeholderString = "发条弹幕… (按 D 输入)"
+        inputCell.font = .systemFont(ofSize: 12, weight: .regular)
+        inputCell.textColor = .white
+        danmakuInput.cell = inputCell
+        danmakuInput.focusRingType = .none
+        danmakuInput.wantsLayer = true
+        danmakuInput.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        danmakuInput.layer?.cornerRadius = 11
+        danmakuInput.layer?.borderWidth = 0.75
+        danmakuInput.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        danmakuInput.appearance = NSAppearance(named: .darkAqua)
+        danmakuInput.translatesAutoresizingMaskIntoConstraints = false
+        danmakuInput.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        danmakuInput.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        danmakuInput.target = self
+        danmakuInput.action = #selector(sendDanmaku)
+        styleCapsuleButton(danmakuSendButton, title: "", symbol: "paperplane.fill", tooltip: "发送弹幕（Enter）")
+        danmakuSendButton.target = self; danmakuSendButton.action = #selector(sendDanmaku)
+        styleCapsuleButton(rotateButton, title: "", symbol: "rotate.right", tooltip: "画面顺时针旋转 90°；连续点击恢复原方向")
+        styleCapsuleButton(sleepTimerButton, title: "", symbol: "timer", tooltip: "定时停止播放（支持倒计时 / 播完本集）")
+        styleCapsuleButton(floatButton, title: "", symbol: "pin", tooltip: "窗口置顶小窗（可带弹幕悬浮在最上层，快捷键 T）")
+        styleCapsuleButton(detailsButton, title: "简介", symbol: "info.circle", tooltip: "侧栏查看视频简介、三连互动与相关推荐（I）")
+        styleCapsuleButton(commentsButton, title: "评论", symbol: "bubble.left.and.bubble.right", tooltip: "侧栏查看热评、楼中楼与空降时间点（C）")
+        styleCapsuleButton(fullScreenButton, title: "", symbol: "arrow.up.left.and.arrow.down.right", tooltip: "macOS 系统全屏（F）")
+
+        selectButton.target = self; selectButton.action = #selector(showPicker)
+        nextButton.target = self; nextButton.action = #selector(nextClicked)
+        qualityButton.target = self; qualityButton.action = #selector(showQualityMenu(_:))
+        rateButton.target = self; rateButton.action = #selector(showRateMenu(_:))
+        subtitleButton.target = self; subtitleButton.action = #selector(showSubtitleMenu(_:))
+        chapterButton.target = self; chapterButton.action = #selector(showChapterMenu(_:))
+        danmakuButton.target = self; danmakuButton.action = #selector(toggleDanmaku)
+        rotateButton.target = self; rotateButton.action = #selector(rotatePicture)
+        sleepTimerButton.target = self; sleepTimerButton.action = #selector(showSleepTimerMenu(_:))
+        floatButton.target = self; floatButton.action = #selector(toggleFloating(_:))
+        detailsButton.target = self; detailsButton.action = #selector(openDetails)
+        commentsButton.target = self; commentsButton.action = #selector(openComments)
+        fullScreenButton.target = self; fullScreenButton.action = #selector(toggleFullScreen)
+
+        toolbarContainer.material = .hudWindow
+        toolbarContainer.blendingMode = .withinWindow
+        toolbarContainer.state = .active
+        toolbarContainer.appearance = NSAppearance(named: .darkAqua)
+        toolbarContainer.wantsLayer = true
+        toolbarContainer.layer?.cornerRadius = 15
+        toolbarContainer.layer?.masksToBounds = true
+        toolbarContainer.layer?.borderWidth = 0.75
+        toolbarContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+
+        toolbar = NSStackView(views: [selectButton, nextButton, qualityButton, rateButton, subtitleButton, chapterButton, danmakuButton, danmakuInput, danmakuSendButton, detailsButton, commentsButton, sleepTimerButton, rotateButton, floatButton, fullScreenButton])
+        toolbar.orientation = .horizontal
+        toolbar.alignment = .centerY
+        toolbar.spacing = 6
+        toolbar.translatesAutoresizingMaskIntoConstraints = true
+
+        toolbarScroll.drawsBackground = false
+        toolbarScroll.hasHorizontalScroller = false
+        toolbarScroll.hasVerticalScroller = false
+        toolbarScroll.borderType = .noBorder
+        toolbarScroll.horizontalScrollElasticity = .automatic
+        toolbarScroll.verticalScrollElasticity = .none
+        toolbarScroll.documentView = toolbar
+        toolbarContainer.addSubview(toolbarScroll)
+        content.addSubview(toolbarContainer)
+
+        statusPill.material = .hudWindow
+        statusPill.blendingMode = .withinWindow
+        statusPill.state = .active
+        statusPill.appearance = NSAppearance(named: .darkAqua)
+        statusPill.wantsLayer = true
+        statusPill.layer?.cornerRadius = 12
+        statusPill.layer?.masksToBounds = true
+        statusPill.layer?.borderWidth = 0.75
+        statusPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+
+        status.textColor = .white
+        status.font = .systemFont(ofSize: 12.5, weight: .medium)
+        status.drawsBackground = false
+        status.alignment = .center
+        status.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.addSubview(status)
+        content.addSubview(statusPill)
+        hoverPreviewPill.material = .hudWindow
+        hoverPreviewPill.blendingMode = .withinWindow
+        hoverPreviewPill.state = .active
+        hoverPreviewPill.appearance = NSAppearance(named: .darkAqua)
+        hoverPreviewPill.wantsLayer = true
+        hoverPreviewPill.layer?.cornerRadius = 10
+        hoverPreviewPill.layer?.masksToBounds = true
+        hoverPreviewPill.layer?.borderWidth = 0.75
+        hoverPreviewPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        hoverPreviewPill.isHidden = true
+        hoverPreviewImage.imageScaling = .scaleProportionallyUpOrDown
+        hoverPreviewImage.wantsLayer = true
+        hoverPreviewImage.layer?.cornerRadius = 6
+        hoverPreviewImage.layer?.masksToBounds = true
+        hoverPreviewImage.frame = NSRect(x: 6, y: 24, width: 176, height: 99)
+        hoverPreviewLabel.textColor = .white
+        hoverPreviewLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        hoverPreviewLabel.alignment = .center
+        hoverPreviewLabel.lineBreakMode = .byTruncatingTail
+        hoverPreviewLabel.frame = NSRect(x: 6, y: 4, width: 176, height: 16)
+        hoverPreviewPill.addSubview(hoverPreviewImage)
+        hoverPreviewPill.addSubview(hoverPreviewLabel)
+        hoverPreviewPill.frame = NSRect(x: 0, y: 0, width: 188, height: 129)
+        content.addSubview(hoverPreviewPill)
+        NSLayoutConstraint.activate([
+            statusPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusPill.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            statusPill.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -80),
+            status.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 14),
+            status.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -14),
+            status.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 7),
+            status.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -7)
+        ])
+
+        layoutPlayer()
+        window.acceptsMouseMovedEvents = true
+        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if event.type == .mouseMoved || event.type == .scrollWheel {
+                guard let content = self.window.contentView else { return event }
+                let loc = event.locationInWindow
+                // Do not wake up AVPlayerView or bottom chrome when the pointer is outside the window.
+                if !content.bounds.contains(loc) {
+                    self.hoverPreviewPill.isHidden = true
+                    return event.type == .mouseMoved ? nil : event
+                }
+                // Moving/scrolling inside the right sidebar should not wake up video overlay controls.
+                if !self.view.frame.contains(loc) {
+                    self.hoverPreviewPill.isHidden = true
+                    return event
+                }
+                if event.type == .mouseMoved {
+                    self.updateHoverPreview(at: loc)
+                }
+            }
+            self.showChromeAndScheduleHide()
+            return event
+        }
+        showChromeAndScheduleHide()
+        let menu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit BiliDesk Player", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        menu.addItem(appMenuItem)
+        let playbackItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: ""); let playbackMenu = NSMenu(title: "播放"); playbackItem.submenu = playbackMenu; menu.addItem(playbackItem)
+        let qualities = NSMenuItem(title: "画质",action:nil,keyEquivalent:""); let qMenu = NSMenu(title:"画质"); qualities.submenu = qMenu; playbackMenu.addItem(qualities); qualityMenu = qMenu
+        let subtitlesItem = NSMenuItem(title: "字幕", action: nil, keyEquivalent: ""); let sMenu = NSMenu(title: "字幕"); subtitlesItem.submenu = sMenu; playbackMenu.addItem(subtitlesItem); subtitleMenu = sMenu
+        let rates = NSMenuItem(title: "播放倍速", action: nil, keyEquivalent: ""); let rMenu = NSMenu(title: "播放倍速"); rates.submenu = rMenu; playbackMenu.addItem(rates); rateMenu = rMenu
+        for rate in [50,75,100,125,150,175,200,300] { let item = NSMenuItem(title: "\(Double(rate) / 100)×", action: #selector(changeRate(_:)), keyEquivalent: ""); item.target = self; item.tag = rate; item.state = rate == 100 ? .on : .off; rMenu.addItem(item) }
+        let modes = NSMenuItem(title: "播放模式", action: nil, keyEquivalent: ""); let modesMenu = NSMenu(title: "播放模式"); modes.submenu = modesMenu; playbackMenu.addItem(modes); modeMenu = modesMenu
+        for (index,title) in ["单集播放", "循环当前", "顺序连播"].enumerated() { let item = NSMenuItem(title: title, action: #selector(changeMode(_:)), keyEquivalent: ""); item.target = self; item.tag = index; modesMenu.addItem(item) }; updateModeMenu()
+        let hideItem = NSMenuItem(title: "控制条隐藏速度", action: nil, keyEquivalent: ""); let hMenu = NSMenu(title: "控制条隐藏速度"); hideItem.submenu = hMenu; playbackMenu.addItem(hideItem); chromeHideMenu = hMenu
+        for (label, tenths) in [("0.5 秒（极快）", 5), ("1.0 秒（较快）", 10), ("1.5 秒（推荐）", 15), ("2.0 秒", 20), ("3.0 秒", 30), ("5.0 秒", 50)] {
+            let item = NSMenuItem(title: label, action: #selector(changeChromeHideDelay(_:)), keyEquivalent: "")
+            item.target = self; item.tag = tenths; hMenu.addItem(item)
+        }
+        updateChromeHideMenu()
+        let sleepItem = NSMenuItem(title: "定时停止", action: nil, keyEquivalent: ""); let slMenu = NSMenu(title: "定时停止"); sleepItem.submenu = slMenu; playbackMenu.addItem(sleepItem); sleepTimerMenu = slMenu
+        rebuildSleepTimerMenu()
+        let floating = NSMenuItem(title: "窗口置顶", action: #selector(toggleFloating(_:)), keyEquivalent: "t"); floating.keyEquivalentModifierMask = []; floating.target = self; playbackMenu.addItem(floating); floatingMenuItem = floating
+        NSApp.mainMenu = menu
+        updateSubtitleMenu()
+        if !selfTest || selectionSelfTest || fullListSelfTest {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if let editor = self.window.firstResponder as? NSTextView, editor.isFieldEditor {
+                if event.keyCode == 53 { self.window.makeFirstResponder(nil); return nil }
+                return event
+            }
+            switch event.keyCode {
+            case 49:
+                if self.player.rate == 0 { self.player.play() } else { self.player.pause() }
+            case 123: self.seek(by: -5)
+            case 124:
+                if event.isARepeat || self.rightArrowDown { return nil }
+                self.rightArrowDown = true
+                self.rightArrowBoostActive = false
+                self.rightArrowHoldTimer?.invalidate()
+                self.rightArrowHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.rightArrowDown else { return }
+                        self.rightArrowBoostActive = true
+                        self.rateBeforeBoost = self.player.rate
+                        let boost: Float = self.playbackRate < 2.0 ? 2.0 : 3.0
+                        self.player.rate = boost
+                        let label = boost == 2.0 ? "2×" : "3×"
+                        self.setStatus("▶▶ 正在 \(label) 倍速播放（松开恢复）")
+                        self.skipToastUntil = Date().addingTimeInterval(600)
+                    }
+                }
+            case 126: self.player.volume = min(1, self.player.volume + 0.1)
+            case 125: self.player.volume = max(0, self.player.volume - 0.1)
+            case 2: // D -> 聚焦弹幕输入框
+                if !self.danmakuInput.isHidden {
+                    self.showChromeAndScheduleHide()
+                    self.window.makeFirstResponder(self.danmakuInput)
+                }
+            case 3: self.window.toggleFullScreen(nil)
+            case 17: self.toggleFloating(nil) // T -> 窗口置顶
+            case 8: self.toggleDrawer(tab: 1) // C -> 评论
+            case 34: self.toggleDrawer(tab: 0) // I -> 简介
+            case 53:
+                if self.window.styleMask.contains(.fullScreen) { self.window.toggleFullScreen(nil) }
+                else { return event }
+            default: return event
+            }
+            return nil
+        }
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            guard let self, event.window === self.window, event.keyCode == 124 else { return event }
+            self.finishRightArrowPress(commitShortSeek: true)
+            return nil
+        }
+    }
+
+    func finishRightArrowPress(commitShortSeek: Bool) {
+        rightArrowHoldTimer?.invalidate()
+        rightArrowHoldTimer = nil
+        guard rightArrowDown else { return }
+        rightArrowDown = false
+        if rightArrowBoostActive {
+            rightArrowBoostActive = false
+            player.rate = rateBeforeBoost > 0 ? playbackRate : 0
+            skipToastUntil = nil
+            setStatus("")
+        } else if commitShortSeek {
+            seek(by: 5)
+        }
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        finishRightArrowPress(commitShortSeek: false)
+    }
+
+    func updateQualityMenu() {
+        qualityMenu?.removeAllItems()
+        guard descriptor?.bridgeUrl != nil else {
+            qualityButton.isHidden = true
+            return
+        }
+        qualityButton.isHidden = false
+        var currentLabel = "画质"
+        for quality in descriptor?.qualityOptions ?? [] where [16,32,64,74,80,112,116,120,125,126,127].contains(quality.qn) {
+            let item = NSMenuItem(title:quality.label,action:#selector(changeQuality(_:)),keyEquivalent:""); item.tag = quality.qn; item.target = self
+            let isCurrent = descriptor?.qualityQn == quality.qn
+            item.state = isCurrent ? .on : .off
+            if isCurrent {
+                currentLabel = quality.label.components(separatedBy: " ").first ?? quality.label
+            }
+            qualityMenu?.addItem(item)
+        }
+        let automatic = NSMenuItem(title:"自动最高（含 HDR / 4K / 8K）",action:#selector(changeQuality(_:)),keyEquivalent:""); automatic.target = self; automatic.tag = 0; qualityMenu?.addItem(automatic)
+        qualityButton.title = currentLabel
+    }
+
+    @objc func showQualityMenu(_ sender: NSButton) {
+        guard let menu = qualityMenu, menu.items.count > 0 else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    @objc func showRateMenu(_ sender: NSButton) {
+        guard let menu = rateMenu else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    @objc func showSleepTimerMenu(_ sender: NSButton) {
+        rebuildSleepTimerMenu()
+        guard let menu = sleepTimerMenu else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    func rebuildSleepTimerMenu() {
+        guard let menu = sleepTimerMenu else { return }
+        menu.removeAllItems()
+        let active = sleepDeadline != nil || sleepStopAfterCurrent
+
+        let offItem = NSMenuItem(title: "关闭定时", action: #selector(cancelSleepTimerClicked), keyEquivalent: "")
+        offItem.target = self
+        offItem.state = active ? .off : .on
+        menu.addItem(offItem)
+
+        if let deadline = sleepDeadline {
+            let rem = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
+            let info = NSMenuItem(title: "剩余时间：\(formatSleepRemaining(rem))", action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(info)
+        }
+        menu.addItem(.separator())
+
+        for mins in [15, 30, 45, 60, 90, 120] {
+            let item = NSMenuItem(title: "\(mins) 分钟后停止", action: #selector(selectSleepTimerMinutes(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = mins
+            menu.addItem(item)
+        }
+        let customItem = NSMenuItem(title: "自定义分钟数…", action: #selector(promptCustomSleepTimer), keyEquivalent: "")
+        customItem.target = self
+        menu.addItem(customItem)
+
+        let afterCurrent = NSMenuItem(title: "播完当前视频后停止", action: #selector(selectSleepAfterCurrent), keyEquivalent: "")
+        afterCurrent.target = self
+        afterCurrent.state = sleepStopAfterCurrent ? .on : .off
+        afterCurrent.isEnabled = descriptor?.liveDanmakuUrl == nil
+        menu.addItem(afterCurrent)
+
+        menu.addItem(.separator())
+
+        let pauseAction = NSMenuItem(title: "到期时：暂停播放", action: #selector(selectSleepAction(_:)), keyEquivalent: "")
+        pauseAction.target = self
+        pauseAction.tag = 0
+        pauseAction.state = sleepCloseWindow ? .off : .on
+        menu.addItem(pauseAction)
+
+        let closeAction = NSMenuItem(title: "到期时：关闭播放器", action: #selector(selectSleepAction(_:)), keyEquivalent: "")
+        closeAction.target = self
+        closeAction.tag = 1
+        closeAction.state = sleepCloseWindow ? .on : .off
+        menu.addItem(closeAction)
+    }
+
+    @objc func cancelSleepTimerClicked() { cancelSleepTimer(showToast: true) }
+
+    @objc func selectSleepTimerMinutes(_ sender: NSMenuItem) {
+        setSleepTimer(minutes: max(1, sender.tag))
+    }
+
+    @objc func promptCustomSleepTimer() {
+        let alert = NSAlert()
+        alert.messageText = "自定义定时停止"
+        alert.informativeText = "请输入定时停止的分钟数（1 ～ 600 分钟）："
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "开始定时")
+        alert.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        input.placeholderString = "例如 20"
+        input.stringValue = "20"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return }
+        guard let mins = Int(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), mins >= 1, mins <= 600 else {
+            showBriefToast("请输入 1 到 600 之间的整数分钟")
+            return
+        }
+        setSleepTimer(minutes: mins)
+    }
+
+    @objc func selectSleepAfterCurrent() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepStopAfterCurrent = true
+        updateSleepTimerButtonStyle()
+        rebuildSleepTimerMenu()
+        showBriefToast("已设置：播完当前视频后\(sleepCloseWindow ? "关闭播放器" : "暂停播放")")
+    }
+
+    @objc func selectSleepAction(_ sender: NSMenuItem) {
+        sleepCloseWindow = sender.tag == 1
+        rebuildSleepTimerMenu()
+        updateSleepTimerButtonStyle()
+        showBriefToast(sleepCloseWindow ? "定时到期后将关闭播放器" : "定时到期后将暂停播放")
+    }
+
+    func setSleepTimer(minutes: Int) {
+        sleepTimer?.invalidate()
+        sleepStopAfterCurrent = false
+        sleepDeadline = Date().addingTimeInterval(Double(minutes) * 60)
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let deadline = self.sleepDeadline else { return }
+                if Date() >= deadline {
+                    self.triggerSleepStop()
+                } else {
+                    self.updateSleepTimerButtonStyle()
+                }
+            }
+        }
+        if let sleepTimer { RunLoop.main.add(sleepTimer, forMode: .common) }
+        updateSleepTimerButtonStyle()
+        rebuildSleepTimerMenu()
+        showBriefToast("已设置 \(minutes) 分钟后\(sleepCloseWindow ? "关闭播放器" : "暂停播放")")
+    }
+
+    func cancelSleepTimer(showToast: Bool) {
+        let wasActive = sleepDeadline != nil || sleepStopAfterCurrent
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepStopAfterCurrent = false
+        updateSleepTimerButtonStyle()
+        rebuildSleepTimerMenu()
+        if showToast && wasActive { showBriefToast("已取消定时停止") }
+    }
+
+    func triggerSleepStop() {
+        let shouldClose = sleepCloseWindow
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepDeadline = nil
+        sleepStopAfterCurrent = false
+        updateSleepTimerButtonStyle()
+        rebuildSleepTimerMenu()
+        flushProgress(wait: shouldClose)
+        if shouldClose {
+            NSApp.terminate(nil)
+        } else {
+            player.pause()
+            showBriefToast("定时停止已触发，已暂停播放")
+        }
+    }
+
+    private func formatSleepRemaining(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    }
+
+    func updateSleepTimerButtonStyle() {
+        let pink = NSColor(srgbRed: 251/255, green: 114/255, blue: 153/255, alpha: 1)
+        let oldTitle = sleepTimerButton.title
+        if let deadline = sleepDeadline {
+            let rem = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
+            let text = formatSleepRemaining(rem)
+            sleepTimerButton.title = text
+            sleepTimerButton.imagePosition = .imageLeading
+            sleepTimerButton.contentTintColor = pink
+            sleepTimerButton.layer?.backgroundColor = pink.withAlphaComponent(0.22).cgColor
+            sleepTimerButton.toolTip = "定时停止倒计时 \(text)（到期将\(sleepCloseWindow ? "关闭播放器" : "暂停播放")，点击修改或取消）"
+        } else if sleepStopAfterCurrent {
+            sleepTimerButton.title = "播完停"
+            sleepTimerButton.imagePosition = .imageLeading
+            sleepTimerButton.contentTintColor = pink
+            sleepTimerButton.layer?.backgroundColor = pink.withAlphaComponent(0.22).cgColor
+            sleepTimerButton.toolTip = "已设置：播完当前视频后\(sleepCloseWindow ? "关闭播放器" : "暂停播放")（点击修改或取消）"
+        } else {
+            sleepTimerButton.title = ""
+            sleepTimerButton.imagePosition = .imageOnly
+            sleepTimerButton.contentTintColor = .white
+            sleepTimerButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            sleepTimerButton.toolTip = "定时停止播放（支持倒计时 / 播完本集）"
+        }
+        if sleepTimerButton.title != oldTitle { layoutPlayer() }
+    }
+
+    func reloadChapters() {
+        chapterTask?.cancel()
+        let version = generation
+        chapterTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "chapters")
+                let list = try JSONDecoder().decode([ChapterEntry].self, from: data)
+                guard version == self.generation, !Task.isCancelled else { return }
+                self.chapters = list
+                self.lastChapterIndex = -1
+                self.chapterButton.isHidden = list.isEmpty
+                if !list.isEmpty {
+                    self.chapterButton.title = "章节(\(list.count))"
+                    self.updateCurrentChapterLabel(seconds: self.player.currentTime().seconds)
+                }
+                self.layoutPlayer()
+            } catch { /* Chapters are optional. */ }
+        }
+    }
+
+    func updateCurrentChapterLabel(seconds: Double) {
+        guard !chapters.isEmpty, seconds.isFinite, seconds >= 0 else { return }
+        let ms = Int64(seconds * 1000)
+        var idx = -1
+        for (i, ch) in chapters.enumerated() where ms >= ch.fromMs && ms < ch.toMs { idx = i; break }
+        if idx == lastChapterIndex { return }
+        lastChapterIndex = idx
+        if idx >= 0 {
+            let name = chapters[idx].content
+            let short = name.count > 10 ? String(name.prefix(10)) + "…" : name
+            chapterButton.title = short
+            chapterButton.toolTip = "当前章节：\(chapters[idx].timeText) \(name)（点击切换）"
+        } else {
+            chapterButton.title = "章节(\(chapters.count))"
+            chapterButton.toolTip = "视频章节跳转"
+        }
+    }
+
+    @objc func showChapterMenu(_ sender: NSButton) {
+        guard !chapters.isEmpty else { return }
+        let menu = NSMenu(title: "视频章节")
+        let curMs = Int64(max(0, player.currentTime().seconds) * 1000)
+        for (i, ch) in chapters.enumerated() {
+            let item = NSMenuItem(title: "\(ch.timeText)  \(ch.content)", action: #selector(jumpToChapter(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            if curMs >= ch.fromMs && curMs < ch.toMs { item.state = .on }
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    @objc func jumpToChapter(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < chapters.count else { return }
+        let ch = chapters[idx]
+        let sec = Double(ch.fromMs) / 1000.0
+        player.seek(to: CMTime(seconds: sec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        showBriefToast("跳转到章节：\(ch.timeText) \(ch.content)")
+    }
+
+    func reloadVideoShot() {
+        videoShotTask?.cancel()
+        let version = generation
+        videoShotTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "videoshot")
+                guard !data.isEmpty else { return }
+                let payload = try JSONDecoder().decode(VideoShotPayload.self, from: data)
+                guard version == self.generation, !Task.isCancelled else { return }
+                if !payload.imageUrls.isEmpty && !payload.indexSeconds.isEmpty && payload.xLen > 0 && payload.yLen > 0 && payload.xSize > 0 && payload.ySize > 0 {
+                    self.videoShot = payload
+                }
+            } catch { /* Videoshot preview is optional. */ }
+        }
+    }
+
+    func updateHoverPreview(at loc: NSPoint) {
+        guard !selfTest, let shot = videoShot, let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 1 else {
+            hoverPreviewPill.isHidden = true; return
+        }
+        let vf = view.frame
+        let padX: CGFloat = 36
+        let minX = vf.minX + padX, maxX = vf.maxX - padX
+        guard maxX > minX, loc.x >= minX, loc.x <= maxX, loc.y >= 58, loc.y <= 128 else {
+            hoverPreviewPill.isHidden = true; return
+        }
+        let ratio = Double((loc.x - minX) / (maxX - minX))
+        let sec = max(0, min(dur, ratio * dur))
+        let secInt = Int(sec)
+        // Binary search last frame timestamp <= secInt
+        var lo = 0, hi = shot.indexSeconds.count - 1, frameIdx = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if shot.indexSeconds[mid] <= secInt { frameIdx = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        let perSheet = shot.xLen * shot.yLen
+        let sheetIdx = frameIdx / perSheet
+        guard sheetIdx >= 0 && sheetIdx < shot.imageUrls.count else { hoverPreviewPill.isHidden = true; return }
+        let localIdx = frameIdx % perSheet
+        let row = localIdx / shot.xLen
+        let col = localIdx % shot.xLen
+
+        let h = secInt / 3600, m = (secInt % 3600) / 60, s = secInt % 60
+        let timeStr = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+        let ms = Int64(sec * 1000)
+        if let ch = chapters.first(where: { ms >= $0.fromMs && ms < $0.toMs }) {
+            hoverPreviewLabel.stringValue = "\(timeStr) · \(ch.content)"
+        } else {
+            hoverPreviewLabel.stringValue = timeStr
+        }
+
+        let pillW: CGFloat = 188, pillH: CGFloat = 129
+        let px = max(vf.minX + 12, min(vf.maxX - pillW - 12, loc.x - pillW / 2))
+        hoverPreviewPill.frame = NSRect(x: px, y: 132, width: pillW, height: pillH)
+        hoverPreviewPill.isHidden = false
+
+        if let cg = spriteCache[sheetIdx] {
+            let cropRect = CGRect(x: col * shot.xSize, y: row * shot.ySize, width: shot.xSize, height: shot.ySize)
+            if let cropped = cg.cropping(to: cropRect) {
+                hoverPreviewImage.image = NSImage(cgImage: cropped, size: NSSize(width: shot.xSize, height: shot.ySize))
+            }
+        } else if !spriteLoading.contains(sheetIdx), let url = URL(string: shot.imageUrls[sheetIdx]) {
+            spriteLoading.insert(sheetIdx)
+            let version = generation
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.spriteLoading.remove(sheetIdx) }
+                var req = URLRequest(url: url); req.timeoutInterval = 8
+                req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                if let (data, _) = try? await URLSession.shared.data(for: req),
+                   let img = NSImage(data: data),
+                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                   version == self.generation {
+                    self.spriteCache[sheetIdx] = cg
+                }
+            }
+        }
+    }
+
+    @objc func showSubtitleMenu(_ sender: NSButton) {
+        updateSubtitleMenu()
+        guard let menu = subtitleMenu else { return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    func reloadSubtitleList() {
+        subtitleListTask?.cancel()
+        let version = generation
+        subtitleListTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "subtitles")
+                try Task.checkCancellation()
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(SubtitleListPayload.self, from: data)
+                self.subtitleTracks = payload.tracks
+                self.subtitleHasLogin = payload.hasLogin
+                self.updateSubtitleMenu()
+            } catch {
+                guard version == self.generation else { return }
+                self.updateSubtitleMenu()
+            }
+        }
+    }
+
+    func updateSubtitleMenu() {
+        guard let menu = subtitleMenu else { return }
+        menu.removeAllItems()
+        if subtitleTracks.isEmpty {
+            let hint = subtitleHasLogin ? "当前视频暂无 CC / AI 字幕" : "暂无字幕（登录 B 站账号可获取 AI/CC 字幕）"
+            let empty = NSMenuItem(title: hint, action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            let off = NSMenuItem(title: "关闭字幕", action: #selector(disableSubtitles), keyEquivalent: "")
+            off.target = self
+            off.state = (!subtitleOverlay.enabled && !usingNativeCC) ? .on : .off
+            menu.addItem(off)
+            menu.addItem(NSMenuItem.separator())
+
+            let header = NSMenuItem(title: "主字幕（高清叠层）", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for track in subtitleTracks {
+                let title = track.isAi ? "\(track.label) · AI" : track.label
+                let item = NSMenuItem(title: title, action: #selector(selectPrimarySubtitle(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = track.lan
+                item.state = (subtitleOverlay.enabled && activePrimarySubtitleLan == track.lan) ? .on : .off
+                menu.addItem(item)
+            }
+
+            if subtitleTracks.count >= 2 {
+                menu.addItem(NSMenuItem.separator())
+                let dualItem = NSMenuItem(title: "副字幕（双语同时显示）", action: nil, keyEquivalent: "")
+                let dualMenu = NSMenu(title: "副字幕")
+                let dualOff = NSMenuItem(title: "关闭副字幕", action: #selector(clearSecondarySubtitle), keyEquivalent: "")
+                dualOff.target = self
+                dualOff.state = activeSecondarySubtitleLan == nil ? .on : .off
+                dualMenu.addItem(dualOff)
+                dualMenu.addItem(NSMenuItem.separator())
+                for track in subtitleTracks {
+                    let title = track.isAi ? "\(track.label) · AI" : track.label
+                    let item = NSMenuItem(title: title, action: #selector(selectSecondarySubtitle(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = track.lan
+                    item.state = activeSecondarySubtitleLan == track.lan ? .on : .off
+                    dualMenu.addItem(item)
+                }
+                dualItem.submenu = dualMenu
+                menu.addItem(dualItem)
+            }
+
+            menu.addItem(NSMenuItem.separator())
+            let nativeItem = NSMenuItem(title: "使用系统原生 CC 渲染（支持画中画）", action: #selector(enableNativeCC), keyEquivalent: "")
+            nativeItem.target = self
+            nativeItem.state = usingNativeCC ? .on : .off
+            menu.addItem(nativeItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let styleItem = NSMenuItem(title: "字幕样式", action: nil, keyEquivalent: "")
+        let styleMenu = NSMenu(title: "字幕样式")
+        for (label, scale) in [("字号：小", 85), ("字号：标准", 100), ("字号：大", 125), ("字号：特大", 150)] {
+            let item = NSMenuItem(title: label, action: #selector(changeSubtitleFontScale(_:)), keyEquivalent: "")
+            item.target = self; item.tag = scale
+            item.state = abs(Int(round(subtitleOverlay.fontScale * 100)) - scale) <= 2 ? .on : .off
+            styleMenu.addItem(item)
+        }
+        styleMenu.addItem(NSMenuItem.separator())
+        for (label, alpha) in [("背景：无底色描边", 0), ("背景：柔和半透明", 62), ("背景：深色护眼", 82)] {
+            let item = NSMenuItem(title: label, action: #selector(changeSubtitleBgAlpha(_:)), keyEquivalent: "")
+            item.target = self; item.tag = alpha
+            item.state = abs(Int(round(subtitleOverlay.backgroundAlpha * 100)) - alpha) <= 3 ? .on : .off
+            styleMenu.addItem(item)
+        }
+        styleItem.submenu = styleMenu
+        menu.addItem(styleItem)
+        updateSubtitleButtonStyle()
+    }
+
+    func setNativeLegibleSelection(enabled: Bool) {
+        guard let item = player.currentItem else { return }
+        Task { @MainActor in
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            if enabled, let opt = group.options.first {
+                item.select(opt, in: group)
+            } else {
+                item.select(nil, in: group)
+            }
+        }
+    }
+
+    @objc func disableSubtitles() {
+        subtitleCueTask?.cancel()
+        activePrimarySubtitleLan = nil
+        activeSecondarySubtitleLan = nil
+        usingNativeCC = false
+        subtitleOverlay.clear()
+        subtitleOverlay.enabled = false
+        setNativeLegibleSelection(enabled: false)
+        updateSubtitleMenu()
+    }
+
+    @objc func enableNativeCC() {
+        subtitleOverlay.enabled = false
+        activePrimarySubtitleLan = nil
+        activeSecondarySubtitleLan = nil
+        usingNativeCC = true
+        setNativeLegibleSelection(enabled: true)
+        updateSubtitleMenu()
+        setStatus("已切换系统原生 CC 字幕（可在控制条 CC 图标切换语言与样式）")
+        skipToastUntil = Date().addingTimeInterval(2.5)
+    }
+
+    @objc func selectPrimarySubtitle(_ sender: NSMenuItem) {
+        guard let lan = sender.representedObject as? String else { return }
+        loadSubtitleTrack(lan: lan, isSecondary: false)
+    }
+
+    @objc func selectSecondarySubtitle(_ sender: NSMenuItem) {
+        guard let lan = sender.representedObject as? String else { return }
+        loadSubtitleTrack(lan: lan, isSecondary: true)
+    }
+
+    @objc func clearSecondarySubtitle() {
+        activeSecondarySubtitleLan = nil
+        subtitleOverlay.setSecondary(cues: [])
+        subtitleOverlay.update(time: player.currentTime().seconds)
+        updateSubtitleMenu()
+    }
+
+    @objc func changeSubtitleFontScale(_ sender: NSMenuItem) {
+        subtitleOverlay.fontScale = CGFloat(sender.tag) / 100.0
+        updateSubtitleMenu()
+    }
+
+    @objc func changeSubtitleBgAlpha(_ sender: NSMenuItem) {
+        subtitleOverlay.backgroundAlpha = CGFloat(sender.tag) / 100.0
+        updateSubtitleMenu()
+    }
+
+    func loadSubtitleTrack(lan: String, isSecondary: Bool) {
+        let version = generation
+        guard let encoded = lan.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return }
+        subtitleCueTask?.cancel()
+        subtitleCueTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "subtitle?lan=\(encoded)")
+                try Task.checkCancellation()
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(SubtitleCuePayload.self, from: data)
+                self.usingNativeCC = false
+                self.setNativeLegibleSelection(enabled: false)
+                if isSecondary {
+                    self.activeSecondarySubtitleLan = payload.lan
+                    self.subtitleOverlay.setSecondary(cues: payload.cues)
+                } else {
+                    self.activePrimarySubtitleLan = payload.lan
+                    self.subtitleOverlay.setPrimary(cues: payload.cues)
+                }
+                self.subtitleOverlay.enabled = true
+                self.subtitleOverlay.update(time: self.player.currentTime().seconds)
+                self.updateSubtitleMenu()
+            } catch is CancellationError { }
+              catch {
+                guard version == self.generation else { return }
+                self.setStatus("字幕加载失败：\(error.localizedDescription)")
+                self.skipToastUntil = Date().addingTimeInterval(2.5)
+              }
+        }
+    }
+    @objc func changeQuality(_ sender: NSMenuItem) {
+        guard let d = descriptor, let bvid = d.bvid, let cid = d.cid,player.currentTime().seconds.isFinite else { return }
+        navigate(path:"quality",body:["bvid":bvid,"cid":cid,"qn":sender.tag,"position":max(0,Int64(player.currentTime().seconds))])
+    }
+    @objc func rotatePicture() {
+        rotatedVideo.quarterTurns = (rotatedVideo.quarterTurns + 1) % 4
+        rotatedVideo.isHidden = rotatedVideo.quarterTurns == 0
+        rotatedVideo.videoLayer.player = rotatedVideo.isHidden ? nil : player
+        rotatedVideo.needsLayout = true
+        rotatedVideo.layoutSubtreeIfNeeded()
+        rotateButton.toolTip = "画面旋转 \(rotatedVideo.quarterTurns * 90)°；点击继续顺时针旋转"
+        showChromeAndScheduleHide()
+    }
+    @objc func toggleFullScreen() { window.toggleFullScreen(nil) }
+
+    private func avkitControlsVisible() -> Bool {
+        func find(_ parent: NSView) -> Bool {
+            for sub in parent.subviews {
+                let name = String(describing: type(of: sub))
+                if name.contains("ControlsContainer") || name.contains("FloatingPlaybackControls") {
+                    return !sub.isHidden && sub.alphaValue > 0.05
+                }
+                if find(sub) { return true }
+            }
+            return false
+        }
+        return find(view)
+    }
+
+    func showChromeAndScheduleHide() {
+        chromeTimer?.invalidate()
+        if chromeHidden { chromeHidden = false; layoutPlayer() }
+        scheduleChromeHideCheck(deadline: Date().addingTimeInterval(max(chromeHideDelay, 4.5)), delay: chromeHideDelay)
+    }
+    private func scheduleChromeHideCheck(deadline: Date, delay: TimeInterval) {
+        chromeTimer?.invalidate()
+        chromeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Do not remove a focused search field or interrupt a drag/menu interaction.
+                if (self.window.firstResponder as? NSTextView)?.isFieldEditor == true || NSEvent.pressedMouseButtons != 0 {
+                    self.showChromeAndScheduleHide(); return
+                }
+                // Wait briefly if AVPlayerView's own floating bar is still visible so both disappear together.
+                if !self.selfTest && Date() < deadline && self.avkitControlsVisible() {
+                    self.scheduleChromeHideCheck(deadline: deadline, delay: 0.15)
+                    return
+                }
+                self.chromeHidden = true; self.layoutPlayer()
+            }
+        }
+    }
+    @objc func changeChromeHideDelay(_ sender: NSMenuItem) {
+        chromeHideDelay = min(8.0, max(0.5, Double(sender.tag) / 10.0))
+        updateChromeHideMenu()
+        showChromeAndScheduleHide()
+    }
+    func updateChromeHideMenu() {
+        let currentTenths = Int(round(chromeHideDelay * 10.0))
+        for item in chromeHideMenu?.items ?? [] {
+            item.state = item.tag == currentTenths ? .on : .off
+        }
+    }
+    @objc func changeRate(_ sender: NSMenuItem) {
+        playbackRate = Float(sender.tag) / 100; player.defaultRate = playbackRate; if player.rate != 0 { player.rate = playbackRate }
+        rateButton.title = sender.tag == 100 ? "1×" : "\(Double(sender.tag) / 100)×"
+        for item in sender.menu?.items ?? [] { item.state = item === sender ? .on : .off }
+    }
+    @objc func changeMode(_ sender: NSMenuItem) { playbackMode = sender.tag; updateModeMenu() }
+    func updateModeMenu() { for item in modeMenu?.items ?? [] { item.state = item.tag == playbackMode ? .on : .off } }
+    @objc func toggleFloating(_ sender: Any?) {
+        let on = window.level != .floating
+        window.level = on ? .floating : .normal
+        updateFloatingButtonStyle()
+        showBriefToast(on ? "已开启窗口置顶（可缩为带弹幕小窗）" : "已取消窗口置顶")
+    }
+    func updateFloatingButtonStyle() {
+        let on = window?.level == .floating
+        floatingMenuItem?.state = on ? .on : .off
+        let pink = NSColor(srgbRed: 251/255, green: 114/255, blue: 153/255, alpha: 1)
+        floatButton.contentTintColor = on ? pink : .white
+        floatButton.layer?.backgroundColor = on
+            ? pink.withAlphaComponent(0.22).cgColor
+            : NSColor.white.withAlphaComponent(0.08).cgColor
+        if let img = NSImage(systemSymbolName: on ? "pin.fill" : "pin", accessibilityDescription: on ? "取消置顶" : "窗口置顶") {
+            floatButton.image = img
+        }
+        floatButton.toolTip = on ? "已置顶（点击或按 T 取消置顶）" : "窗口置顶小窗（可带弹幕悬浮在最上层，快捷键 T）"
+    }
+
+    func layoutPlayer() {
+        guard let content = window?.contentView else { return }
+        let bounds = content.bounds
+        let drawerOpen = picker != nil
+        let width = drawerOpen ? min(410, max(340, bounds.width * 0.31)) : 0
+        let videoWidth = max(300, bounds.width - width)
+        // Video always occupies full height (minY == 0) so hiding the floating chrome never shifts the picture.
+        view.frame = NSRect(x: 0, y: 0, width: videoWidth, height: bounds.height)
+        sidebar.frame = NSRect(x: videoWidth, y: 0, width: width, height: bounds.height)
+        sidebar.isHidden = !drawerOpen
+        toolbar?.isHidden = chromeHidden
+        toolbarContainer.isHidden = chromeHidden
+        let hasBridge = descriptor?.bridgeUrl != nil
+        let canSendDanmaku = (descriptor?.liveDanmakuUrl != nil || hasBridge) && descriptor?.danmakuAvailable == true
+        danmakuInput.isHidden = !canSendDanmaku
+        danmakuSendButton.isHidden = !canSendDanmaku
+        selectButton.isHidden = !hasBridge
+        nextButton.isHidden = !hasBridge
+        detailsButton.isHidden = !hasBridge
+        commentsButton.isHidden = !hasBridge
+        rotateButton.isHidden = false
+        qualityButton.isHidden = descriptor?.qualityOptions?.isEmpty ?? true
+        if let toolbar {
+            toolbar.layoutSubtreeIfNeeded()
+            let toolbarContentWidth = max(120, ceil(toolbar.fittingSize.width))
+            toolbar.frame = NSRect(x: 0, y: 0, width: toolbarContentWidth, height: 40)
+            let maxBarWidth = max(160, videoWidth - 24)
+            let barWidth = min(maxBarWidth, toolbarContentWidth + 20)
+            toolbarContainer.frame = NSRect(x: floor((videoWidth - barWidth) / 2), y: 14, width: barWidth, height: 40)
+            toolbarScroll.frame = NSRect(x: 10, y: 0, width: max(1, barWidth - 20), height: 40)
+            let maxScrollX = max(0, toolbarContentWidth - toolbarScroll.contentView.bounds.width)
+            if toolbarScroll.contentView.bounds.origin.x > maxScrollX {
+                toolbarScroll.contentView.scroll(to: NSPoint(x: maxScrollX, y: 0))
+                toolbarScroll.reflectScrolledClipView(toolbarScroll.contentView)
+            }
+        }
+        subtitleOverlay.bottomInset = chromeHidden ? 30 : 76
+        edgeToggle.isHidden = chromeHidden || !hasBridge
+        edgeToggle.frame = NSRect(x: videoWidth - 30, y: max(0, (bounds.height - 64) / 2), width: 26, height: 64)
+        edgeToggle.image = NSImage(systemSymbolName: drawerOpen ? "chevron.right" : "chevron.left", accessibilityDescription: drawerOpen ? "收起侧栏" : "展开侧栏")
+        edgeToggle.toolTip = drawerOpen ? "收起右侧栏" : "展开简介 / 评论 / 选集"
+    }
+    func windowDidResize(_ notification: Notification) { layoutPlayer() }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        fullScreenButton.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: "退出全屏")
+        showChromeAndScheduleHide(); layoutPlayer()
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        fullScreenButton.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right", accessibilityDescription: "全屏")
+        showChromeAndScheduleHide(); layoutPlayer()
+    }
+    func updateButtons() {
+        let enabled = descriptor?.bridgeUrl != nil && !navigationBusy
+        selectButton.isEnabled = enabled; nextButton.isEnabled = enabled; detailsButton.isEnabled = enabled; commentsButton.isEnabled = enabled
+        edgeToggle.isEnabled = picker != nil || enabled
+        edgeToggle.isHidden = chromeHidden || descriptor?.bridgeUrl == nil
+    }
+
+    func bridgeRequest(path: String, body: [String: Any]? = nil) async throws -> (Data, Int) {
+        guard let raw = descriptor?.bridgeUrl, let base = URL(string: raw),
+              base.scheme == "http", base.host == "127.0.0.1", let token = descriptor?.bridgeToken else {
+            throw PlayerError(message: "此播放窗口没有连接到主程序，请重新打开视频")
+        }
+        var request = URLRequest(url: URL(string: path, relativeTo: base) ?? base.appendingPathComponent(path))
+        request.timeoutInterval = 90
+        request.setValue(token, forHTTPHeaderField: "X-BiliDesk-Token")
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let data: Data; let response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: request) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw PlayerError(message: "连接主程序失败，请保持 BiliDesk 主窗口开启后重试") }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            let error = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            throw PlayerError(message: error?["error"] as? String ?? "读取选集失败，请重试")
+        }
+        return (data, code)
+    }
+
+    func releaseNavigation() {
+        navigationBusy = false; updateButtons()
+        let pending = pendingEndGeneration; pendingEndGeneration = nil
+        if pending == generation && playbackMode == 2 { navigate(path: "next", body: [:]) }
+    }
+    @objc func openDetails() { toggleDrawer(tab: 0) }
+    @objc func openComments() { toggleDrawer(tab: 1) }
+
+    func toggleDrawer(tab: Int) {
+        guard descriptor?.bridgeUrl != nil else { return }
+        if picker != nil && activeDrawerTab == tab {
+            closePicker()
+            return
+        }
+        openDrawer(tab: tab)
+    }
+
+    func openDrawer(tab: Int) {
+        picker = sidebar
+        buildSidebar()
+        activeDrawerTab = tab
+        drawerTabs.selectedSegment = tab
+        applyDrawerTabVisibility()
+        layoutPlayer()
+        updateButtons()
+        if tab == 0 { loadDetailTabIfNeeded(force: false) }
+        else if tab == 1 { loadCommentsTabIfNeeded(force: false) }
+        else if tab == 2 { reloadPicker(runTest: false) }
+    }
+
+    @objc func drawerTabChanged() {
+        activeDrawerTab = drawerTabs.selectedSegment
+        applyDrawerTabVisibility()
+        if activeDrawerTab == 0 { loadDetailTabIfNeeded(force: false) }
+        else if activeDrawerTab == 1 { loadCommentsTabIfNeeded(force: false) }
+        else if activeDrawerTab == 2 && pickerGroups.isEmpty { reloadPicker(runTest: false) }
+    }
+
+    func applyDrawerTabVisibility() {
+        detailPanel.isHidden = activeDrawerTab != 0
+        commentsPanel.isHidden = activeDrawerTab != 1
+        episodesContainer.isHidden = activeDrawerTab != 2
+    }
+
+    func showBriefToast(_ message: String) {
+        setStatus(message)
+        skipToastUntil = Date().addingTimeInterval(2.4)
+    }
+
+    func seekToTimestamp(_ seconds: Double, label: String) {
+        let duration = player.currentItem?.duration.seconds ?? .infinity
+        let target = max(0, min(seconds, duration.isFinite ? duration : seconds))
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        showBriefToast("已空降到 \(label)")
+    }
+
+    func loadDetailTabIfNeeded(force: Bool) {
+        guard let bvid = descriptor?.bvid, !bvid.isEmpty else { return }
+        if !force && detailLoadedBvid == bvid { return }
+        detailLoadTask?.cancel()
+        detailPanel.showLoading("正在加载视频简介…")
+        let version = generation
+        detailLoadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "detail")
+                try Task.checkCancellation()
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(VideoDetailPayload.self, from: data)
+                self.detailLoadedBvid = bvid
+                self.detailPanel.maxDurationSeconds = self.player.currentItem?.duration.seconds ?? Double(self.descriptor?.durationSeconds ?? 0)
+                self.detailPanel.render(payload)
+            } catch is CancellationError { }
+              catch {
+                guard version == self.generation else { return }
+                self.detailPanel.showLoading("加载简介失败：\(error.localizedDescription)")
+              }
+        }
+    }
+
+    func loadCommentsTabIfNeeded(force: Bool) {
+        guard let bvid = descriptor?.bvid, !bvid.isEmpty else { return }
+        if !force && commentsLoadedBvid == bvid { return }
+        commentsLoadedBvid = bvid
+        commentsPanel.maxDurationSeconds = player.currentItem?.duration.seconds ?? Double(descriptor?.durationSeconds ?? 0)
+        commentsPanel.resetAndLoad()
+    }
+    @objc func sendDanmaku() {
+        guard !danmakuSending else { return }
+        let text = danmakuInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { window?.makeFirstResponder(nil); return }
+        let isLive = descriptor?.liveDanmakuUrl != nil
+        let maxLen = isLive ? 20 : 100
+        if text.count > maxLen {
+            showBriefToast(isLive ? "直播弹幕最多 20 字" : "视频弹幕最多 100 字")
+            return
+        }
+        danmakuSending = true
+        danmakuSendButton.isEnabled = false
+        let currentSec = player.currentTime().seconds
+        let progressMs = currentSec.isFinite && currentSec > 0 ? Int64(currentSec * 1000) : 0
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.danmakuSending = false
+                self.danmakuSendButton.isEnabled = true
+            }
+            do {
+                if let rawUrl = self.descriptor?.liveDanmakuUrl, let base = URL(string: rawUrl),
+                   base.scheme == "http", base.host == "127.0.0.1", let token = self.descriptor?.liveDanmakuToken {
+                    guard let url = URL(string: "live-danmaku/send", relativeTo: base) else { throw PlayerError(message: "无效的本地弹幕接口") }
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 15
+                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "mode": 1, "color": 0xFFFFFF])
+                    let (data, response) = try await URLSession.shared.data(for: req)
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    if code < 200 || code >= 300 {
+                        let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String ?? "发送失败 (\(code))"
+                        throw PlayerError(message: msg)
+                    }
+                    self.danmakuInput.stringValue = ""
+                    self.window?.makeFirstResponder(nil)
+                    self.showBriefToast("直播弹幕已发送")
+                } else if self.descriptor?.bridgeUrl != nil {
+                    _ = try await self.bridgeRequest(path: "danmaku/send", body: ["text": text, "progressMs": progressMs, "mode": 1, "color": 0xFFFFFF])
+                    self.danmakuInput.stringValue = ""
+                    self.window?.makeFirstResponder(nil)
+                    if self.danmakuOverlay.enabled {
+                        self.danmakuOverlay.addLocalVodDanmaku(text: text, time: currentSec.isFinite ? currentSec : 0)
+                    }
+                    self.showBriefToast("弹幕已发送")
+                } else {
+                    throw PlayerError(message: "当前播放窗口不支持发送弹幕")
+                }
+            } catch {
+                self.showBriefToast("发送弹幕失败：\(error.localizedDescription)")
+            }
+        }
+    }
+    @objc func toggleDanmaku() {
+        danmakuOverlay.enabled = !danmakuOverlay.enabled
+        updateDanmakuButtonStyle()
+        if descriptor?.liveDanmakuUrl != nil {
+            if danmakuOverlay.enabled { reloadDanmaku() }
+            else { danmakuTask?.cancel() }
+        } else if danmakuOverlay.enabled && !danmakuLoaded {
+            reloadDanmaku()
+        }
+    }
+    func reloadDanmaku() {
+        danmakuTask?.cancel()
+        let version = generation
+        if let rawUrl = descriptor?.liveDanmakuUrl, let base = URL(string: rawUrl),
+           base.scheme == "http", base.host == "127.0.0.1", let token = descriptor?.liveDanmakuToken {
+            danmakuOverlay.configureLive()
+            danmakuLoaded = true
+            danmakuButton.toolTip = "正在连接直播弹幕…"
+            danmakuTask = Task { [weak self] in
+                guard let self else { return }
+                var seq: Int64 = 0
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 20
+                let session = URLSession(configuration: config)
+                defer { session.invalidateAndCancel() }
+                while !Task.isCancelled && version == self.generation && self.danmakuOverlay.enabled {
+                    do {
+                        guard let url = URL(string: "live-danmaku?after=\(seq)", relativeTo: base) else { break }
+                        var request = URLRequest(url: url)
+                        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                        let (data, response) = try await session.data(for: request)
+                        try Task.checkCancellation()
+                        guard version == self.generation else { break }
+                        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                            try await Task.sleep(nanoseconds: 1_500_000_000)
+                            continue
+                        }
+                        let batch = try JSONDecoder().decode(LiveDanmakuBatch.self, from: data)
+                        seq = batch.nextSeq
+                        self.danmakuButton.toolTip = "\(batch.status)；显示范围、字号、透明度与屏蔽规则可在主程序设置中调整"
+                        if !batch.items.isEmpty {
+                            self.danmakuOverlay.pushLive(batch.items, options: batch.options)
+                        }
+                    } catch is CancellationError {
+                        break
+                    } catch {
+                        if Task.isCancelled || version != self.generation { break }
+                        self.danmakuButton.toolTip = "直播弹幕重连中…"
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    }
+                }
+            }
+            return
+        }
+        danmakuButton.toolTip = "正在读取弹幕…"
+        danmakuTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "danmaku")
+                try Task.checkCancellation()
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(DanmakuPayload.self, from: data)
+                self.danmakuOverlay.load(payload); self.danmakuLoaded = true
+                self.danmakuButton.toolTip = "已加载 \(payload.items.count) 条弹幕；显示范围、字号、透明度与屏蔽规则可在主程序设置中调整"
+            } catch is CancellationError { }
+              catch {
+                guard version == self.generation else { return }
+                self.danmakuOverlay.enabled = false
+                self.updateDanmakuButtonStyle()
+                self.danmakuButton.toolTip = "读取失败：\(error.localizedDescription)。点击重新加载；视频继续播放。"
+            }
+        }
+    }
+    @objc func nextClicked() { navigate(path: "next", body: [:]) }
+    func navigate(path: String, body: [String: Any]) {
+        guard !navigationBusy else { return }
+        flushProgress(wait: true)
+        navigationBusy = true; updateButtons()
+        navigationTask = Task { [self] in
+            defer { releaseNavigation() }
+            do {
+                let (data, code) = try await bridgeRequest(path: path, body: body)
+                try Task.checkCancellation()
+                if code == 204 {
+                    setStatus("已播完，没有下一集。可点击选集重新选择。"); skipToastUntil = Date().addingTimeInterval(3)
+                    if queueSelfTest { fail("Queue ended before second item decoded") }
+                    return
+                }
+                let next = try JSONDecoder().decode(Descriptor.self, from: data)
+                let keepSidebar = picker != nil
+                pickerLoadTask?.cancel()
+                load(next)
+                if keepSidebar { DispatchQueue.main.async { [weak self] in if let self, self.picker != nil { self.reloadPicker(runTest: false) } } }
+            } catch is CancellationError { }
+              catch {
+                // Navigation errors do not destroy the current playable item; manual retry remains possible.
+                setStatus("切换失败：\(error.localizedDescription)"); skipToastUntil = Date().addingTimeInterval(3)
+                if queueSelfTest { fail(error.localizedDescription) }
+              }
+        }
+    }
+
+    func buildSidebar() {
+        guard !sidebarBuilt else { return }; sidebarBuilt = true
+
+        drawerTabs.segmentStyle = .rounded
+        drawerTabs.selectedSegment = activeDrawerTab
+        drawerTabs.target = self
+        drawerTabs.action = #selector(drawerTabChanged)
+        drawerTabs.translatesAutoresizingMaskIntoConstraints = false
+
+        sidebarClose.target = self; sidebarClose.action = #selector(closePicker); sidebarClose.isBordered = false
+        sidebarClose.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "收起侧栏")
+        sidebarClose.imagePosition = .imageOnly
+        sidebarClose.contentTintColor = .secondaryLabelColor
+        sidebarClose.toolTip = "收起侧栏"
+        sidebarClose.translatesAutoresizingMaskIntoConstraints = false
+
+        // Configure DetailPanel & CommentsPanel callbacks
+        detailPanel.loadImage = { [weak self] raw in await self?.loadCover(raw) }
+        detailPanel.onSeek = { [weak self] secs, label in self?.seekToTimestamp(secs, label: label) }
+        detailPanel.onToast = { [weak self] msg in self?.showBriefToast(msg) }
+        detailPanel.onPlayBvid = { [weak self] bvid in self?.navigate(path: "play-bvid", body: ["bvid": bvid]) }
+        detailPanel.onInteract = { [weak self] action, extra in
+            guard let self else { return }
+            var body = extra; body["action"] = action
+            _ = try await self.bridgeRequest(path: "interact", body: body)
+        }
+        detailPanel.onFetchFavFolders = { [weak self] in
+            guard let self else { return [] }
+            let (data, _) = try await self.bridgeRequest(path: "fav-folders")
+            return try JSONDecoder().decode([FavFolderItem].self, from: data)
+        }
+
+        commentsPanel.loadImage = { [weak self] raw in await self?.loadCover(raw) }
+        commentsPanel.onSeek = { [weak self] secs, label in self?.seekToTimestamp(secs, label: label) }
+        commentsPanel.onToast = { [weak self] msg in self?.showBriefToast(msg) }
+        commentsPanel.onInteract = { [weak self] action, extra in
+            guard let self else { return }
+            var body = extra; body["action"] = action
+            _ = try await self.bridgeRequest(path: "interact", body: body)
+        }
+        commentsPanel.onFetchComments = { [weak self] mode, page in
+            guard let self else { throw PlayerError(message: "播放器已关闭") }
+            let (data, _) = try await self.bridgeRequest(path: "comments?mode=\(mode)&page=\(page)")
+            return try JSONDecoder().decode(CommentsPagePayload.self, from: data)
+        }
+        commentsPanel.onFetchReplies = { [weak self] root, page in
+            guard let self else { throw PlayerError(message: "播放器已关闭") }
+            let (data, _) = try await self.bridgeRequest(path: "replies?root=\(root)&page=\(page)")
+            return try JSONDecoder().decode(RepliesPagePayload.self, from: data)
+        }
+
+        // Episodes tab container
+        episodesContainer.translatesAutoresizingMaskIntoConstraints = false
+        sidebarHeader.font = .systemFont(ofSize: 13.5, weight: .semibold); sidebarHeader.textColor = .white
+        sidebarHeader.lineBreakMode = .byTruncatingTail
+        groupSelector.target = self; groupSelector.action = #selector(pickerGroupChanged)
+        pickerSearch.placeholderString = "搜索标题 / UP 主"; pickerSearch.delegate = self
+        let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title")); column.resizingMask = .autoresizingMask
+        pickerTable.addTableColumn(column); pickerTable.headerView = nil
+        pickerTable.rowHeight = 94; pickerTable.intercellSpacing = NSSize(width: 0, height: 4)
+        pickerTable.usesAlternatingRowBackgroundColors = false
+        pickerTable.backgroundColor = .clear
+        pickerTable.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        pickerTable.dataSource = self; pickerTable.delegate = self
+        pickerTable.target = self; pickerTable.action = #selector(pickerTableSelected)
+        pickerTable.allowsMultipleSelection = false; scroll.documentView = pickerTable
+        pickerProgress.font = .systemFont(ofSize: 10); pickerProgress.lineBreakMode = .byTruncatingTail
+        pickerRetry.font = .systemFont(ofSize: 11); pickerRetry.target = self; pickerRetry.action = #selector(retryPickerLoading)
+        for child in [sidebarHeader, groupSelector, pickerSearch, scroll, pickerProgress, pickerRetry] {
+            child.translatesAutoresizingMaskIntoConstraints = false; episodesContainer.addSubview(child)
+        }
+        NSLayoutConstraint.activate([
+            sidebarHeader.leadingAnchor.constraint(equalTo: episodesContainer.leadingAnchor, constant: 12), sidebarHeader.topAnchor.constraint(equalTo: episodesContainer.topAnchor, constant: 6), sidebarHeader.trailingAnchor.constraint(equalTo: episodesContainer.trailingAnchor, constant: -12), sidebarHeader.heightAnchor.constraint(equalToConstant: 20),
+            groupSelector.topAnchor.constraint(equalTo: sidebarHeader.bottomAnchor, constant: 8), groupSelector.leadingAnchor.constraint(equalTo: episodesContainer.leadingAnchor, constant: 12), groupSelector.trailingAnchor.constraint(equalTo: episodesContainer.trailingAnchor, constant: -12),
+            pickerSearch.topAnchor.constraint(equalTo: groupSelector.bottomAnchor, constant: 8), pickerSearch.leadingAnchor.constraint(equalTo: groupSelector.leadingAnchor), pickerSearch.trailingAnchor.constraint(equalTo: groupSelector.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: pickerSearch.bottomAnchor, constant: 10), scroll.leadingAnchor.constraint(equalTo: episodesContainer.leadingAnchor, constant: 6), scroll.trailingAnchor.constraint(equalTo: episodesContainer.trailingAnchor, constant: -6), scroll.bottomAnchor.constraint(equalTo: pickerProgress.topAnchor, constant: -8),
+            pickerProgress.leadingAnchor.constraint(equalTo: episodesContainer.leadingAnchor, constant: 12), pickerProgress.bottomAnchor.constraint(equalTo: episodesContainer.bottomAnchor, constant: -10), pickerProgress.trailingAnchor.constraint(lessThanOrEqualTo: pickerRetry.leadingAnchor, constant: -6),
+            pickerRetry.trailingAnchor.constraint(equalTo: episodesContainer.trailingAnchor, constant: -10), pickerRetry.centerYAnchor.constraint(equalTo: pickerProgress.centerYAnchor)
+        ])
+
+        sidebar.addSubview(drawerTabs)
+        sidebar.addSubview(sidebarClose)
+        sidebar.addSubview(detailPanel)
+        sidebar.addSubview(commentsPanel)
+        sidebar.addSubview(episodesContainer)
+
+        NSLayoutConstraint.activate([
+            drawerTabs.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 12),
+            drawerTabs.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 12),
+            drawerTabs.trailingAnchor.constraint(lessThanOrEqualTo: sidebarClose.leadingAnchor, constant: -8),
+            sidebarClose.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
+            sidebarClose.centerYAnchor.constraint(equalTo: drawerTabs.centerYAnchor),
+            sidebarClose.widthAnchor.constraint(equalToConstant: 22),
+            sidebarClose.heightAnchor.constraint(equalToConstant: 22)
+        ])
+        for panel in [detailPanel, commentsPanel, episodesContainer] {
+            NSLayoutConstraint.activate([
+                panel.topAnchor.constraint(equalTo: drawerTabs.bottomAnchor, constant: 8),
+                panel.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
+                panel.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+                panel.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor)
+            ])
+        }
+        applyDrawerTabVisibility()
+    }
+
+    @objc func showPicker() {
+        if picker != nil && activeDrawerTab == 2 { closePicker(); return }
+        reloadPicker()
+    }
+    func reloadPicker(runTest: Bool = true) {
+        if selectionSelfTest { FileHandle.standardError.write(Data("request picker busy=\(navigationBusy)\n".utf8)) }
+        guard !navigationBusy else { return }
+        navigationBusy = true; updateButtons()
+        picker = sidebar; buildSidebar(); activeDrawerTab = 2; drawerTabs.selectedSegment = 2; applyDrawerTabVisibility(); layoutPlayer()
+        pickerProgress.stringValue = "正在加载选集…"; pickerRetry.isHidden = true
+        navigationTask = Task { [self] in
+            defer { releaseNavigation() }
+            do {
+                let (data, _) = try await bridgeRequest(path: "state")
+                try Task.checkCancellation()
+                let state = try JSONDecoder().decode(NavigationState.self, from: data)
+                let selectedKind = pickerGroups.indices.contains(groupSelector.indexOfSelectedItem) ? pickerGroups[groupSelector.indexOfSelectedItem].kind : nil
+                pickerGroups = state.groups; pickerLoadError = nil
+                groupSelector.removeAllItems(); groupSelector.addItems(withTitles: state.groups.map { "\($0.title)（\($0.items.count)\($0.hasMore ? "+" : "")）" })
+                let preferred = selectedKind ?? (state.groups.contains(where: { $0.kind == "queue" }) ? "queue" : state.groups.first(where: { $0.kind == "parts" && $0.items.count > 1 })?.kind ?? state.groups.last?.kind ?? "parts")
+                if let i = state.groups.firstIndex(where: { $0.kind == preferred }) { groupSelector.selectItem(at: i) }
+                pickerGroupChanged()
+                if !selfTest, let currentRow = pickerItems.firstIndex(where: { $0.current }) { pickerTable.scrollRowToVisible(currentRow) }
+                if selectionSelfTest { FileHandle.standardError.write(Data("sidebar refreshed step: \(selectionTestSteps)\n".utf8)) }
+                if selectionSelfTest && runTest && selectionTestSteps == loadedItems {
+                    let kind = selectionTestSteps == 1 ? "parts" : "season"
+                    guard let groupIndex = pickerGroups.firstIndex(where: { $0.kind == kind }), pickerGroups[groupIndex].items.count > 1 else {
+                        fail("Selection fixture lacks expected group"); return
+                    }
+                    groupSelector.selectItem(at: groupIndex); pickerGroupChanged()
+                    guard pickerItems.count > 1 else { fail("Selection row missing"); return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self else { return }
+                        if let directory = ProcessInfo.processInfo.environment["BILIDESK_TEST_SNAPSHOT"], let content = self.window.contentView {
+                            content.layoutSubtreeIfNeeded(); content.displayIfNeeded()
+                            if let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                                content.cacheDisplay(in: content.bounds, to: rep)
+                                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent("picker-\(self.selectionTestSteps).png"))
+                            }
+                        }
+                        self.pickerTable.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+                        self.pickerTable.sendAction(self.pickerTable.action, to: self.pickerTable.target)
+                    }
+                }
+                startPickerLoading()
+            } catch is CancellationError { }
+              catch {
+                status.stringValue = error.localizedDescription; status.isHidden = false
+                pickerLoadError = error.localizedDescription; pickerProgress.stringValue = "加载失败，请重试"; pickerProgress.toolTip = error.localizedDescription; pickerRetry.isHidden = false
+                if selectionSelfTest || fullListSelfTest { fail(error.localizedDescription) }
+              }
+        }
+    }
+    @objc func pickerGroupChanged() { refreshPickerRows(preservePosition: false) }
+    func refreshPickerRows(preservePosition: Bool) {
+        let index = groupSelector.indexOfSelectedItem
+        guard pickerGroups.indices.contains(index) else { return }
+        let group = pickerGroups[index]
+        let offset = pickerTable.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        let selectedIndex = pickerItems.indices.contains(pickerTable.selectedRow) ? pickerItems[pickerTable.selectedRow].index : nil
+        let query = pickerSearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        pickerItems = group.items.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || ($0.author ?? "").localizedCaseInsensitiveContains(query) }
+        let currentPosition = group.items.first(where: { $0.current }).map { String($0.index + 1) } ?? "–"
+        let shortTitle = group.title.replacingOccurrences(of: "收藏夹队列 · ", with: "").replacingOccurrences(of: "UP 主合集 · ", with: "")
+        sidebarHeader.stringValue = "\(shortTitle)  \(currentPosition)/\(group.items.count)\(group.hasMore ? "+" : "")"
+        pickerTable.reloadData()
+        if preservePosition, let selectedIndex, let row = pickerItems.firstIndex(where: { $0.index == selectedIndex }) {
+            pickerTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else { pickerTable.deselectAll(nil) }
+        if preservePosition { pickerTable.enclosingScrollView?.contentView.scroll(to: offset) }
+        else { pickerTable.scroll(.zero) }
+        let queue = pickerGroups.first(where: { $0.kind == "queue" })
+        let loading = queue?.hasMore == true
+        let count = group.items.count
+        if let error = pickerLoadError {
+            pickerProgress.stringValue = "已显示 \(count) 项 · \(error)"; pickerProgress.toolTip = error
+        } else if loading {
+            pickerProgress.stringValue = "已显示 \(count) 项 · 正在加载全部收藏（\(queue!.items.count) 项）…"; pickerProgress.toolTip = nil
+        } else {
+            pickerProgress.stringValue = query.isEmpty ? "全部 \(count) 项" : "找到 \(pickerItems.count) / \(count) 项"; pickerProgress.toolTip = nil
+        }
+        pickerRetry.isHidden = pickerLoadError == nil
+    }
+    func controlTextDidChange(_ notification: Notification) {
+        if notification.object as AnyObject? === pickerSearch { refreshPickerRows(preservePosition: false) }
+    }
+    func numberOfRows(in tableView: NSTableView) -> Int { pickerItems.count }
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard pickerItems.indices.contains(row) else { return nil }
+        let identifier = NSUserInterfaceItemIdentifier("coverEpisodeCell")
+        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? CoverRowCell ?? CoverRowCell(frame: .zero)
+        cell.identifier = identifier
+        let item = pickerItems[row]
+        cell.titleLabel.stringValue = (item.current ? "▶ " : "") + item.title
+        cell.titleLabel.textColor = item.current ? NSColor.systemPink : NSColor.white
+        cell.layer?.backgroundColor = item.current ? NSColor.systemPink.withAlphaComponent(0.09).cgColor : NSColor.clear.cgColor
+        cell.authorLabel.stringValue = (item.author ?? "").isEmpty ? "" : "UP · " + (item.author ?? "")
+        cell.durationLabel.stringValue = " " + (item.duration ?? "") + " "; cell.durationLabel.isHidden = (item.duration ?? "").isEmpty
+        cell.toolTip = item.title
+        cell.thumbnailTask?.cancel()
+        let raw = item.cover ?? ""; cell.coverKey = raw
+        cell.coverView.image = NSImage(systemSymbolName: "play.rectangle", accessibilityDescription: "暂无封面")
+        if !raw.isEmpty {
+            if let image = coverCache.object(forKey: raw as NSString) { cell.coverView.image = image }
+            else {
+                cell.thumbnailTask = Task { [weak self, weak cell] in
+                    guard let self else { return }
+                    let image = await self.loadCover(raw)
+                    guard !Task.isCancelled, let cell, cell.coverKey == raw, let image else { return }
+                    cell.coverView.image = image
+                }
+            }
+        }
+        return cell
+    }
+    func loadCover(_ raw: String) async -> NSImage? {
+        if let cached = coverCache.object(forKey: raw as NSString) { return cached }
+        if let pending = coverTasks[raw] { await pending.value; return coverCache.object(forKey: raw as NSString) }
+        let pending = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            do {
+                let normalized = raw.hasPrefix("//") ? "https:" + raw : raw
+                guard let url = URL(string: normalized) else { return }
+                let data: Data
+                if url.isFileURL && self.selfTest {
+                    guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 4_194_304 else { return }
+                    data = try Data(contentsOf: url)
+                } else {
+                    guard url.scheme == "https" || url.scheme == "http" else { return }
+                    var request = URLRequest(url: url); request.timeoutInterval = 15
+                    request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                    if let ua = self.descriptor?.userAgent { request.setValue(ua, forHTTPHeaderField: "User-Agent") }
+                    let (file, response) = try await URLSession.shared.download(for: request)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                          (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 4_194_304 else { return }
+                    data = try Data(contentsOf: file)
+                }
+                try Task.checkCancellation()
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 320, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return }
+                let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                self.coverCache.setObject(image, forKey: raw as NSString, cost: cg.width * cg.height * 4)
+                self.coverDecodeCount += 1
+            } catch { }
+        }
+        coverTasks[raw] = pending
+        await pending.value
+        coverTasks.removeValue(forKey: raw)
+        return coverCache.object(forKey: raw as NSString)
+    }
+
+    @objc func pickerTableSelected() {
+        let groupIndex = groupSelector.indexOfSelectedItem; let row = pickerTable.selectedRow
+        guard pickerGroups.indices.contains(groupIndex), pickerItems.indices.contains(row) else { return }
+        navigate(path: "select", body: ["kind": pickerGroups[groupIndex].kind, "index": pickerItems[row].index])
+    }
+    func startPickerLoading() {
+        pickerLoadTask?.cancel()
+        guard let sheet = picker, pickerGroups.contains(where: { $0.kind == "queue" && $0.hasMore }) else {
+            checkFullListTest(); return
+        }
+        let version = generation
+        pickerLoadTask = Task { [weak self, weak sheet] in
+            guard let self, let sheet else { return }
+            do {
+                while !Task.isCancelled && self.picker === sheet && self.generation == version && self.pickerGroups.contains(where: { $0.kind == "queue" && $0.hasMore }) {
+                    try await Task.sleep(nanoseconds: 600_000_000)
+                    let (data, _) = try await self.bridgeRequest(path: "state/expand")
+                    try Task.checkCancellation()
+                    guard self.picker === sheet, self.generation == version else { return }
+                    let state = try JSONDecoder().decode(NavigationState.self, from: data)
+                    let selectedKind = self.pickerGroups.indices.contains(self.groupSelector.indexOfSelectedItem) ? self.pickerGroups[self.groupSelector.indexOfSelectedItem].kind : "parts"
+                    self.pickerGroups = state.groups; self.pickerLoadError = nil
+                    self.groupSelector.removeAllItems()
+                    self.groupSelector.addItems(withTitles: state.groups.map { "\($0.title)（\($0.items.count)\($0.hasMore ? "+" : "")）" })
+                    if let i = state.groups.firstIndex(where: { $0.kind == selectedKind }) { self.groupSelector.selectItem(at: i) }
+                    self.refreshPickerRows(preservePosition: true)
+                }
+                if !Task.isCancelled { self.checkFullListTest() }
+            } catch is CancellationError { }
+              catch {
+                guard self.picker === sheet, self.generation == version else { return }
+                self.pickerLoadError = "加载中断，可重试：\(error.localizedDescription)"
+                self.refreshPickerRows(preservePosition: true)
+                if self.fullListSelfTest { self.fail(error.localizedDescription) }
+              }
+        }
+    }
+    @objc func retryPickerLoading() {
+        pickerLoadError = nil
+        if pickerGroups.contains(where: { $0.kind == "queue" && $0.hasMore }) { refreshPickerRows(preservePosition: true); startPickerLoading() }
+        else { reloadPicker() }
+    }
+    func checkFullListTest() {
+        guard fullListSelfTest, !fullListSelectionSent, let groupIndex = pickerGroups.firstIndex(where: { $0.kind == "queue" }), !pickerGroups[groupIndex].hasMore else { return }
+        let count = pickerGroups[groupIndex].items.count
+        if !sidebarToggleTestPassed {
+            let original = player.currentItem
+            edgeToggle.performClick(nil)
+            guard picker == nil, abs(view.frame.width - window.contentView!.bounds.width) < 1 else { fail("Sidebar did not collapse"); return }
+            edgeToggle.performClick(nil)
+            guard picker != nil, sidebar.frame.width >= 320, player.currentItem === original else { fail("Sidebar toggle changed playback or layout"); return }
+            sidebarToggleTestPassed = true
+            return
+        }
+        guard count == 105 else { fail("Expected all 105 queue entries, got \(count)"); return }
+        for kind in ["parts", "season"] {
+            guard let i = pickerGroups.firstIndex(where: { $0.kind == kind }), pickerGroups[i].items.count == 1205 else { fail("Expected all 1205 \(kind) entries"); return }
+            groupSelector.selectItem(at: i); pickerSearch.stringValue = ""; pickerGroupChanged()
+            guard pickerTable.numberOfRows == 1205 else { fail("Table row count truncated"); return }
+            pickerSearch.stringValue = kind == "parts" ? "分P1205" : "合集1205"; refreshPickerRows(preservePosition: false)
+            guard pickerItems.count == 1 && pickerItems[0].index == 1204 else { fail("Last \(kind) entry missing"); return }
+        }
+        groupSelector.selectItem(at: groupIndex); pickerSearch.stringValue = ""; pickerGroupChanged()
+        pickerSearch.stringValue = "收藏105"; refreshPickerRows(preservePosition: false)
+        guard pickerItems.count == 1 && pickerItems[0].index == 104 else { fail("Search lost global queue index"); return }
+        verifiedListCounts = ["queue": 105, "parts": 1205, "season": 1205]; fullListSelectionSent = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self else { return }
+            self.pickerTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            self.pickerTable.sendAction(self.pickerTable.action, to: self.pickerTable.target)
+        }
+    }
+    @objc func closePicker() {
+        pickerLoadTask?.cancel(); pickerLoadTask = nil
+        picker = nil; sidebar.isHidden = true; layoutPlayer(); updateButtons()
+    }
+
+    func seek(by seconds: Double) {
+        let duration = player.currentItem?.duration.seconds ?? .infinity
+        let target = max(0, min(player.currentTime().seconds + seconds, duration.isFinite ? duration : .infinity))
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func url(_ value: String, relativeTo base: URL) throws -> URL {
+        if let result = URL(string: value), let scheme = result.scheme {
+            guard ["http", "https", "file"].contains(scheme.lowercased()) else { throw PlayerError(message: "Unsupported URL scheme") }
+            return result
+        }
+        return URL(fileURLWithPath: value, relativeTo: base).standardizedFileURL
+    }
+
+    func headers(_ descriptor: Descriptor) -> [String: String] {
+        var result: [String: String] = [:]
+        if let value = descriptor.referer { result["Referer"] = value }
+        if let value = descriptor.userAgent { result["User-Agent"] = value }
+        return result
+    }
+
+    // Stage DASH streams before composition: remote MP4 composition support varies by OS/CDN.
+    // A single local composition provides one clock for controls, seeking, buffering and rate.
+    func stage(_ source: URL, name: String, headers: [String: String], directory: URL) async throws -> URL {
+        if source.isFileURL { return source }
+        var request = URLRequest(url: source)
+        request.timeoutInterval = 300
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let delegate = DownloadProgress { [weak self] received, expected in
+            Task { @MainActor in
+                guard let self, !self.finished else { return }
+                let label = name == "video.mp4" ? "视频" : "音频"
+                self.downloadProgress[name] = expected > 0 ? "\(label) \(Int(Double(received) / Double(expected) * 100))%" : "\(label) \(received / 1_048_576) MB"
+                self.status.stringValue = "正在预载（每流上限 2 GB / 10 分钟）：" + self.downloadProgress.values.sorted().joined(separator: " · ")
+            }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 180
+        config.timeoutIntervalForResource = 1200
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (download, response) = try await session.download(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw PlayerError(message: "媒体下载失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+        }
+        let destination = directory.appendingPathComponent(name)
+        try FileManager.default.moveItem(at: download, to: destination)
+        return destination
+    }
+
+    func prepare(_ descriptor: Descriptor, relativeTo base: URL) async throws -> AVAsset {
+        if let cached = VideoCache.existing(descriptor) { return AVURLAsset(url:cached) }
+        if let raw = descriptor.progressiveUrl, let stream = URL(string:raw), stream.host == "127.0.0.1", stream.scheme == "http" {
+            let asset = AVURLAsset(url:stream); streamingAssets = [asset]; return asset
+        }
+        let video = AVURLAsset(url:try url(descriptor.videoUrl,relativeTo:base),options:["AVURLAssetHTTPHeaderFieldsKey":headers(descriptor)])
+        streamingAssets = [video]
+        guard let audio = descriptor.audioUrl, !audio.isEmpty else { return video }
+        let sound = AVURLAsset(url:try url(audio,relativeTo:base),options:["AVURLAssetHTTPHeaderFieldsKey":headers(descriptor)])
+        streamingAssets.append(sound)
+        return try await compose(video,sound)
+    }
+
+    func compose(_ videoAsset: AVAsset,_ audioAsset: AVAsset) async throws -> AVAsset {
+        async let videoTracks = videoAsset.loadTracks(withMediaType:.video)
+        async let audioTracks = audioAsset.loadTracks(withMediaType:.audio)
+        let (videos,audios) = try await (videoTracks,audioTracks)
+        guard let videoTrack = videos.first, let audioTrack = audios.first else { throw PlayerError(message:"DASH 流缺少视频或音频轨道") }
+        let composition = AVMutableComposition()
+        guard let vt = composition.addMutableTrack(withMediaType:.video,preferredTrackID:kCMPersistentTrackID_Invalid),
+              let at = composition.addMutableTrack(withMediaType:.audio,preferredTrackID:kCMPersistentTrackID_Invalid) else { throw PlayerError(message:"创建音视频时间轴失败") }
+        let vr = try await videoTrack.load(.timeRange), ar = try await audioTrack.load(.timeRange)
+        try vt.insertTimeRange(vr,of:videoTrack,at:vr.start)
+        try at.insertTimeRange(ar,of:audioTrack,at:ar.start)
+        vt.preferredTransform = try await videoTrack.load(.preferredTransform)
+        return composition
+    }
+
+    func preparePreloaded(_ descriptor: Descriptor, relativeTo base: URL) async throws -> AVAsset {
+        if let cached = VideoCache.existing(descriptor) { return AVURLAsset(url:cached) }
+        let videoURL = try url(descriptor.videoUrl, relativeTo: base)
+        let requestHeaders = headers(descriptor)
+        guard let audio = descriptor.audioUrl, !audio.isEmpty else {
+            if VideoCache.location(descriptor) != nil {
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BiliDeskPlayer-\(UUID().uuidString)",isDirectory:true); try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true); tempDirectory = directory
+                let staged = try await stage(videoURL,name:"video.mp4",headers:requestHeaders,directory:directory); let asset = AVURLAsset(url:staged)
+                if let cached = await VideoCache.store(asset,descriptor:descriptor) { return AVURLAsset(url:cached) }; return asset
+            }
+            return AVURLAsset(url: videoURL, options: ["AVURLAssetHTTPHeaderFieldsKey": requestHeaders])
+        }
+        let audioURL = try url(audio, relativeTo: base)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BiliDeskPlayer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        tempDirectory = directory
+        status.stringValue = "正在准备独立音视频流（首次播放需下载完成）…"
+        async let videoFile = stage(videoURL, name: "video.mp4", headers: requestHeaders, directory: directory)
+        async let audioFile = stage(audioURL, name: "audio.m4a", headers: requestHeaders, directory: directory)
+        let (v, a) = try await (videoFile, audioFile)
+        let videoAsset = AVURLAsset(url: v)
+        let audioAsset = AVURLAsset(url: a)
+        guard let videoTrack = try await videoAsset.loadTracks(withMediaType: .video).first,
+              let audioTrack = try await audioAsset.loadTracks(withMediaType: .audio).first else {
+            throw PlayerError(message: "DASH 流缺少视频或音频轨道；请选择 H.264 (codec 7) + AAC")
+        }
+        let composition = AVMutableComposition()
+        guard let vt = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let at = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            throw PlayerError(message: "创建音视频时间轴失败")
+        }
+        // Preserve each track's presentation offset, including AAC priming/edit-list offsets.
+        let vr = try await videoTrack.load(.timeRange)
+        let ar = try await audioTrack.load(.timeRange)
+        try vt.insertTimeRange(vr, of: videoTrack, at: vr.start)
+        try at.insertTimeRange(ar, of: audioTrack, at: ar.start)
+        vt.preferredTransform = try await videoTrack.load(.preferredTransform)
+        if let cached = await VideoCache.store(composition,descriptor:descriptor) { return AVURLAsset(url:cached) }
+        return composition
+    }
+
+    func flushProgress(wait: Bool = false) {
+        guard !selfTest, hasFrame, let d = descriptor, let base = d.bridgeUrl, let token = d.bridgeToken,
+              let bvid = d.bvid, !bvid.isEmpty, let cid = d.cid, cid > 0,
+              let url = URL(string: "progress", relativeTo: URL(string: base)),
+              player.currentTime().seconds.isFinite, player.currentTime().seconds >= 0 else { return }
+        if let resume = d.resumeSeconds, resume >= 3, !resumed { return }
+        var request = URLRequest(url: url); request.httpMethod = "POST"; request.timeoutInterval = 5
+        request.setValue(token, forHTTPHeaderField: "X-BiliDesk-Token"); request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["bvid": bvid, "cid": cid, "position": Int64(player.currentTime().seconds)])
+        let done = DispatchSemaphore(value: 0); URLSession.shared.dataTask(with: request) { _, _, _ in done.signal() }.resume()
+        if wait { _ = done.wait(timeout: .now() + 0.5) }
+        lastProgressSent = Date()
+    }
+
+    func tick() {
+        guard !finished && !playbackFailed else { return }
+        if let error = player.currentItem?.error { fail(error.localizedDescription); return }
+        if selfTest && Date().timeIntervalSince(startedAt) > 60 { fail("Self-test timed out after 60 seconds"); return }
+        let time = player.currentTime()
+        let nowPlaying = player.timeControlStatus == .playing && player.rate > 0
+        if (nowPlaying && Date().timeIntervalSince(lastProgressSent) >= 15) || (wasPlaying && !nowPlaying) { flushProgress() }
+        wasPlaying = nowPlaying
+        if let until = skipToastUntil, Date() > until { skipToastUntil = nil; if !playbackFailed { hideStatus() } }
+        subtitleOverlay.update(time: time.seconds)
+        updateCurrentChapterLabel(seconds: time.seconds)
+        // If user turns on a subtitle track via AVPlayerView's native CC button, avoid double-rendering with our custom overlay.
+        if let item = player.currentItem, let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            let nativeSelected = item.currentMediaSelection.selectedMediaOption(in: group) != nil
+            if nativeSelected && !usingNativeCC {
+                usingNativeCC = true
+                if subtitleOverlay.enabled {
+                    subtitleOverlay.enabled = false
+                    activePrimarySubtitleLan = nil
+                    activeSecondarySubtitleLan = nil
+                }
+                updateSubtitleButtonStyle()
+            } else if !nativeSelected && usingNativeCC {
+                usingNativeCC = false
+                updateSubtitleButtonStyle()
+            }
+        }
+        if player.timeControlStatus == .playing, let duration = player.currentItem?.duration.seconds, duration.isFinite,
+           let segment = sponsorSegments.first(where: { $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start && $0.end <= duration && time.seconds >= $0.start && time.seconds < $0.end && $0.end != lastSkipEnd }) {
+            lastSkipEnd = segment.end; player.seek(to: CMTime(seconds: segment.end, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            setStatus("已跳过社区标注片段：\(segment.category)"); skipToastUntil = Date().addingTimeInterval(2)
+        }
+        if danmakuSelfTest && danmakuLoaded && !danmakuScreenshotSaved && time.seconds >= 1.6 && danmakuOverlay.drawnCount > 0,
+           let path = ProcessInfo.processInfo.environment["BILIDESK_DANMAKU_SCREENSHOT"],
+           let png = danmakuOverlay.snapshotPNG() { try? png.write(to: URL(fileURLWithPath: path)); danmakuScreenshotSaved = true }
+        if let output = videoOutput {
+            if output.hasNewPixelBuffer(forItemTime: time),
+               output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) != nil { hasFrame = true; if firstFrameSeconds == nil { firstFrameSeconds = Date().timeIntervalSince(startedAt) } }
+        } else if let item = player.currentItem, item.status == .readyToPlay, item.presentationSize.width > 0 {
+            hasFrame = true; if firstFrameSeconds == nil { firstFrameSeconds = Date().timeIntervalSince(startedAt) }
+        }
+        if !hasFrame && !preloading && !streamingAssets.isEmpty && Date().timeIntervalSince(startedAt) > 20 { fail("流式首帧等待超时"); return }
+        if hasFrame, let item = player.currentItem {
+            let buffered = item.loadedTimeRanges.map { CMTimeRangeGetEnd($0.timeRangeValue).seconds - time.seconds }.max() ?? 0
+            if selfTest || buffered >= 30 || item.duration.seconds - time.seconds <= 1 { startBackgroundCache() }
+        }
+        if player.timeControlStatus == .playing {
+            if playingSince == nil { playingSince = Date() }
+            if !hasFrame && Date().timeIntervalSince(playingSince!) > 10 {
+                fail("已开始播放但未解码出画面，请关闭此窗口并重新打开视频（优先选择 H.264）。")
+                return
+            }
+            if initialTime == nil { initialTime = time.seconds }
+            let progress = time.seconds - (initialTime ?? time.seconds)
+            if fullListSelfTest && progress >= 0.75 && hasFrame && !fullListTestStarted && !navigationBusy {
+                fullListTestStarted = true; showPicker(); return
+            }
+            if selectionSelfTest && progress >= 0.75 && hasFrame && selectionTestSteps < 2 && loadedItems == selectionTestSteps + 1 && !navigationBusy {
+                selectionTestSteps += 1
+                reloadPicker()
+                return
+            }
+            if selfTest && progress >= testProgress && hasFrame && (!cacheStarted || cacheDone) && (!queueSelfTest || (loadedItems >= 2 && endEvents >= 1)) && (!selectionSelfTest || loadedItems >= 3) && (!fullListSelfTest || (loadedItems >= 2 && coverDecodeCount > 0)) && (!danmakuSelfTest || (progress >= 2 && danmakuLoaded && danmakuOverlay.drawnCount > 0)) {
+                finish(code: 0, result: ["ok": true, "videoTracks": trackCounts.video,
+                    "audioTracks": trackCounts.audio, "progressSeconds": progress, "positionSeconds": time.seconds, "decodedVideoFrame": true,
+                    "backend": "AVFoundation", "audioOutputVerified": false,
+                    "loadedItems": loadedItems, "endEvents": endEvents, "selectionButton": selectButton.isEnabled,
+                    "selectionTestSteps": selectionTestSteps,
+                    "queueRows": verifiedListCounts["queue"] ?? pickerGroups.first(where: { $0.kind == "queue" })?.items.count ?? 0,
+                    "partRows": verifiedListCounts["parts"] ?? pickerGroups.first(where: { $0.kind == "parts" })?.items.count ?? 0,
+                    "seasonRows": verifiedListCounts["season"] ?? pickerGroups.first(where: { $0.kind == "season" })?.items.count ?? 0,
+                    "sidebarVisible": picker != nil, "sidebarTogglePassed": sidebarToggleTestPassed,
+                    "coverDecodedCount": coverDecodeCount, "danmakuLoaded": danmakuLoaded, "danmakuDrawnCount": danmakuOverlay.drawnCount, "danmakuRenderFrames": danmakuOverlay.renderedFrameCount, "danmakuCollisions": danmakuOverlay.collisionCount(), "cacheHit": VideoCache.hit, "preloadFallback": preloading, "prepareSeconds": prepareSeconds, "firstFrameSeconds": firstFrameSeconds ?? -1])
+            }
+        }
+    }
+
+    func startBackgroundCache() {
+        guard !cacheStarted, !preloading, !VideoCache.hit, let d = descriptor, VideoCache.location(d) != nil, let asset = preparedAsset else { return }
+        cacheStarted = true
+        let version = generation
+        cacheTask = Task { [weak self] in
+            _ = await VideoCache.store(asset,descriptor:d)
+            guard let self, version == self.generation, !Task.isCancelled else { return }
+            self.cacheDone = true
+        }
+    }
+
+    func fail(_ message: String) {
+        let muxedHDR = descriptor?.progressiveUrl.flatMap { URL(string: $0) }?.lastPathComponent == "muxed.m3u8"
+        if !muxedHDR, !preloading, !VideoCache.hit, var retry = descriptor, let source = URL(string:retry.videoUrl), ["http","https"].contains(source.scheme ?? ""), source.pathExtension.lowercased() != "m3u8" {
+            let position = player.currentTime().seconds; if position.isFinite && position >= 3 { retry.resumeSeconds = Int64(position) }
+            FileHandle.standardError.write(Data("流式播放失败，回退完整预载：\(message)\n".utf8))
+            load(retry,preload:true); return
+        }
+        if !selfTest, VideoCache.hit, var fresh = descriptor { VideoCache.invalidate(fresh); fresh.cacheDirectory = nil; load(fresh); return }
+        if !muxedHDR, !selfTest, var next = descriptor, let replacement = next.backupUrls?.first {
+            next.backupUrls = Array((next.backupUrls ?? []).dropFirst().prefix(3)); next.videoUrl = replacement; next.progressiveUrl = nil
+            let position = player.currentTime().seconds; if position.isFinite && position >= 3 { next.resumeSeconds = Int64(position) }
+            load(next); return
+        }
+        playbackFailed = true
+        if selfTest || window == nil {
+            finish(code: 1, result: ["ok": false, "error": message, "videoTracks": trackCounts.video, "audioTracks": trackCounts.audio, "hasFrame": hasFrame, "loadedItems": loadedItems, "selectionTestSteps": selectionTestSteps, "navigationBusy": navigationBusy])
+        } else {
+            player.pause()
+            setStatus(muxedHDR ? "HDR 播放失败，请从画质菜单切换至 1080P。" : "播放失败：\(message)")
+            FileHandle.standardError.write(Data((message + "\n").utf8))
+        }
+    }
+    func finish(code: Int32, result: [String: Any]) {
+        guard !finished else { return }
+        finished = true
+        if let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        }
+        cleanup()
+        exit(code)
+    }
+    func cleanup() {
+        generation += 1
+        navigationTask?.cancel()
+        sponsorTask?.cancel()
+        danmakuTask?.cancel()
+        subtitleListTask?.cancel()
+        subtitleCueTask?.cancel()
+        detailLoadTask?.cancel()
+        pickerLoadTask?.cancel()
+        for pending in coverTasks.values { pending.cancel() }; coverTasks.removeAll()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver); self.stallObserver = nil }
+        task?.cancel(); cacheTask?.cancel()
+        for asset in streamingAssets { asset.cancelLoading() }; streamingAssets = []
+        timer?.invalidate()
+        chromeTimer?.invalidate()
+        sleepTimer?.invalidate(); sleepTimer = nil
+        if let activityMonitor { NSEvent.removeMonitor(activityMonitor); self.activityMonitor = nil }
+        rotatedVideo.videoLayer.player = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        VideoCache.release()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        if let keyUpMonitor { NSEvent.removeMonitor(keyUpMonitor); self.keyUpMonitor = nil }
+        rightArrowHoldTimer?.invalidate(); rightArrowHoldTimer = nil
+        if let tempDirectory { try? FileManager.default.removeItem(at: tempDirectory) }
+    }
+    func playerViewWillStartPicture(inPicture playerView: AVPlayerView) {
+        pictureInPictureActive = true
+    }
+    func playerViewDidStartPicture(inPicture playerView: AVPlayerView) {
+        pictureInPictureActive = true
+    }
+    func playerView(_ playerView: AVPlayerView, failedToStartPictureInPictureWithError error: Error) {
+        pictureInPictureActive = false
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+    func playerViewShouldAutomaticallyDismissAtPicture(inPictureStart playerView: AVPlayerView) -> Bool {
+        true
+    }
+    func playerView(_ playerView: AVPlayerView, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        completionHandler(true)
+    }
+    func playerViewDidStopPicture(inPicture playerView: AVPlayerView) {
+        pictureInPictureActive = false
+        if window?.isVisible != true && window?.isMiniaturized != true {
+            flushProgress(wait: true)
+            NSApp.terminate(nil)
+        }
+    }
+    func windowWillClose(_ notification: Notification) {
+        if pictureInPictureActive { return }
+        flushProgress(wait: true)
+        NSApp.terminate(nil)
+    }
+    func applicationWillTerminate(_ notification: Notification) { flushProgress(wait: true); cleanup() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !pictureInPictureActive }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { window?.deminiaturize(nil); window?.makeKeyAndOrderFront(nil) }
+        return true
+    }
+}
+
+MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--self-test-web-login") {
+        let good = HTTPCookie(properties:[.domain:".bilibili.com",.path:"/",.name:"SESSDATA",.value:"fixture"])!
+        let bad = HTTPCookie(properties:[.domain:"evilbilibili.com",.path:"/",.name:"SESSDATA",.value:"fixture"])!
+        let ignored = HTTPCookie(properties:[.domain:".bilibili.com",.path:"/",.name:"not_exported",.value:"fixture"])!
+        let ok = WebLoginApp.trusted(good) && !WebLoginApp.trusted(bad) && !WebLoginApp.trusted(ignored) && WebLoginApp.trustedHost("passport.bilibili.com") && !WebLoginApp.trustedHost("bilibili.com.evil.invalid")
+        print("{\"cookieBoundaryPassed\":\(ok)}"); exit(ok ? 0 : 1)
+    }
+    let application = NSApplication.shared
+    func applyAppIcon() {
+        let exeDir = Bundle.main.executableURL?.deletingLastPathComponent()
+        let candidates: [URL?] = [
+            exeDir?.deletingLastPathComponent().appendingPathComponent("AppIcon.icns"),
+            exeDir?.appendingPathComponent("AppIcon.icns"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("assets/app.png")
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: url.path), let icon = NSImage(contentsOf: url) {
+                application.applicationIconImage = icon
+                return
+            }
+        }
+    }
+    signal(SIGTERM, SIG_IGN)
+    let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    termSource.setEventHandler {
+        MainActor.assumeIsolated { application.terminate(nil) }
+    }
+    termSource.resume()
+    if CommandLine.arguments.contains("--web-login") {
+        let login = WebLoginApp(); application.setActivationPolicy(.regular); applyAppIcon(); application.delegate = login
+        withExtendedLifetime((login, termSource)) { application.run() }; exit(0)
+    }
+    let delegate = PlayerApp()
+    if CommandLine.arguments.contains("--self-test-player-ui") {
+        application.setActivationPolicy(.prohibited)
+        delegate.selfTest = true
+        delegate.setupWindow()
+        var checks: [String: Bool] = [:]
+        checks["avkitPresentationDisabled"] = !delegate.view.showsFullScreenToggleButton
+        checks["systemFullscreenAction"] = delegate.fullScreenButton.action == #selector(PlayerApp.toggleFullScreen)
+        checks["pipDelegateWired"] = delegate.view.pictureInPictureDelegate === delegate
+        checks["windowNotReleasedWhenClosed"] = !delegate.window.isReleasedWhenClosed
+        delegate.playerViewWillStartPicture(inPicture: delegate.view)
+        checks["pipBlocksLastWindowTerminate"] = !delegate.applicationShouldTerminateAfterLastWindowClosed(application)
+        delegate.pictureInPictureActive = false
+        checks["nonPipAllowsLastWindowTerminate"] = delegate.applicationShouldTerminateAfterLastWindowClosed(application)
+        delegate.danmakuOverlay.frame = NSRect(x: 0, y: 0, width: 1200, height: 730)
+        delegate.danmakuOverlay.enabled = true
+        delegate.danmakuOverlay.configureLive()
+        delegate.danmakuOverlay.pushLive([LiveDanmakuItem(id: 1, text: "直播弹幕测试", mode: 1, color: 0xFFFFFF)], options: DanmakuOptions(areaPercent: 50, opacityPercent: 80, fontScalePercent: 100, speedLevel: 2, colorful: true))
+        checks["liveDanmakuDrawn"] = delegate.danmakuOverlay.drawnCount == 1
+        delegate.danmakuOverlay.clear()
+        delegate.window.setContentSize(NSSize(width: 420, height: 260))
+        delegate.layoutPlayer()
+        checks["windowCanShrinkTo420"] = delegate.window.contentView!.bounds.width <= 421
+            && delegate.toolbarContainer.frame.width <= 400
+        delegate.setSleepTimer(minutes: 15)
+        let sleepActive = delegate.sleepDeadline != nil && !delegate.sleepTimerButton.title.isEmpty
+        delegate.cancelSleepTimer(showToast: false)
+        checks["sleepTimerWorks"] = sleepActive && delegate.sleepDeadline == nil && delegate.sleepTimerButton.title.isEmpty
+        let tsView = TimestampTextView(text: "空降 01:23 和 1:02:35", maxSeconds: 7200, onSeek: nil)
+        checks["timestampTextSafe"] = tsView.string.contains("01:23")
+        for turn in 1...4 {
+            delegate.rotatePicture()
+            checks["rotation\(turn * 90)"] = delegate.rotatedVideo.quarterTurns == turn % 4
+                && delegate.rotatedVideo.isHidden == (turn == 4)
+        }
+        for fullscreen in [false, true] {
+            // Check window-sized and screen-sized layouts; real Space transitions remain a manual check.
+            delegate.window.setContentSize(fullscreen ? NSSize(width: 1920, height: 1080) : NSSize(width: 1180, height: 720))
+            delegate.picker = delegate.sidebar
+            delegate.showChromeAndScheduleHide(); delegate.layoutPlayer()
+            checks["sidebarVisible\(fullscreen)"] = !delegate.sidebar.isHidden
+            RunLoop.main.run(until: Date().addingTimeInterval(delegate.chromeHideDelay + 0.25))
+            checks["idleHidden\(fullscreen)"] = delegate.chromeHidden && delegate.toolbar.isHidden
+                && delegate.toolbarContainer.isHidden && !delegate.sidebar.isHidden && delegate.view.frame.minY == 0
+            delegate.showChromeAndScheduleHide()
+            checks["activityRestores\(fullscreen)"] = !delegate.chromeHidden && !delegate.toolbar.isHidden
+                && !delegate.toolbarContainer.isHidden && !delegate.sidebar.isHidden && delegate.view.frame.minY == 0
+            delegate.closePicker()
+            checks["drawerClosed\(fullscreen)"] = delegate.sidebar.isHidden
+                && abs(delegate.view.frame.width - delegate.window.contentView!.bounds.width) < 1
+        }
+        delegate.cleanup()
+        let passed = checks.values.allSatisfy { $0 }
+        let data = try! JSONSerialization.data(withJSONObject: ["passed": passed, "checks": checks], options: [.sortedKeys])
+        print(String(decoding: data, as: UTF8.self))
+        exit(passed ? 0 : 1)
+    }
+    let isHeadlessSelfTest = CommandLine.arguments.contains(where: { $0.hasPrefix("--self-test") && $0 != "--self-test-select" && $0 != "--self-test-full-list" })
+    application.setActivationPolicy(isHeadlessSelfTest ? .prohibited : .regular)
+    if !isHeadlessSelfTest { applyAppIcon() }
+    application.delegate = delegate
+    withExtendedLifetime((delegate, termSource)) { application.run() }
+}

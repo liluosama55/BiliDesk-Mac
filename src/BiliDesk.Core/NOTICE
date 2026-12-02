@@ -1,0 +1,21 @@
+BiliDesk.Core is a portable adaptation of BiliDesk by ABING1111.
+Upstream: https://github.com/ABING1111/BiliDesk
+License: GNU General Public License version 3; full text in LICENSE.
+
+Copied upstream sources: Services/ApiClient.cs, Services/PassportService.cs,
+Services/SessionManager.cs, Services/CdnService.cs, Models/Models.cs,
+Models/CdnOption.cs, Models/QualityPreference.cs, Helpers/HttpDefaults.cs,
+Helpers/Hashing.cs, Helpers/DanmakuParser.cs.
+
+Mac-port changes: net8.0 portable project; UI-independent diagnostics and
+screen-resolution provider; Application Support paths with BILIDESK_DATA_DIR
+isolation; atomic 0600 session/settings storage; UI-free settings service;
+explicit cookie handling; WBI mixin truncated to 32 characters and previous
+signature removed before retry signing. No upstream files were modified.
+
+0.4.0 Mac additions: UI-free search history, per-account dynamic baselines,
+playback progress and IPC controls, downloads with offline descriptors,
+filtered danmaku and SponsorBlock support, GitHub Mac update checking,
+macOS theme/scaling preferences and WebKit official-login integration.
+The Mac UI and Swift player/cache are supplied alongside this portable core.
+Original GPL notices and authorship in copied sources are retained.

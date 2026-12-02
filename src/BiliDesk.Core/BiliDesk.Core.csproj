@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>BiliDesk</RootNamespace>
+    <AssemblyName>BiliDesk.Core</AssemblyName>
+    <PackageLicenseExpression>GPL-3.0-only</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/ABING1111/BiliDesk</RepositoryUrl>
+  </PropertyGroup>
+</Project>
