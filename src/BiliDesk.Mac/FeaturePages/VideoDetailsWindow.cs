@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
@@ -17,8 +18,10 @@ public sealed class VideoDetailsWindow : Window
     private readonly StackPanel info = new() { Spacing = 12 };
     private readonly StackPanel comments = new() { Spacing = 12 };
     private readonly StackPanel related = new() { Spacing = 10 };
-    private readonly TextBox entry = new() { Watermark = "评论内容，点击发送才提交", MaxLength = 1000, AcceptsReturn = true, MinHeight = 80 };
+    private readonly TextBox entry = new() { Watermark = "评论内容，点击发送才提交（支持添加图片）", MaxLength = 1000, AcceptsReturn = true, MinHeight = 80 };
     private readonly TextBlock replying = Text("");
+    private readonly WrapPanel pendingImageChips = new() { Margin = new Thickness(0, 2, 0, 2) };
+    private readonly List<string> pendingImagePaths = new();
     private readonly Button like = new() { Content = "点赞" };
     private readonly Button later = new() { Content = "添加稍后再看" };
     private readonly Button follow = new() { Content = "关注 UP 主" };
@@ -53,8 +56,63 @@ public sealed class VideoDetailsWindow : Window
         var commentBody = new StackPanel { Spacing = 10 };
         var sort = new WrapPanel(); sort.Children.Add(Action("热门评论", async () => { if (commentsBusy) return; mode = 3; commentPage = 1; await LoadComments(); })); sort.Children.Add(Action("最新评论", async () => { if (commentsBusy) return; mode = 2; commentPage = 1; await LoadComments(); }));
         sort.Children.Add(Action("更多评论", async () => { if (commentsBusy) return; commentPage++; await LoadComments(); })); commentBody.Children.Add(sort);
-        commentBody.Children.Add(replying); commentBody.Children.Add(entry);
-        var send = new WrapPanel(); send.Children.Add(Action("发送评论 / 回复", async () => { RequireDetail(); var value = entry.Text?.Trim(); if (string.IsNullOrEmpty(value)) throw new InvalidOperationException("请输入评论内容"); var r = await api.PostCommentAsync(detail!.Aid,value,replyRoot,replyParent); Ensure(r.ok,r.err); entry.Text = ""; ClearReply(); commentPage = 1; await LoadComments(); })); send.Children.Add(Action("取消回复对象", () => { ClearReply(); return Task.CompletedTask; })); commentBody.Children.Add(send); commentBody.Children.Add(comments);
+        commentBody.Children.Add(replying); commentBody.Children.Add(entry); commentBody.Children.Add(pendingImageChips);
+        var send = new WrapPanel();
+        send.Children.Add(Action("添加图片", async () =>
+        {
+            if (pendingImagePaths.Count >= 9) { status.Text = "评论最多添加 9 张图片"; return; }
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "选择评论图片（最多 9 张）",
+                AllowMultiple = true,
+                FileTypeFilter = new[]
+                {
+                    new FilePickerFileType("图片文件") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp" } }
+                }
+            });
+            foreach (var f in files)
+            {
+                if (pendingImagePaths.Count >= 9) break;
+                var localPath = f.TryGetLocalPath();
+                if (!string.IsNullOrWhiteSpace(localPath) && File.Exists(localPath))
+                    pendingImagePaths.Add(localPath);
+            }
+            RebuildImageChips();
+        }));
+        send.Children.Add(Action("发送评论 / 回复", async () =>
+        {
+            RequireDetail();
+            var value = entry.Text?.Trim() ?? "";
+            if (string.IsNullOrEmpty(value) && pendingImagePaths.Count == 0)
+                throw new InvalidOperationException("请输入评论内容或添加图片");
+            List<ApiClient.UploadedCommentImage>? uploaded = null;
+            if (pendingImagePaths.Count > 0)
+            {
+                uploaded = new List<ApiClient.UploadedCommentImage>();
+                for (int i = 0; i < pendingImagePaths.Count; i++)
+                {
+                    status.Text = $"正在上传图片 ({i + 1}/{pendingImagePaths.Count})…";
+                    var path = pendingImagePaths[i];
+                    var bytes = await File.ReadAllBytesAsync(path);
+                    var ext = Path.GetExtension(path).ToLowerInvariant();
+                    var mime = ext switch { ".png" => "image/png", ".gif" => "image/gif", ".webp" => "image/webp", _ => "image/jpeg" };
+                    var up = await api.UploadCommentImageAsync(bytes, Path.GetFileName(path), mime);
+                    Ensure(up.ok && up.image is not null, up.err);
+                    uploaded.Add(up.image!);
+                }
+            }
+            var r = await api.PostCommentAsync(detail!.Aid, value, replyRoot, replyParent, uploaded);
+            Ensure(r.ok, r.err);
+            entry.Text = "";
+            pendingImagePaths.Clear();
+            RebuildImageChips();
+            ClearReply();
+            status.Text = uploaded is { Count: > 0 } ? "带图评论已发送" : "评论已发送";
+            commentPage = 1;
+            await LoadComments();
+        }));
+        send.Children.Add(Action("取消回复对象", () => { ClearReply(); return Task.CompletedTask; }));
+        commentBody.Children.Add(send); commentBody.Children.Add(comments);
         tabs.ItemsSource = new[] { new TabItem { Header = "简介", Content = new ScrollViewer { Content = info } }, new TabItem { Header = "评论", Content = new ScrollViewer { Content = commentBody } }, new TabItem { Header = "相关推荐", Content = new ScrollViewer { Content = related } } };
         tabs.SelectionChanged += async (_,_) => { if (detail is null) return; if (tabs.SelectedIndex == 1 && comments.Children.Count == 0) await LoadComments(); if (tabs.SelectedIndex == 2 && !relatedLoaded) await LoadRelated(); };
         root.Children.Add(tabs); Content = MacTheme.WrapDialog(this, root, "视频详情与互动"); Opened += async (_,_) => await Load(); Closed += (_,_) => alive = false;
@@ -71,6 +129,24 @@ public sealed class VideoDetailsWindow : Window
         finally { if (alive) button.IsEnabled = true; }
     }
     private static void Ensure(bool ok,string? err) { if (!ok) throw new InvalidOperationException(err ?? "操作未成功"); }
+    private void RebuildImageChips()
+    {
+        pendingImageChips.Children.Clear();
+        for (int i = 0; i < pendingImagePaths.Count; i++)
+        {
+            var idx = i;
+            var name = Path.GetFileName(pendingImagePaths[i]);
+            var chip = new Button
+            {
+                Content = $"{name} ×",
+                FontSize = 12,
+                Padding = new Thickness(8, 3),
+                Margin = new Thickness(0, 0, 6, 4)
+            };
+            chip.Click += (_, _) => { if (idx < pendingImagePaths.Count) { pendingImagePaths.RemoveAt(idx); RebuildImageChips(); } };
+            pendingImageChips.Children.Add(chip);
+        }
+    }
     private void RequireDetail() { if (detail is null) throw new InvalidOperationException("视频信息尚未加载"); }
     private async Task Load()
     {
@@ -131,12 +207,14 @@ public sealed class VideoDetailsWindow : Window
     {
         var body = new StackPanel { Spacing = 7 }; body.Children.Add(Text($"{(item.IsPinned ? "[置顶] " : "")}{item.UserName} {item.LevelText}{(item.IsUp ? " [UP]" : "")} · {item.RcTime} · {item.Location}",12)); body.Children.Add(Text(item.Content));
         var actions = new WrapPanel(); Button? commentLike = null, dislike = null;
-        commentLike = Action((item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount, async () => { var r = await api.CommentLikeAsync(detail!.Aid,item.Rpid,!item.IsLiked); Ensure(r.ok,r.err); item.IsLiked = !item.IsLiked; if (item.IsLiked) item.IsDisliked = false; commentLike!.Content = item.IsLiked ? "已赞" : "赞"; });
+        commentLike = Action((item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount, async () => { var r = await api.CommentLikeAsync(detail!.Aid,item.Rpid,!item.IsLiked); Ensure(r.ok,r.err); item.IsLiked = !item.IsLiked; item.LikeCount = Math.Max(0, item.LikeCount + (item.IsLiked ? 1 : -1)); if (item.IsLiked) item.IsDisliked = false; commentLike!.Content = (item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount; });
         dislike = Action(item.IsDisliked ? "取消点踩" : "点踩", async () => { var r = await api.CommentDislikeAsync(detail!.Aid,item.Rpid,!item.IsDisliked); Ensure(r.ok,r.err); item.IsDisliked = !item.IsDisliked; if (item.IsDisliked) item.IsLiked = false; dislike!.Content = item.IsDisliked ? "取消点踩" : "点踩"; }); actions.Children.Add(commentLike); actions.Children.Add(dislike);
         actions.Children.Add(Action("回复", () => { replyRoot = root; replyParent = item.Rpid; replying.Text = "回复 @" + item.UserName; entry.Focus(); return Task.CompletedTask; }));
         var replies = new StackPanel { Spacing = 8, Margin = new Thickness(16,0,0,0) }; int page = 1; var seen = new HashSet<long>();
         if (item.Rpid == root) actions.Children.Add(Action("查看更多回复", async () => { var r = await api.GetReplyRepliesAsync(detail!.Aid,root,page); Ensure(r.ok,r.err); page++; foreach (var reply in r.items) if (seen.Add(reply.Rpid)) replies.Children.Add(CommentRow(reply,root)); }));
-        var card = new Border { Child = body, Padding = new Thickness(14), BorderThickness = new Thickness(1), BorderBrush = Brushes.Gray, CornerRadius = new CornerRadius(6) };
+        var card = new Border { Child = body, Padding = new Thickness(14), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10) };
+        card[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("CardBackground");
+        card[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("BorderBrush");
         if (item.CanDelete)
         {
             actions.Children.Add(Action("删除", async () => {

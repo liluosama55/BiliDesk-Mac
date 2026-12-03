@@ -1,29 +1,123 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using BiliDesk.Models;
 
 namespace BiliDesk.Services;
 
-/// <summary>Portable settings; visual preferences are plain data, with no UI framework dependency.</summary>
+/// <summary>Portable settings with validation, clamping, change events, and coalesced disk writes.</summary>
 public sealed class SettingsStore : AppSettings
 {
     public static SettingsStore Instance { get; private set; } = new();
     private static string FilePath => Path.Combine(AppPaths.DataDir, "settings.json");
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly object _saveGate = new();
+    private CancellationTokenSource? _debounceCts;
+
+    public event Action? DanmakuSettingsChanged;
+    public event Action? SponsorBlockChanged;
+    public event Action? LayoutChanged;
+    public event Action? CdnChanged;
+    public event Action? DownloadDirChanged;
+
     public void Load()
     {
         try
         {
             if (!File.Exists(FilePath)) return;
-            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath));
+            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), JsonOptions);
             if (loaded is not null)
+            {
                 foreach (var property in typeof(AppSettings).GetProperties())
-                    if (property.CanRead && property.CanWrite) property.SetValue(this, property.GetValue(loaded));
+                    if (property.CanRead && property.CanWrite)
+                        property.SetValue(this, property.GetValue(loaded));
+                Sanitize();
+            }
         }
         catch (Exception error) { CoreDiagnostics.ReportError(error); }
     }
+
+    public void Sanitize()
+    {
+        UiScalePercent = Math.Clamp(UiScalePercent, 80, 150);
+        CardColumns = CardColumns is 0 ? 0 : Math.Clamp(CardColumns, 2, 8);
+        PlayerVolume = Math.Clamp(PlayerVolume, 0, 100);
+        PlayerChromeHideSeconds = Math.Round(Math.Clamp(PlayerChromeHideSeconds, 0.5, 8.0), 1);
+        MacCapsuleScalePercent = Math.Clamp(MacCapsuleScalePercent, 75, 140);
+        DanmakuAreaPercent = Math.Clamp(DanmakuAreaPercent, 25, 100);
+        DanmakuOpacityPercent = Math.Clamp(DanmakuOpacityPercent, 20, 100);
+        DanmakuFontScalePercent = Math.Clamp(DanmakuFontScalePercent, 50, 300);
+        DanmakuSpeedLevel = Math.Clamp(DanmakuSpeedLevel, 0, 4);
+        PreferredQualityQn = QualityPreference.Normalize(PreferredQualityQn);
+        SponsorBlockCategories = SponsorCategories.Sanitize(SponsorBlockCategories);
+        if (CdnOption.ById(CdnManualId) is null) CdnManualId = CdnOption.Fallback.Id;
+        if (!Enum.IsDefined(typeof(AppTheme), ThemeMode)) ThemeMode = AppTheme.System;
+        if (!Enum.IsDefined(typeof(CdnSelectMode), CdnMode)) CdnMode = CdnSelectMode.Auto;
+        HiddenSidebarSections ??= new List<string>();
+        DanmakuBlockKeywords ??= "";
+        AccentColor ??= "";
+        MacUpdateChannel = MacUpdateChannel == "preview" ? "preview" : "stable";
+        if (string.IsNullOrWhiteSpace(MacUpdateRepository)) MacUpdateRepository = "ABING1111/BiliDesk";
+    }
+
     public void Save()
     {
-        try { PrivateFile.WriteAllText(FilePath, JsonSerializer.Serialize<AppSettings>(this, new JsonSerializerOptions { WriteIndented = true })); }
-        catch (Exception error) { CoreDiagnostics.ReportError(error); }
+        Sanitize();
+        lock (_saveGate)
+        {
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = null;
+            try
+            {
+                PrivateFile.WriteAllText(FilePath, JsonSerializer.Serialize<AppSettings>(this, JsonOptions));
+            }
+            catch (Exception error) { CoreDiagnostics.ReportError(error); }
+        }
     }
+
+    /// <summary>Coalesced background save for high-frequency controls like sliders.</summary>
+    public void SaveDebounced(int delayMs = 220)
+    {
+        Sanitize();
+        CancellationToken token;
+        lock (_saveGate)
+        {
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = new CancellationTokenSource();
+            token = _debounceCts.Token;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, token).ConfigureAwait(false);
+                lock (_saveGate)
+                {
+                    if (token.IsCancellationRequested) return;
+                    PrivateFile.WriteAllText(FilePath, JsonSerializer.Serialize<AppSettings>(this, JsonOptions));
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception error) { CoreDiagnostics.ReportError(error); }
+        });
+    }
+
     public void Flush() => Save();
+
+    public void NotifyDanmakuChanged() => DanmakuSettingsChanged?.Invoke();
+    public void NotifySponsorBlockChanged() => SponsorBlockChanged?.Invoke();
+    public void NotifyLayoutChanged() => LayoutChanged?.Invoke();
+    public void NotifyDownloadDirChanged() => DownloadDirChanged?.Invoke();
+    public void NotifyCdnChanged()
+    {
+        CdnService.Instance.InvalidateCache();
+        CdnChanged?.Invoke();
+    }
 }

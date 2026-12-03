@@ -84,8 +84,9 @@ public static class MacTheme
 
         var accentStyle = new Style(x => x.OfType<Button>().Class("accent-btn"));
         accentStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("AccentBrush")));
-        accentStyle.Setters.Add(new Setter(TemplatedControl.ForegroundProperty, Brushes.White));
+        accentStyle.Setters.Add(new Setter(TemplatedControl.ForegroundProperty, new DynamicResourceExtension("TextOnAccentBrush")));
         accentStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        accentStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(16)));
         accentStyle.Setters.Add(new Setter(TemplatedControl.FontWeightProperty, FontWeight.SemiBold));
         app.Styles.Add(accentStyle);
 
@@ -93,27 +94,67 @@ public static class MacTheme
         accentHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("AccentHoverBrush")));
         app.Styles.Add(accentHover);
 
-        var navStyle = new Style(x => x.OfType<Button>().Class("nav-item"));
-        navStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(9)));
-        navStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
-        navStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
-        navStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(12, 7.5)));
-        app.Styles.Add(navStyle);
+        var dangerStyle = new Style(x => x.OfType<Button>().Class("danger-btn"));
+        dangerStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("DangerSoftBrush")));
+        dangerStyle.Setters.Add(new Setter(TemplatedControl.ForegroundProperty, new DynamicResourceExtension("DangerTextBrush")));
+        dangerStyle.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, new DynamicResourceExtension("DangerBorderBrush")));
+        dangerStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(9)));
+        app.Styles.Add(dangerStyle);
 
-        var navHover = new Style(x => x.OfType<Button>().Class("nav-item").Class(":pointerover"));
-        navHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("NavHoverBackground")));
-        app.Styles.Add(navHover);
+        var authorNavStyle = new Style(x => x.OfType<Button>().Class("author-nav"));
+        authorNavStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(8)));
+        authorNavStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        authorNavStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        authorNavStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(0)));
+        authorNavStyle.Setters.Add(new Setter(Avalonia.Layout.Layoutable.HeightProperty, 58.0));
+        authorNavStyle.Setters.Add(new Setter(Avalonia.Input.InputElement.CursorProperty, new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)));
+        app.Styles.Add(authorNavStyle);
+
+        var authorNavHover = new Style(x => x.OfType<Button>().Class("author-nav").Class(":pointerover"));
+        authorNavHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("NavHoverBackground")));
+        app.Styles.Add(authorNavHover);
+
+        var partitionItemStyle = new Style(x => x.OfType<Button>().Class("partition-item"));
+        partitionItemStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(6)));
+        partitionItemStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        partitionItemStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        partitionItemStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(6, 0)));
+        partitionItemStyle.Setters.Add(new Setter(Avalonia.Layout.Layoutable.HeightProperty, 34.0));
+        partitionItemStyle.Setters.Add(new Setter(Avalonia.Input.InputElement.CursorProperty, new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)));
+        app.Styles.Add(partitionItemStyle);
+
+        var partitionItemHover = new Style(x => x.OfType<Button>().Class("partition-item").Class(":pointerover"));
+        partitionItemHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("NavHoverBackground")));
+        app.Styles.Add(partitionItemHover);
+
+        var subTabStyle = new Style(x => x.OfType<Button>().Class("sub-tab"));
+        subTabStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(8)));
+        subTabStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        subTabStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        subTabStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(10, 6)));
+        app.Styles.Add(subTabStyle);
+
+        var subTabHover = new Style(x => x.OfType<Button>().Class("sub-tab").Class(":pointerover"));
+        subTabHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("NavHoverBackground")));
+        app.Styles.Add(subTabHover);
+
+        var chipStyle = new Style(x => x.OfType<Button>().Class("glass-chip"));
+        chipStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(15)));
+        chipStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(1)));
+        chipStyle.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, new DynamicResourceExtension("SubtleBorderBrush")));
+        chipStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        chipStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(13, 5.5)));
+        app.Styles.Add(chipStyle);
 
         var cardBtnStyle = new Style(x => x.OfType<Button>().Class("video-card"));
         cardBtnStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
         cardBtnStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
         cardBtnStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(0)));
-        cardBtnStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(14)));
+        cardBtnStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(12)));
         app.Styles.Add(cardBtnStyle);
 
         var cardBtnHover = new Style(x => x.OfType<Button>().Class("video-card").Class(":pointerover"));
         cardBtnHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
-        cardBtnHover.Setters.Add(new Setter(Visual.OpacityProperty, 0.96));
         app.Styles.Add(cardBtnHover);
 
         var textBoxStyle = new Style(x => x.OfType<TextBox>());
@@ -139,7 +180,7 @@ public static class MacTheme
         ApplyScale();
         if (!SettingsStore.Instance.MacReduceMotion)
         {
-            host.Opacity = 0.88;
+            host.Opacity = 0.90;
             host.AttachedToVisualTree += (_, _) => host.Opacity = 1;
         }
         return host;
@@ -175,44 +216,76 @@ public static class MacTheme
         UpdatePalette();
     }
 
+    private static double RelativeLuminance(Color c)
+    {
+        static double Lin(byte ch)
+        {
+            double s = ch / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B);
+    }
+
     public static void UpdatePalette()
     {
         if (Application.Current is not { } app) return;
         bool dark = app.ActualThemeVariant == ThemeVariant.Dark;
-        string accentHex = "#FB7299";
-        string accentHoverHex = "#FF85A8";
-        if (!string.IsNullOrWhiteSpace(SettingsStore.Instance.AccentColor) && Color.TryParse(SettingsStore.Instance.AccentColor, out var parsed))
+
+        Color accent = Color.Parse("#FB7299");
+        var rawAccent = SettingsStore.Instance.AccentColor?.Trim() ?? "";
+        if (rawAccent.Equals("system", StringComparison.OrdinalIgnoreCase))
         {
-            accentHex = parsed.ToString();
-            accentHoverHex = Color.FromArgb(parsed.A,
-                (byte)Math.Min(255, parsed.R + 18),
-                (byte)Math.Min(255, parsed.G + 18),
-                (byte)Math.Min(255, parsed.B + 18)).ToString();
+            if (app.PlatformSettings?.GetColorValues() is { AccentColor1: var sys } && sys.A > 0)
+                accent = Color.FromRgb(sys.R, sys.G, sys.B);
+        }
+        else if (!string.IsNullOrWhiteSpace(rawAccent) && Color.TryParse(rawAccent, out var parsed))
+        {
+            accent = Color.FromRgb(parsed.R, parsed.G, parsed.B);
         }
 
-        var colors = new Dictionary<string, string>
-        {
-            ["PageBackground"] = dark ? "#EB12151E" : "#EDF4F6FB",
-            ["SidebarBackground"] = dark ? "#C4181C28" : "#D4FFFFFF",
-            ["SurfaceBackground"] = dark ? "#1B202E" : "#FFFFFF",
-            ["CardBackground"] = dark ? "#1C2130" : "#FFFFFF",
-            ["ControlBackground"] = dark ? "#242A3B" : "#FFFFFF",
-            ["ControlHoverBackground"] = dark ? "#2E364B" : "#F1F4FA",
-            ["NavHoverBackground"] = dark ? "#22FFFFFF" : "#12182238",
-            ["InputBackground"] = dark ? "#181D29" : "#FFFFFF",
-            ["HeadingBrush"] = dark ? "#F2F5FC" : "#1C2233",
-            ["MutedBrush"] = dark ? "#9AA5BE" : "#6B748C",
-            ["BorderBrush"] = dark ? "#2A3145" : "#E4E8F2",
-            ["SubtleBorderBrush"] = dark ? "#333C54" : "#DCE2EE",
-            ["PlaceholderBrush"] = dark ? "#262D40" : "#E6EBF5",
-            ["SelectedBackground"] = dark ? "#38FB7299" : "#24FB7299",
-            ["AccentBrush"] = accentHex,
-            ["AccentHoverBrush"] = accentHoverHex
-        };
+        var accentHover = Color.FromRgb(
+            (byte)Math.Min(255, accent.R + 18),
+            (byte)Math.Min(255, accent.G + 18),
+            (byte)Math.Min(255, accent.B + 18));
+        var accentSoft = Color.FromArgb((byte)(dark ? 0x38 : 0x22), accent.R, accent.G, accent.B);
+        var accentBorder = Color.FromArgb((byte)(dark ? 0x66 : 0x44), accent.R, accent.G, accent.B);
+        var textOnAccent = RelativeLuminance(accent) > 0.42 ? Color.Parse("#141824") : Colors.White;
 
-        foreach (var (key, color) in colors) app.Resources[key] = Brush.Parse(color);
+        var brushes = new Dictionary<string, SolidColorBrush>
+        {
+            ["PageBackground"] = new(Color.Parse(dark ? "#EB12151E" : "#EDF4F6FB")),
+            ["SidebarBackground"] = new(Color.Parse(dark ? "#B8191E2D" : "#CCFFFFFF")),
+            ["GlassSidebarBorder"] = new(Color.Parse(dark ? "#24FFFFFF" : "#66FFFFFF")),
+            ["GlassHoverBorder"] = new(Color.Parse(dark ? "#1CFFFFFF" : "#22182238")),
+            ["GlassActiveBackground"] = new(accentSoft),
+            ["GlassActiveBorder"] = new(accentBorder),
+            ["SurfaceBackground"] = new(Color.Parse(dark ? "#1B202E" : "#FFFFFF")),
+            ["CardBackground"] = new(Color.Parse(dark ? "#1C2130" : "#FFFFFF")),
+            ["ControlBackground"] = new(Color.Parse(dark ? "#242A3B" : "#FFFFFF")),
+            ["ControlHoverBackground"] = new(Color.Parse(dark ? "#2E364B" : "#F1F4FA")),
+            ["NavHoverBackground"] = new(Color.Parse(dark ? "#18FFFFFF" : "#10182238")),
+            ["InputBackground"] = new(Color.Parse(dark ? "#181D29" : "#FFFFFF")),
+            ["HeadingBrush"] = new(Color.Parse(dark ? "#F2F5FC" : "#1C2233")),
+            ["MutedBrush"] = new(Color.Parse(dark ? "#9AA5BE" : "#6B748C")),
+            ["BorderBrush"] = new(Color.Parse(dark ? "#2A3145" : "#E4E8F2")),
+            ["SubtleBorderBrush"] = new(Color.Parse(dark ? "#333C54" : "#DCE2EE")),
+            ["PlaceholderBrush"] = new(Color.Parse(dark ? "#262D40" : "#E6EBF5")),
+            ["SelectedBackground"] = new(accentSoft),
+            ["AccentBrush"] = new(accent),
+            ["AccentHoverBrush"] = new(accentHover),
+            ["TextOnAccentBrush"] = new(textOnAccent),
+            ["DangerSoftBrush"] = new(Color.Parse(dark ? "#33FF5C5C" : "#1AFF3B30")),
+            ["DangerBorderBrush"] = new(Color.Parse(dark ? "#55FF5C5C" : "#44FF3B30")),
+            ["DangerTextBrush"] = new(Color.Parse(dark ? "#FF8080" : "#D92626")),
+        };
+        foreach (var (key, brush) in brushes) app.Resources[key] = brush;
         Changed?.Invoke();
     }
 
-    public static IBrush BrushOf(string key) => Application.Current?.Resources[key] as IBrush ?? Brushes.Gray;
+    public static IBrush BrushOf(string key)
+    {
+        if (Application.Current is { } app && app.Resources.TryGetValue(key, out var val) && val is IBrush b)
+            return b;
+        return Brushes.Transparent;
+    }
 }

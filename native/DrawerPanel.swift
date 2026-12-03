@@ -1,5 +1,80 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
+
+/// Borderless pill button cell that geometrically centers its title horizontally and vertically
+/// without Aqua push-button bezel/baseline offsets.
+final class CenteredPillButtonCell: NSButtonCell {
+    var horizontalPadding: CGFloat = 10
+    var pillTextColor: NSColor = .white
+
+    private func resolvedAttributedTitle() -> NSAttributedString {
+        let f = font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
+        let alpha: CGFloat = !isEnabled ? 0.45 : (isHighlighted ? 0.72 : 1.0)
+        return NSAttributedString(string: title, attributes: [
+            .font: f,
+            .foregroundColor: pillTextColor.withAlphaComponent(pillTextColor.alphaComponent * alpha)
+        ])
+    }
+
+    override var cellSize: NSSize {
+        let sz = resolvedAttributedTitle().size()
+        return NSSize(width: ceil(sz.width) + horizontalPadding * 2, height: ceil(sz.height) + 6)
+    }
+
+    override func drawBezel(withFrame frame: NSRect, in controlView: NSView) {}
+
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+        let attr = resolvedAttributedTitle()
+        let sz = attr.size()
+        let x = cellFrame.minX + round((cellFrame.width - sz.width) / 2.0)
+        let y = cellFrame.minY + round((cellFrame.height - sz.height) / 2.0)
+        attr.draw(at: NSPoint(x: x, y: y))
+    }
+}
+
+@MainActor
+@discardableResult
+func configureCenteredPillButton(
+    _ button: NSButton,
+    title: String? = nil,
+    font: NSFont,
+    textColor: NSColor = .white,
+    horizontalPadding: CGFloat = 10
+) -> CenteredPillButtonCell {
+    let cell = CenteredPillButtonCell(textCell: title ?? button.title)
+    cell.font = font
+    cell.pillTextColor = textColor
+    cell.horizontalPadding = horizontalPadding
+    cell.isBordered = false
+    cell.setButtonType(.momentaryChange)
+    cell.target = button.target
+    cell.action = button.action
+    cell.tag = button.tag
+    cell.isEnabled = button.isEnabled
+    button.cell = cell
+    button.isBordered = false
+    button.wantsLayer = true
+    return cell
+}
+
+extension NSButton {
+    func setPillTextColor(_ color: NSColor) {
+        if let c = cell as? CenteredPillButtonCell {
+            c.pillTextColor = color
+            needsDisplay = true
+        } else {
+            contentTintColor = color
+        }
+    }
+}
+
+struct UploadedCommentPicture: Decodable {
+    var img_src: String
+    var img_width: Int
+    var img_height: Int
+    var img_size: Double
+}
 
 struct RelatedVideoItem: Decodable {
     var bvid: String
@@ -15,6 +90,7 @@ struct VideoDetailPayload: Decodable {
     var aid: Int64
     var title: String
     var desc: String
+    var cover: String?
     var owner: String
     var ownerMid: Int64
     var ownerFace: String?
@@ -26,6 +102,8 @@ struct VideoDetailPayload: Decodable {
     var pubdate: Int64
     var hasLogin: Bool
     var liked: Bool
+    var isCoined: Bool?
+    var userCoins: Int?
     var inWatchLater: Bool
     var followed: Bool
     var favorited: Bool
@@ -39,8 +117,15 @@ struct FavFolderItem: Decodable {
     var hasVideo: Bool
 }
 
+struct CommentEmoteEntry: Decodable {
+    var url: String
+    var size: Int?
+}
+
 struct CommentEntry: Decodable {
     var rpid: Int64
+    var mid: Int64?
+    var parentRpid: Int64?
     var userName: String
     var userFace: String?
     var levelText: String
@@ -52,7 +137,10 @@ struct CommentEntry: Decodable {
     var content: String
     var likeCount: Int
     var isLiked: Bool
+    var isDisliked: Bool?
     var replyCount: Int
+    var emotes: [String: CommentEmoteEntry]?
+    var pictures: [String]?
     var replies: [CommentEntry]?
 }
 
@@ -142,6 +230,58 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
         }
         textStorage?.setAttributedString(attr)
         invalidateIntrinsicContentSize()
+    }
+
+    func applyEmotes(_ emotes: [String: CommentEmoteEntry], fontSize: CGFloat, loadImage: @escaping (String) async -> NSImage?) {
+        guard !emotes.isEmpty, let storage = textStorage else { return }
+        let full = storage.string as NSString
+        guard full.length > 0 else { return }
+
+        struct Hit { let range: NSRange; let url: String; let dim: CGFloat }
+        var hits: [Hit] = []
+        let keys = emotes.keys.sorted { $0.count > $1.count }
+        for key in keys {
+            guard !key.isEmpty, let entry = emotes[key], !entry.url.isEmpty else { continue }
+            let dim: CGFloat = (entry.size ?? 1) >= 2 ? 32 : max(18, ceil(fontSize * 1.45))
+            var searchLoc = 0
+            while searchLoc < full.length {
+                let r = full.range(of: key, options: [], range: NSRange(location: searchLoc, length: full.length - searchLoc))
+                if r.location == NSNotFound { break }
+                let overlaps = hits.contains { NSIntersectionRange($0.range, r).length > 0 }
+                if !overlaps { hits.append(Hit(range: r, url: entry.url, dim: dim)) }
+                searchLoc = r.location + r.length
+            }
+        }
+        guard !hits.isEmpty else { return }
+
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        var pendingByUrl: [String: [NSTextAttachment]] = [:]
+        storage.beginEditing()
+        for hit in hits.sorted(by: { $0.range.location > $1.range.location }) {
+            let att = NSTextAttachment()
+            let placeholder = NSImage(size: NSSize(width: hit.dim, height: hit.dim))
+            att.image = placeholder
+            let yOffset = round((font.capHeight - hit.dim) / 2)
+            att.bounds = CGRect(x: 0, y: yOffset, width: hit.dim, height: hit.dim)
+            let rep = NSMutableAttributedString(attachment: att)
+            if let ps = storage.attribute(.paragraphStyle, at: hit.range.location, effectiveRange: nil) {
+                rep.addAttribute(.paragraphStyle, value: ps, range: NSRange(location: 0, length: rep.length))
+            }
+            storage.replaceCharacters(in: hit.range, with: rep)
+            pendingByUrl[hit.url, default: []].append(att)
+        }
+        storage.endEditing()
+        invalidateIntrinsicContentSize()
+
+        for (url, attachments) in pendingByUrl {
+            Task { [weak self] in
+                guard let img = await loadImage(url), let self, let storage = self.textStorage else { return }
+                for att in attachments { att.image = img }
+                self.layoutManager?.invalidateDisplay(forCharacterRange: NSRange(location: 0, length: storage.length))
+                self.needsDisplay = true
+                self.invalidateIntrinsicContentSize()
+            }
+        }
     }
 
     override var intrinsicContentSize: NSSize {
@@ -275,6 +415,7 @@ final class DetailPanelView: NSView {
     private var avatarTask: Task<Void, Never>?
 
     var loadImage: ((String) async -> NSImage?)!
+    var loadFullImage: ((String) async -> NSImage?)?
     var onInteract: ((String, [String: Any]) async throws -> Void)!
     var onFetchFavFolders: (() async throws -> [FavFolderItem])!
     var onPlayBvid: ((String) -> Void)!
@@ -379,11 +520,12 @@ final class DetailPanelView: NSView {
         }
 
         let followBtn = NSButton(title: d.followed ? "已关注" : "+ 关注", target: self, action: #selector(toggleFollow))
-        followBtn.isBordered = false
-        followBtn.wantsLayer = true
+        configureCenteredPillButton(
+            followBtn,
+            font: .systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: d.followed ? NSColor.white.withAlphaComponent(0.85) : .white,
+            horizontalPadding: 12)
         followBtn.layer?.cornerRadius = 12
-        followBtn.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        followBtn.contentTintColor = d.followed ? NSColor.white.withAlphaComponent(0.85) : .white
         followBtn.layer?.backgroundColor = d.followed ? NSColor.white.withAlphaComponent(0.14).cgColor : pink.cgColor
         followBtn.translatesAutoresizingMaskIntoConstraints = false
 
@@ -476,10 +618,22 @@ final class DetailPanelView: NSView {
             return b
         }
 
-        actionBar.addArrangedSubview(makeActionBtn(symbol: d.liked ? "hand.thumbsup.fill" : "hand.thumbsup", title: formatCompactCount(d.likeCount), active: d.liked, action: #selector(toggleLike)))
-        actionBar.addArrangedSubview(makeActionBtn(symbol: "yensign.circle", title: formatCompactCount(d.coinCount), active: false, action: #selector(showCoinMenu(_:))))
+        let likeBtn = makeActionBtn(symbol: d.liked ? "hand.thumbsup.fill" : "hand.thumbsup", title: formatCompactCount(d.likeCount), active: d.liked, action: #selector(toggleLike))
+        likeBtn.toolTip = "点赞（长按一键三连 · 快捷键 L）"
+        let longPress = NSPressGestureRecognizer(target: self, action: #selector(handleLikeLongPress(_:)))
+        longPress.minimumPressDuration = 0.55
+        likeBtn.addGestureRecognizer(longPress)
+        actionBar.addArrangedSubview(likeBtn)
+        let coined = d.isCoined == true
+        actionBar.addArrangedSubview(makeActionBtn(symbol: coined ? "yensign.circle.fill" : "yensign.circle", title: formatCompactCount(d.coinCount), active: coined, action: #selector(showCoinMenu(_:))))
         actionBar.addArrangedSubview(makeActionBtn(symbol: d.favorited ? "star.fill" : "star", title: formatCompactCount(d.favoriteCount), active: d.favorited, action: #selector(showFavMenu(_:))))
         actionBar.addArrangedSubview(makeActionBtn(symbol: d.inWatchLater ? "clock.badge.checkmark" : "clock.badge.plus", title: d.inWatchLater ? "已加入" : "稍后再看", active: d.inWatchLater, action: #selector(toggleWatchLater)))
+        let dlBtn = makeActionBtn(symbol: "arrow.down.circle", title: "下载", active: false, action: #selector(triggerDownload))
+        dlBtn.toolTip = "打开下载管理并导出标准 MP4"
+        actionBar.addArrangedSubview(dlBtn)
+        let shareBtn = makeActionBtn(symbol: "square.and.arrow.up", title: "分享", active: false, action: #selector(shareVideoLink))
+        shareBtn.toolTip = "复制视频链接"
+        actionBar.addArrangedSubview(shareBtn)
 
         stack.addArrangedSubview(actionBar)
         actionBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -523,20 +677,48 @@ final class DetailPanelView: NSView {
             descCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        // 5. 相关推荐
+        // 5. 相关推荐（最多 40 条，默认展开前 12 条 + 一键展开剩余）
         if !d.related.isEmpty {
-            let relHeader = NSTextField(labelWithString: "相关推荐")
+            let relHeader = NSTextField(labelWithString: "相关推荐（\(d.related.count)）")
             relHeader.font = .systemFont(ofSize: 13.5, weight: .semibold)
             relHeader.textColor = NSColor.white.withAlphaComponent(0.9)
             stack.addArrangedSubview(relHeader)
 
-            for item in d.related {
+            let initialCount = relatedExpanded ? d.related.count : min(12, d.related.count)
+            for item in d.related.prefix(initialCount) {
                 let row = RelatedRowButton(item: item, loader: loadImage) { [weak self] in
                     self?.onPlayBvid(item.bvid)
                 }
                 stack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
+            if !relatedExpanded && d.related.count > 12 {
+                let moreRel = NSButton(title: "展开全部 \(d.related.count) 条相关推荐 ▾", target: self, action: #selector(expandRelated))
+                moreRel.isBordered = false
+                moreRel.font = .systemFont(ofSize: 12, weight: .medium)
+                moreRel.contentTintColor = pink
+                stack.addArrangedSubview(moreRel)
+            }
+        }
+    }
+
+    private var relatedExpanded = false
+
+    @objc private func expandRelated() {
+        relatedExpanded = true
+        rebuild()
+    }
+
+    func triggerQuickLike() {
+        toggleLike()
+    }
+
+    @objc private func triggerDownload() {
+        Task {
+            do {
+                try await onInteract("download", [:])
+                onToast("已在主程序打开下载管理")
+            } catch { onToast(error.localizedDescription) }
         }
     }
 
@@ -585,24 +767,55 @@ final class DetailPanelView: NSView {
         }
     }
 
+    @objc private func handleLikeLongPress(_ gr: NSPressGestureRecognizer) {
+        guard gr.state == .began else { return }
+        triggerTriple()
+    }
+
+    private func triggerTriple() {
+        guard detail != nil else { return }
+        onToast("正在一键三连…")
+        Task {
+            do {
+                try await onInteract("triple", [:])
+                if detail?.liked == false { detail?.liked = true; detail?.likeCount += 1 }
+                detail?.coinCount += 2
+                if detail?.favorited == false { detail?.favorited = true; detail?.favoriteCount += 1 }
+                rebuild()
+                onToast("一键三连成功！点赞 + 投币 + 收藏")
+            } catch { onToast("一键三连失败：\(error.localizedDescription)") }
+        }
+    }
+
+    @objc private func shareVideoLink() {
+        guard let bvid = detail?.bvid, !bvid.isEmpty else { return }
+        let url = "https://www.bilibili.com/video/\(bvid)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+        onToast("已复制视频链接：\(url)")
+    }
+
     @objc private func showCoinMenu(_ sender: NSButton) {
         let menu = NSMenu()
-        for count in [1, 2] {
-            let item = NSMenuItem(title: "投 \(count) 枚硬币", action: #selector(sendCoin(_:)), keyEquivalent: "")
-            item.target = self; item.tag = count
+        for (title, tag) in [("投 1 枚硬币", 1), ("投 2 枚硬币", 2), ("投 1 枚硬币（同时点赞）", 11), ("投 2 枚硬币（同时点赞）", 12)] {
+            let item = NSMenuItem(title: title, action: #selector(sendCoin(_:)), keyEquivalent: "")
+            item.target = self; item.tag = tag
             menu.addItem(item)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     @objc private func sendCoin(_ sender: NSMenuItem) {
-        let count = sender.tag
+        let alsoLike = sender.tag >= 10
+        let count = alsoLike ? sender.tag - 10 : sender.tag
         Task {
             do {
-                try await onInteract("coin", ["count": count])
+                try await onInteract("coin", ["count": count, "alsoLike": alsoLike])
                 detail?.coinCount += Int64(count)
+                detail?.isCoined = true
+                if alsoLike && detail?.liked == false { detail?.liked = true; detail?.likeCount += 1 }
                 rebuild()
-                onToast("已投 \(count) 枚硬币")
+                onToast(alsoLike ? "已投 \(count) 枚硬币并点赞" : "已投 \(count) 枚硬币")
             } catch { onToast(error.localizedDescription) }
         }
     }
@@ -635,8 +848,15 @@ final class DetailPanelView: NSView {
         Task {
             do {
                 try await onInteract("favorite", ["folderId": folder.id, "value": target])
-                detail?.favorited = target
-                detail?.favoriteCount += target ? 1 : -1
+                let updated = (try? await onFetchFavFolders()) ?? []
+                let anyFav = updated.isEmpty ? target : updated.contains(where: { $0.hasVideo })
+                let wasFav = detail?.favorited ?? false
+                detail?.favorited = anyFav
+                if anyFav && !wasFav { detail?.favoriteCount += 1 }
+                else if !anyFav && wasFav {
+                    let nextCount = max(0, (detail?.favoriteCount ?? 1) - 1)
+                    detail?.favoriteCount = nextCount
+                }
                 rebuild()
                 onToast(target ? "已收藏到「\(folder.title)」" : "已从「\(folder.title)」移出")
             } catch { onToast(error.localizedDescription) }
@@ -659,8 +879,18 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private let replyBanner = NSStackView()
     private let replyLabel = NSTextField(labelWithString: "")
     private let cancelReplyBtn = NSButton(title: "×", target: nil, action: nil)
+    private let attachedScroll = NSScrollView()
+    private let attachedStack = NSStackView()
     private let inputField = NSTextField()
+    private let pickImageBtn = NSButton(title: "", target: nil, action: nil)
     private let sendBtn = NSButton(title: "发送", target: nil, action: nil)
+
+    private struct PendingCommentImage {
+        let id: UUID
+        let url: URL
+        let preview: NSImage
+        var uploaded: UploadedCommentPicture?
+    }
 
     private var mode = 3 // 3 hot, 2 latest
     private var page = 1
@@ -669,15 +899,19 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private var seenIds = Set<Int64>()
     private var replyRoot: Int64 = 0
     private var replyParent: Int64 = 0
+    private var pendingImages: [PendingCommentImage] = []
     private var busy = false
     private var avatarTasks: [Task<Void, Never>] = []
 
     var loadImage: ((String) async -> NSImage?)!
+    var loadFullImage: ((String) async -> NSImage?)?
     var onFetchComments: ((Int, Int) async throws -> CommentsPagePayload)!
     var onFetchReplies: ((Int64, Int) async throws -> RepliesPagePayload)!
     var onInteract: ((String, [String: Any]) async throws -> Void)!
+    var onUploadImage: ((URL) async throws -> UploadedCommentPicture)?
     var onSeek: ((Double, String) -> Void)!
     var onToast: ((String) -> Void)!
+    var onOpenSpace: ((Int64) -> Void)?
     var maxDurationSeconds: Double = .infinity
 
     override init(frame frameRect: NSRect) {
@@ -694,8 +928,12 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         countLabel.translatesAutoresizingMaskIntoConstraints = false
 
         for btn in [hotBtn, newBtn] {
-            btn.isBordered = false; btn.wantsLayer = true; btn.layer?.cornerRadius = 7
-            btn.font = .systemFont(ofSize: 11.5, weight: .medium)
+            configureCenteredPillButton(
+                btn,
+                font: .systemFont(ofSize: 11.5, weight: .medium),
+                textColor: .secondaryLabelColor,
+                horizontalPadding: 9)
+            btn.layer?.cornerRadius = 7
             btn.target = self; btn.translatesAutoresizingMaskIntoConstraints = false
         }
         hotBtn.action = #selector(selectHot)
@@ -715,10 +953,10 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
             refreshBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             newBtn.trailingAnchor.constraint(equalTo: refreshBtn.leadingAnchor, constant: -6),
             newBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            newBtn.widthAnchor.constraint(equalToConstant: 42), newBtn.heightAnchor.constraint(equalToConstant: 22),
+            newBtn.widthAnchor.constraint(equalToConstant: 44), newBtn.heightAnchor.constraint(equalToConstant: 24),
             hotBtn.trailingAnchor.constraint(equalTo: newBtn.leadingAnchor, constant: -4),
             hotBtn.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            hotBtn.widthAnchor.constraint(equalToConstant: 42), hotBtn.heightAnchor.constraint(equalToConstant: 22)
+            hotBtn.widthAnchor.constraint(equalToConstant: 44), hotBtn.heightAnchor.constraint(equalToConstant: 24)
         ])
 
         // Scroll list
@@ -736,10 +974,14 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         scroll.documentView = content
 
         loadMoreBtn.target = self; loadMoreBtn.action = #selector(loadMore)
-        loadMoreBtn.isBordered = false; loadMoreBtn.wantsLayer = true; loadMoreBtn.layer?.cornerRadius = 8
+        configureCenteredPillButton(
+            loadMoreBtn,
+            title: "加载更多评论",
+            font: .systemFont(ofSize: 12, weight: .medium),
+            textColor: NSColor.white.withAlphaComponent(0.85),
+            horizontalPadding: 14)
+        loadMoreBtn.layer?.cornerRadius = 8
         loadMoreBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
-        loadMoreBtn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
-        loadMoreBtn.font = .systemFont(ofSize: 12, weight: .medium)
         loadMoreBtn.translatesAutoresizingMaskIntoConstraints = false
         loadMoreBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
@@ -760,26 +1002,101 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         replyBanner.addArrangedSubview(replyLabel); replyBanner.addArrangedSubview(cancelReplyBtn)
         replyBanner.translatesAutoresizingMaskIntoConstraints = false
 
-        inputField.placeholderString = "发一条友善的评论（支持回车发送）"
-        inputField.font = .systemFont(ofSize: 12.5)
-        inputField.isBezeled = true; inputField.bezelStyle = .roundedBezel
+        // Attached images thumbnail preview strip (hidden until user picks images)
+        attachedScroll.drawsBackground = false
+        attachedScroll.borderType = .noBorder
+        attachedScroll.hasHorizontalScroller = false
+        attachedScroll.hasVerticalScroller = false
+        attachedScroll.isHidden = true
+        attachedScroll.translatesAutoresizingMaskIntoConstraints = false
+        let attachedDoc = FlippedView()
+        attachedDoc.translatesAutoresizingMaskIntoConstraints = false
+        attachedStack.orientation = .horizontal
+        attachedStack.alignment = .centerY
+        attachedStack.spacing = 8
+        attachedStack.edgeInsets = NSEdgeInsets(top: 2, left: 2, bottom: 2, right: 2)
+        attachedStack.translatesAutoresizingMaskIntoConstraints = false
+        attachedDoc.addSubview(attachedStack)
+        attachedScroll.documentView = attachedDoc
+        NSLayoutConstraint.activate([
+            attachedScroll.heightAnchor.constraint(equalToConstant: 62),
+            attachedDoc.topAnchor.constraint(equalTo: attachedScroll.contentView.topAnchor),
+            attachedDoc.bottomAnchor.constraint(equalTo: attachedScroll.contentView.bottomAnchor),
+            attachedDoc.leadingAnchor.constraint(equalTo: attachedScroll.contentView.leadingAnchor),
+            attachedDoc.heightAnchor.constraint(equalTo: attachedScroll.contentView.heightAnchor),
+            attachedStack.topAnchor.constraint(equalTo: attachedDoc.topAnchor),
+            attachedStack.bottomAnchor.constraint(equalTo: attachedDoc.bottomAnchor),
+            attachedStack.leadingAnchor.constraint(equalTo: attachedDoc.leadingAnchor),
+            attachedStack.trailingAnchor.constraint(equalTo: attachedDoc.trailingAnchor)
+        ])
+
+        let inputCell = VerticallyCenteredTextFieldCell(textCell: "")
+        inputCell.horizontalInset = 10
+        inputCell.isEditable = true
+        inputCell.isSelectable = true
+        inputCell.usesSingleLineMode = true
+        inputCell.isScrollable = true
+        inputCell.wraps = false
+        inputCell.lineBreakMode = .byTruncatingTail
+        inputCell.drawsBackground = false
+        inputCell.isBordered = false
+        inputCell.isBezeled = false
+        inputCell.font = .systemFont(ofSize: 12.5, weight: .regular)
+        inputCell.textColor = .white
+        inputCell.placeholderAttributedString = NSAttributedString(
+            string: "发一条友善的评论（支持回车/发图）",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.45)
+            ])
+        inputField.cell = inputCell
+        inputField.focusRingType = .none
+        inputField.appearance = NSAppearance(named: .darkAqua)
+        inputField.wantsLayer = true
+        inputField.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        inputField.layer?.cornerRadius = 8
+        inputField.layer?.borderWidth = 0.75
+        inputField.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         inputField.delegate = self
         inputField.translatesAutoresizingMaskIntoConstraints = false
 
-        sendBtn.isBordered = false; sendBtn.wantsLayer = true; sendBtn.layer?.cornerRadius = 8
-        sendBtn.layer?.backgroundColor = pink.cgColor; sendBtn.contentTintColor = .white
-        sendBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+        pickImageBtn.image = NSImage(systemSymbolName: "photo.badge.plus", accessibilityDescription: "添加评论图片")
+        pickImageBtn.isBordered = false
+        pickImageBtn.wantsLayer = true
+        pickImageBtn.layer?.cornerRadius = 8
+        pickImageBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        pickImageBtn.layer?.borderWidth = 0.75
+        pickImageBtn.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        pickImageBtn.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+        pickImageBtn.toolTip = "添加图片（最多 9 张，支持 PNG/JPG/GIF/WebP/HEIC）"
+        pickImageBtn.target = self
+        pickImageBtn.action = #selector(pickCommentImages)
+        pickImageBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        configureCenteredPillButton(
+            sendBtn,
+            title: "发送",
+            font: .systemFont(ofSize: 12, weight: .semibold),
+            textColor: .white,
+            horizontalPadding: 10)
+        sendBtn.layer?.cornerRadius = 8
+        sendBtn.layer?.backgroundColor = pink.cgColor
         sendBtn.target = self; sendBtn.action = #selector(sendComment)
         sendBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        let inputRow = NSStackView(views: [inputField, sendBtn])
-        inputRow.orientation = .horizontal; inputRow.spacing = 8; inputRow.translatesAutoresizingMaskIntoConstraints = false
-        sendBtn.widthAnchor.constraint(equalToConstant: 54).isActive = true
-        sendBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let inputRow = NSStackView(views: [inputField, pickImageBtn, sendBtn])
+        inputRow.orientation = .horizontal; inputRow.alignment = .centerY; inputRow.spacing = 6
+        inputRow.translatesAutoresizingMaskIntoConstraints = false
+        inputField.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        pickImageBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        pickImageBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        sendBtn.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        sendBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
 
-        let composerStack = NSStackView(views: [replyBanner, inputRow])
-        composerStack.orientation = .vertical; composerStack.alignment = .leading; composerStack.spacing = 4
+        let composerStack = NSStackView(views: [replyBanner, attachedScroll, inputRow])
+        composerStack.orientation = .vertical; composerStack.alignment = .leading; composerStack.spacing = 6
         composerStack.translatesAutoresizingMaskIntoConstraints = false
+        attachedScroll.widthAnchor.constraint(equalTo: composerStack.widthAnchor).isActive = true
         inputRow.widthAnchor.constraint(equalTo: composerStack.widthAnchor).isActive = true
 
         composerBar.addSubview(divider); composerBar.addSubview(composerStack)
@@ -824,6 +1141,13 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { for t in avatarTasks { t.cancel() } }
 
+    func clearDraft() {
+        inputField.stringValue = ""
+        pendingImages.removeAll()
+        refreshAttachedStrip()
+        clearReplyTarget()
+    }
+
     func resetAndLoad() {
         clearReplyTarget()
         page = 1
@@ -835,9 +1159,9 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
     private func updateSortStyle() {
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
-        hotBtn.contentTintColor = mode == 3 ? pink : .secondaryLabelColor
+        hotBtn.setPillTextColor(mode == 3 ? pink : NSColor.white.withAlphaComponent(0.60))
         hotBtn.layer?.backgroundColor = mode == 3 ? pink.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor
-        newBtn.contentTintColor = mode == 2 ? pink : .secondaryLabelColor
+        newBtn.setPillTextColor(mode == 2 ? pink : NSColor.white.withAlphaComponent(0.60))
         newBtn.layer?.backgroundColor = mode == 2 ? pink.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor
     }
 
@@ -920,6 +1244,12 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
             avatarTasks.append(t)
         }
 
+        if let mid = item.mid, mid > 0 {
+            let avClick = NSClickGestureRecognizer(target: ClosureTarget.attach(to: avatar) { [weak self] in self?.onOpenSpace?(mid) }, action: #selector(ClosureTarget.invoke))
+            avatar.addGestureRecognizer(avClick)
+            avatar.toolTip = "查看 \(item.userName) 的个人空间"
+        }
+
         var nameParts = item.userName
         if !item.levelText.isEmpty { nameParts += " \(item.levelText)" }
         if item.isUp { nameParts += " [UP]" }
@@ -929,6 +1259,10 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         nameLabel.textColor = (item.isUp || item.isPinned) ? pink : NSColor.white.withAlphaComponent(0.88)
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        if let mid = item.mid, mid > 0 {
+            let nmClick = NSClickGestureRecognizer(target: ClosureTarget.attach(to: nameLabel) { [weak self] in self?.onOpenSpace?(mid) }, action: #selector(ClosureTarget.invoke))
+            nameLabel.addGestureRecognizer(nmClick)
+        }
 
         let metaStr = [item.rcTime, item.location].filter { !$0.isEmpty }.joined(separator: " · ")
         let metaLabel = NSTextField(labelWithString: metaStr)
@@ -938,6 +1272,9 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
         let bodyView = TimestampTextView(text: item.content, fontSize: isSub ? 12 : 12.5, maxSeconds: maxDurationSeconds, onSeek: onSeek)
         bodyView.translatesAutoresizingMaskIntoConstraints = false
+        if let emotes = item.emotes, !emotes.isEmpty {
+            bodyView.applyEmotes(emotes, fontSize: isSub ? 12 : 12.5, loadImage: loadImage)
+        }
 
         let actions = NSStackView()
         actions.orientation = .horizontal
@@ -945,18 +1282,24 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         actions.translatesAutoresizingMaskIntoConstraints = false
 
         var liked = item.isLiked
+        var disliked = item.isDisliked == true
         var likes = item.likeCount
         let likeBtn = NSButton(title: likes > 0 ? "\(likes)" : "", target: nil, action: nil)
         likeBtn.isBordered = false
         likeBtn.imagePosition = .imageLeading
         likeBtn.imageHugsTitle = true
         likeBtn.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        func refreshLikeBtn() {
+        let dislikeBtn = NSButton(title: "", target: nil, action: nil)
+        dislikeBtn.isBordered = false
+        dislikeBtn.toolTip = "踩"
+        func refreshVoteBtns() {
             likeBtn.contentTintColor = liked ? pink : .secondaryLabelColor
             likeBtn.image = NSImage(systemSymbolName: liked ? "hand.thumbsup.fill" : "hand.thumbsup", accessibilityDescription: "赞")
             likeBtn.title = likes > 0 ? " \(likes)" : ""
+            dislikeBtn.contentTintColor = disliked ? NSColor.systemOrange : .secondaryLabelColor
+            dislikeBtn.image = NSImage(systemSymbolName: disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown", accessibilityDescription: "踩")
         }
-        refreshLikeBtn()
+        refreshVoteBtns()
         likeBtn.target = ClosureTarget.attach(to: likeBtn) { [weak self, weak likeBtn] in
             guard let self, likeBtn != nil else { return }
             let next = !liked
@@ -964,12 +1307,28 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
                 do {
                     try await self.onInteract("comment_like", ["rpid": item.rpid, "value": next])
                     liked = next; likes = max(0, likes + (next ? 1 : -1))
-                    refreshLikeBtn()
+                    if next { disliked = false }
+                    refreshVoteBtns()
                 } catch { self.onToast(error.localizedDescription) }
             }
         }
         likeBtn.action = #selector(ClosureTarget.invoke)
         actions.addArrangedSubview(likeBtn)
+
+        dislikeBtn.target = ClosureTarget.attach(to: dislikeBtn) { [weak self, weak dislikeBtn] in
+            guard let self, dislikeBtn != nil else { return }
+            let next = !disliked
+            Task {
+                do {
+                    try await self.onInteract("comment_dislike", ["rpid": item.rpid, "value": next])
+                    disliked = next
+                    if next && liked { liked = false; likes = max(0, likes - 1) }
+                    refreshVoteBtns()
+                } catch { self.onToast(error.localizedDescription) }
+            }
+        }
+        dislikeBtn.action = #selector(ClosureTarget.invoke)
+        actions.addArrangedSubview(dislikeBtn)
 
         let replyBtn = NSButton(title: "回复", target: nil, action: nil)
         replyBtn.isBordered = false; replyBtn.font = .systemFont(ofSize: 11); replyBtn.contentTintColor = .secondaryLabelColor
@@ -1008,7 +1367,51 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         subStack.spacing = 6
         subStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let vStack = NSStackView(views: [nameLabel, metaLabel, bodyView, actions])
+        let vStack = NSStackView(views: [nameLabel, metaLabel, bodyView])
+        if let pics = item.pictures, !pics.isEmpty {
+            let picRows = NSStackView()
+            picRows.orientation = .vertical
+            picRows.alignment = .leading
+            picRows.spacing = 6
+            picRows.translatesAutoresizingMaskIntoConstraints = false
+            let isSingle = pics.count == 1
+            let perRow = 3
+            var idx = 0
+            while idx < pics.count {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.spacing = 6
+                row.translatesAutoresizingMaskIntoConstraints = false
+                for src in pics[idx..<min(idx + perRow, pics.count)] {
+                    let thumb = CommentThumbnailView(singleMode: isSingle)
+                    thumb.toolTip = "点击查看大图（支持缩放与长图滚动）"
+                    var loadedImage: NSImage?
+                    let t = Task { [weak thumb, weak self] in
+                        guard let self, let img = await self.loadImage(src) else { return }
+                        loadedImage = img
+                        thumb?.setImage(img)
+                    }
+                    avatarTasks.append(t)
+                    thumb.onTap = { [weak self] in
+                        guard let self else { return }
+                        Task {
+                            self.onToast("正在加载原图…")
+                            let full: NSImage?
+                            if let loader = self.loadFullImage { full = await loader(src) }
+                            else { full = await self.loadImage(src) }
+                            let img = full ?? loadedImage
+                            guard let img else { self.onToast("原图加载失败"); return }
+                            self.showImagePreview(img)
+                        }
+                    }
+                    row.addArrangedSubview(thumb)
+                }
+                picRows.addArrangedSubview(row)
+                idx += perRow
+            }
+            vStack.addArrangedSubview(picRows)
+        }
+        vStack.addArrangedSubview(actions)
         vStack.orientation = .vertical
         vStack.alignment = .leading
         vStack.spacing = 4
@@ -1082,6 +1485,124 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         replyBanner.isHidden = true
     }
 
+    @objc private func pickCommentImages() {
+        let remaining = 9 - pendingImages.count
+        if remaining <= 0 {
+            onToast("评论最多添加 9 张图片")
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择要添加到评论的图片"
+        panel.prompt = "添加"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        var types: [UTType] = [.png, .jpeg, .gif, .tiff, .heic]
+        if let webp = UTType(filenameExtension: "webp") { types.append(webp) }
+        panel.allowedContentTypes = types
+
+        let handleSelection: ([URL]) -> Void = { [weak self] urls in
+            guard let self, !urls.isEmpty else { return }
+            var skippedLarge = 0
+            var truncated = false
+            for url in urls {
+                if self.pendingImages.count >= 9 { truncated = true; break }
+                if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), fileSize > 20 * 1024 * 1024 {
+                    skippedLarge += 1
+                    continue
+                }
+                guard let img = NSImage(contentsOf: url), img.isValid else { continue }
+                self.pendingImages.append(PendingCommentImage(id: UUID(), url: url, preview: img, uploaded: nil))
+            }
+            self.refreshAttachedStrip()
+            if skippedLarge > 0 {
+                self.onToast("已跳过 \(skippedLarge) 张超过 20 MB 的图片")
+            } else if truncated {
+                self.onToast("评论最多添加 9 张图片，超出部分已忽略")
+            }
+        }
+
+        if let win = window {
+            panel.beginSheetModal(for: win) { response in
+                if response == .OK { handleSelection(panel.urls) }
+            }
+        } else if panel.runModal() == .OK {
+            handleSelection(panel.urls)
+        }
+    }
+
+    private func refreshAttachedStrip() {
+        for v in attachedStack.arrangedSubviews {
+            attachedStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        let hasImages = !pendingImages.isEmpty
+        attachedScroll.isHidden = !hasImages
+        let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
+        pickImageBtn.contentTintColor = hasImages ? pink : NSColor.white.withAlphaComponent(0.84)
+        pickImageBtn.layer?.borderColor = hasImages
+            ? pink.withAlphaComponent(0.6).cgColor
+            : NSColor.white.withAlphaComponent(0.14).cgColor
+
+        guard hasImages else { return }
+
+        for item in pendingImages {
+            let wrap = NSView()
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                wrap.widthAnchor.constraint(equalToConstant: 56),
+                wrap.heightAnchor.constraint(equalToConstant: 56)
+            ])
+
+            let thumb = NSImageView(image: item.preview)
+            thumb.imageScaling = .scaleProportionallyUpOrDown
+            thumb.wantsLayer = true
+            thumb.layer?.cornerRadius = 7
+            thumb.layer?.masksToBounds = true
+            thumb.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            thumb.layer?.borderWidth = 0.75
+            thumb.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            thumb.translatesAutoresizingMaskIntoConstraints = false
+            let previewImg = item.preview
+            let tap = NSClickGestureRecognizer(target: ClosureTarget.attach(to: thumb) { [weak self] in
+                self?.showImagePreview(previewImg)
+            }, action: #selector(ClosureTarget.invoke))
+            thumb.addGestureRecognizer(tap)
+
+            let removeId = item.id
+            let removeBtn = NSButton(title: "×", target: nil, action: nil)
+            removeBtn.target = ClosureTarget.attach(to: removeBtn) { [weak self] in
+                self?.pendingImages.removeAll { $0.id == removeId }
+                self?.refreshAttachedStrip()
+            }
+            removeBtn.action = #selector(ClosureTarget.invoke)
+            configureCenteredPillButton(
+                removeBtn,
+                title: "×",
+                font: .systemFont(ofSize: 11, weight: .bold),
+                textColor: .white,
+                horizontalPadding: 0)
+            removeBtn.layer?.cornerRadius = 8
+            removeBtn.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+            removeBtn.toolTip = "移除图片"
+            removeBtn.translatesAutoresizingMaskIntoConstraints = false
+
+            wrap.addSubview(thumb)
+            wrap.addSubview(removeBtn)
+            NSLayoutConstraint.activate([
+                thumb.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
+                thumb.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
+                thumb.widthAnchor.constraint(equalToConstant: 50),
+                thumb.heightAnchor.constraint(equalToConstant: 50),
+                removeBtn.trailingAnchor.constraint(equalTo: wrap.trailingAnchor),
+                removeBtn.topAnchor.constraint(equalTo: wrap.topAnchor),
+                removeBtn.widthAnchor.constraint(equalToConstant: 16),
+                removeBtn.heightAnchor.constraint(equalToConstant: 16)
+            ])
+            attachedStack.addArrangedSubview(wrap)
+        }
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             sendComment()
@@ -1092,22 +1613,386 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
     @objc private func sendComment() {
         let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || !pendingImages.isEmpty else { return }
         sendBtn.isEnabled = false
+        pickImageBtn.isEnabled = false
         let root = replyRoot; let parent = replyParent
         Task {
-            defer { sendBtn.isEnabled = true }
+            defer {
+                sendBtn.isEnabled = true
+                pickImageBtn.isEnabled = true
+            }
             do {
-                try await onInteract("post_comment", ["content": text, "root": root, "parent": parent])
+                var uploadedPayload: [[String: Any]] = []
+                if !pendingImages.isEmpty {
+                    guard let uploader = onUploadImage else {
+                        throw NSError(domain: "BiliDesk", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前窗口不支持上传评论图片"])
+                    }
+                    let totalPics = pendingImages.count
+                    for idx in pendingImages.indices {
+                        if let existing = pendingImages[idx].uploaded {
+                            uploadedPayload.append([
+                                "img_src": existing.img_src,
+                                "img_width": existing.img_width,
+                                "img_height": existing.img_height,
+                                "img_size": existing.img_size
+                            ])
+                            continue
+                        }
+                        onToast("正在上传图片 (\(idx + 1)/\(totalPics))…")
+                        let uploaded = try await uploader(pendingImages[idx].url)
+                        pendingImages[idx].uploaded = uploaded
+                        uploadedPayload.append([
+                            "img_src": uploaded.img_src,
+                            "img_width": uploaded.img_width,
+                            "img_height": uploaded.img_height,
+                            "img_size": uploaded.img_size
+                        ])
+                    }
+                }
+                var body: [String: Any] = ["content": text, "root": root, "parent": parent]
+                if !uploadedPayload.isEmpty { body["pictures"] = uploadedPayload }
+                try await onInteract("post_comment", body)
                 inputField.stringValue = ""
+                pendingImages.removeAll()
+                refreshAttachedStrip()
                 clearReplyTarget()
-                onToast("评论已发送")
+                onToast(uploadedPayload.isEmpty ? "评论已发送" : "带图评论已发送")
                 resetAndLoad()
             } catch {
                 onToast(error.localizedDescription)
             }
         }
     }
+    private var previewWindow: ImagePreviewPanel?
+
+    private func showImagePreview(_ image: NSImage) {
+        previewWindow?.close()
+        let panel = ImagePreviewPanel(image: image, parentLevel: window?.level ?? .normal)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        previewWindow = panel
+    }
+}
+
+/// Edge-to-edge aspect-fill comment thumbnail with zero letterboxing, adaptive single-image sizing,
+/// top-crop for tall screenshots, and a subtle "长图" badge.
+private final class CommentThumbnailView: NSView {
+    var onTap: (() -> Void)?
+    private let singleMode: Bool
+    private var image: NSImage?
+    private var widthConstraint: NSLayoutConstraint!
+    private var heightConstraint: NSLayoutConstraint!
+    private let badge = NSTextField(labelWithString: "长图")
+    private var badgePill: NSView?
+
+    init(singleMode: Bool) {
+        self.singleMode = singleMode
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+        let initial: CGFloat = singleMode ? 112 : 82
+        widthConstraint = widthAnchor.constraint(equalToConstant: initial)
+        heightConstraint = heightAnchor.constraint(equalToConstant: initial)
+        NSLayoutConstraint.activate([widthConstraint, heightConstraint])
+
+        let badgePill = NSView()
+        badgePill.wantsLayer = true
+        badgePill.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
+        badgePill.layer?.cornerRadius = 4
+        badgePill.layer?.masksToBounds = true
+        badgePill.isHidden = true
+        badgePill.translatesAutoresizingMaskIntoConstraints = false
+        badge.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        badge.textColor = .white
+        badge.alignment = .center
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badgePill.addSubview(badge)
+        addSubview(badgePill)
+        self.badgePill = badgePill
+        NSLayoutConstraint.activate([
+            badgePill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            badgePill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
+            badgePill.widthAnchor.constraint(equalToConstant: 28),
+            badgePill.heightAnchor.constraint(equalToConstant: 16),
+            badge.centerXAnchor.constraint(equalTo: badgePill.centerXAnchor),
+            badge.centerYAnchor.constraint(equalTo: badgePill.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setImage(_ img: NSImage) {
+        self.image = img
+        let sz = img.size
+        let isLong = sz.width > 0 && (sz.height / sz.width) > 2.1
+        badgePill?.isHidden = !isLong
+        if singleMode, sz.width > 0, sz.height > 0 {
+            let ratio = sz.width / sz.height
+            let targetW: CGFloat
+            let targetH: CGFloat
+            if ratio >= 1.35 {
+                targetW = 168
+                targetH = max(84, min(124, round(168 / ratio)))
+            } else if ratio <= 0.72 {
+                targetW = 104
+                targetH = 140
+            } else {
+                targetW = 122
+                targetH = round(122 / ratio)
+            }
+            widthConstraint.constant = targetW
+            heightConstraint.constant = targetH
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let img = image, img.size.width > 0, img.size.height > 0 else { return }
+        let iw = img.size.width
+        let ih = img.size.height
+        let bw = bounds.width
+        let bh = bounds.height
+        guard bw > 0, bh > 0 else { return }
+
+        // Aspect-fill source rect (top-aligned for tall screenshots so the start of content is visible)
+        let viewAspect = bw / bh
+        let imgAspect = iw / ih
+        let srcRect: NSRect
+        if imgAspect > viewAspect {
+            // Image is wider than tile: crop left/right symmetrically
+            let cropW = ih * viewAspect
+            srcRect = NSRect(x: (iw - cropW) * 0.5, y: 0, width: cropW, height: ih)
+        } else {
+            // Image is taller than tile: top-crop for tall screenshots, slight upper-center for portraits
+            let cropH = iw / viewAspect
+            let yOrigin = (ih / iw) > 1.8 ? (ih - cropH) : (ih - cropH) * 0.65
+            srcRect = NSRect(x: 0, y: max(0, yOrigin), width: iw, height: min(ih, cropH))
+        }
+        NSGraphicsContext.current?.imageInterpolation = .high
+        img.draw(in: bounds, from: srcRect, operation: .sourceOver, fraction: 1.0)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+}
+
+/// Interactive zoomable & scrollable image preview panel (supports pinch-to-zoom, +/- buttons,
+/// double-click zoom toggle, 1:1 original size, fit-to-window, and long-screenshot scrolling).
+private final class ImagePreviewPanel: NSPanel {
+    private let image: NSImage
+    private let scrollView = NSScrollView()
+    private let imageView: NSImageView
+    private let zoomLabel = NSTextField(labelWithString: "100%")
+    private var currentZoom: CGFloat = 1.0
+    private var fitZoom: CGFloat = 1.0
+
+    init(image: NSImage, parentLevel: NSWindow.Level) {
+        self.image = image
+        self.imageView = NSImageView(image: image)
+
+        let raw = image.size.width > 0 && image.size.height > 0 ? image.size : NSSize(width: 480, height: 360)
+        // Use Retina-aware logical size (1pt = 2px on Retina) so 100% is razor-sharp native pixels
+        let screenScale = max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0)
+        let logicalW = raw.width / screenScale
+        let logicalH = raw.height / screenScale
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxWinW = min(1040, screenFrame.width * 0.82)
+        let maxWinH = min(800, screenFrame.height * 0.84)
+        let toolbarH: CGFloat = 44
+        let isLong = (logicalH / max(logicalW, 1)) > 2.0
+
+        let winW: CGFloat
+        let winH: CGFloat
+        if isLong {
+            // Long screenshot: open at a comfortable readable width and scroll vertically from the top
+            winW = min(maxWinW, max(480, min(logicalW + 40, 720)))
+            winH = maxWinH
+        } else {
+            let s = min(1.0, min((maxWinW - 32) / max(logicalW, 1), (maxWinH - toolbarH - 32) / max(logicalH, 1)))
+            winW = max(420, ceil(logicalW * s) + 32)
+            winH = max(320, ceil(logicalH * s) + toolbarH + 32)
+        }
+
+        super.init(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: winW, height: winH)),
+            styleMask: [.titled, .closable, .resizable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        title = "评论图片预览（双指捏合 / 滚轮 / 双击缩放）"
+        appearance = NSAppearance(named: .darkAqua)
+        backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1)
+        isReleasedWhenClosed = false
+        level = parentLevel
+        minSize = NSSize(width: 340, height: 260)
+
+        let host = contentView!
+        let bar = NSVisualEffectView()
+        bar.material = .hudWindow
+        bar.blendingMode = .withinWindow
+        bar.state = .active
+        bar.translatesAutoresizingMaskIntoConstraints = false
+
+        func makeBtn(_ label: String, action: Selector) -> NSButton {
+            let b = NSButton(title: label, target: self, action: action)
+            b.bezelStyle = .rounded
+            b.controlSize = .small
+            b.font = .systemFont(ofSize: 12, weight: .medium)
+            return b
+        }
+
+        let zoomOutBtn = makeBtn("−", action: #selector(zoomOut))
+        let zoomInBtn = makeBtn("+", action: #selector(zoomIn))
+        let fitBtn = makeBtn("适应窗口", action: #selector(zoomToFit))
+        let actualBtn = makeBtn("原始大小", action: #selector(zoomToActual))
+        zoomLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        zoomLabel.textColor = .secondaryLabelColor
+        zoomLabel.alignment = .center
+        zoomLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+
+        let barStack = NSStackView(views: [zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, actualBtn])
+        barStack.orientation = .horizontal
+        barStack.alignment = .centerY
+        barStack.spacing = 8
+        barStack.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(barStack)
+        NSLayoutConstraint.activate([
+            barStack.centerXAnchor.constraint(equalTo: bar.centerXAnchor),
+            barStack.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+        ])
+
+        imageView.imageScaling = .scaleAxesIndependently
+        imageView.frame = NSRect(origin: .zero, size: raw)
+
+        let docContainer = FlippedPreviewDocumentView(imageView: imageView)
+        scrollView.documentView = docContainer
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1)
+        scrollView.allowsMagnification = true
+        scrollView.minMagnification = 0.2
+        scrollView.maxMagnification = 6.0
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        let dblClick = NSClickGestureRecognizer(target: self, action: #selector(toggleDoubleClickZoom))
+        dblClick.numberOfClicksRequired = 2
+        scrollView.addGestureRecognizer(dblClick)
+
+        host.addSubview(scrollView)
+        host.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            bar.heightAnchor.constraint(equalToConstant: toolbarH),
+            scrollView.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: host.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bar.topAnchor)
+        ])
+
+        let contentW = max(1, winW - 24)
+        let contentH = max(1, winH - toolbarH - 24)
+        if isLong {
+            fitZoom = min(1.0, contentW / max(logicalW, 1))
+        } else {
+            fitZoom = min(1.0, min(contentW / max(logicalW, 1), contentH / max(logicalH, 1)))
+        }
+        // Layout once immediately with known content size and re-center after window layout completes
+        host.layoutSubtreeIfNeeded()
+        applyZoom(fitZoom, scrollToTop: isLong)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.applyZoom(self.currentZoom, scrollToTop: isLong)
+        }
+    }
+
+    private var logicalImageSize: NSSize {
+        let raw = image.size.width > 0 && image.size.height > 0 ? image.size : NSSize(width: 480, height: 360)
+        let screenScale = max(1.0, backingScaleFactor > 0 ? backingScaleFactor : (NSScreen.main?.backingScaleFactor ?? 2.0))
+        return NSSize(width: raw.width / screenScale, height: raw.height / screenScale)
+    }
+
+    private func applyZoom(_ zoom: CGFloat, scrollToTop: Bool = false) {
+        let clamped = min(6.0, max(0.2, zoom))
+        currentZoom = clamped
+        let base = logicalImageSize
+        let scaledSize = NSSize(width: max(1, round(base.width * clamped)), height: max(1, round(base.height * clamped)))
+        let clipSize = scrollView.contentView.bounds.size
+        let viewW = clipSize.width > 1 ? clipSize.width : (contentView?.bounds.width ?? scaledSize.width)
+        let viewH = clipSize.height > 1 ? clipSize.height : max(1, (contentView?.bounds.height ?? (scaledSize.height + 44)) - 44)
+        let docW = max(viewW, scaledSize.width + 24)
+        let docH = max(viewH, scaledSize.height + 24)
+        if let doc = scrollView.documentView as? FlippedPreviewDocumentView {
+            doc.frame = NSRect(origin: .zero, size: NSSize(width: docW, height: docH))
+            let x = round((docW - scaledSize.width) * 0.5)
+            let y = scaledSize.height + 24 > viewH ? 12 : round((docH - scaledSize.height) * 0.5)
+            imageView.frame = NSRect(origin: NSPoint(x: x, y: y), size: scaledSize)
+        }
+        scrollView.magnification = 1.0
+        if scrollToTop {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        zoomLabel.stringValue = "\(Int(round(clamped * 100)))%"
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        super.setFrame(frameRect, display: flag)
+        if scrollView.documentView != nil {
+            applyZoom(currentZoom, scrollToTop: false)
+        }
+    }
+
+    @objc private func zoomIn() { applyZoom(currentZoom * 1.3) }
+    @objc private func zoomOut() { applyZoom(currentZoom / 1.3) }
+    @objc private func zoomToActual() { applyZoom(1.0) }
+    @objc private func zoomToFit() {
+        let base = logicalImageSize
+        let clip = scrollView.contentView.bounds.size
+        let isLong = (base.height / max(base.width, 1)) > 2.0
+        let z = isLong
+            ? min(1.0, max(0.2, (clip.width - 24) / max(base.width, 1)))
+            : min(1.0, max(0.2, min((clip.width - 24) / max(base.width, 1), (clip.height - 24) / max(base.height, 1))))
+        fitZoom = z
+        applyZoom(z, scrollToTop: isLong)
+    }
+
+    @objc private func toggleDoubleClickZoom() {
+        if abs(currentZoom - fitZoom) < 0.08 {
+            applyZoom(max(1.0, fitZoom * 2.0))
+        } else {
+            zoomToFit()
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        close()
+    }
+}
+
+private final class FlippedPreviewDocumentView: NSView {
+    override var isFlipped: Bool { true }
+    init(imageView: NSImageView) {
+        super.init(frame: .zero)
+        addSubview(imageView)
+    }
+    required init?(coder: NSCoder) { fatalError() }
 }
 
 private var closureTargetKey: UInt8 = 0
@@ -1119,5 +2004,1137 @@ final class ClosureTarget: NSObject {
         let t = ClosureTarget(block)
         objc_setAssociatedObject(owner, &closureTargetKey, t, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return t
+    }
+}
+
+/// Real-time live danmaku right-side drawer modeled on upstream BiliDesk preview-live.png:
+/// Anchor avatar/name/area/uptime header + "直播弹幕 实时" status bar + rounded chat cards with
+/// inline fan-medal pills, colored danmaku text, SuperChat highlight, smart auto-scroll, and quick send box.
+@MainActor
+final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
+    var imageLoader: ((String) async -> NSImage?)?
+    var onClose: (() -> Void)?
+    var onSend: ((String) -> Void)?
+    var onSendSticker: ((String) -> Void)?
+    var onLoadEmoticons: (() async -> LiveEmoticonsResponse)?
+    var onToast: ((String) -> Void)?
+
+    private let avatarView = NSImageView()
+    private let anchorNameLabel = NSTextField(labelWithString: "直播间")
+    private let areaBadge = NSTextField(labelWithString: "")
+    private let areaPill = NSView()
+    private let metaLabel = NSTextField(labelWithString: "正在获取直播间信息…")
+    private let closeBtn = NSButton(title: "", target: nil, action: nil)
+
+    private let sectionTitle = NSTextField(labelWithString: "直播弹幕")
+    private let liveDot = NSView()
+    private let statusLabel = NSTextField(labelWithString: "连接中…")
+    private let clearBtn = NSButton(title: "清空", target: nil, action: nil)
+
+    private let scrollView = NSScrollView()
+    private let docView = FlippedView()
+    private let stack = NSStackView()
+    private let emptyHint = NSTextField(labelWithString: "等待实时弹幕…")
+    private let jumpBottomBtn = NSButton(title: "↓ 有新弹幕", target: nil, action: nil)
+
+    private let inputField = NSTextField()
+    private let emoteBtn = NSButton(title: "", target: nil, action: nil)
+    private let sendBtn = NSButton(title: "发送", target: nil, action: nil)
+
+    private var roomMeta: LiveRoomSnapshot?
+    private var loadedAvatarUrl: String = ""
+    private var avatarTask: Task<Void, Never>?
+    private var uptimeTimer: Timer?
+    private var rowCount = 0
+    private let maxRows = 240
+    private var autoScrollEnabled = true
+    private var pendingNewCount = 0
+    private var medalBadgeCache: [String: NSImage] = [:]
+    private var emoteImageCache: [String: NSImage] = [:]
+    private var emoticonPackages: [LiveEmoticonPackage]?
+    private var emoticonPopover: NSPopover?
+    private var emoticonPickerVC: LiveEmoticonPickerController?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        setupUI()
+        startUptimeTimer()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    deinit {
+        avatarTask?.cancel()
+        uptimeTimer?.invalidate()
+    }
+
+    private func setupUI() {
+        // ---- Top Anchor Info Header ----
+        let headerBox = NSView()
+        headerBox.translatesAutoresizingMaskIntoConstraints = false
+
+        avatarView.wantsLayer = true
+        avatarView.layer?.cornerRadius = 19
+        avatarView.layer?.masksToBounds = true
+        avatarView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        avatarView.imageScaling = .scaleProportionallyUpOrDown
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+
+        anchorNameLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        anchorNameLabel.textColor = .white
+        anchorNameLabel.lineBreakMode = .byTruncatingTail
+        anchorNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        anchorNameLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        areaPill.wantsLayer = true
+        areaPill.layer?.cornerRadius = 5
+        areaPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        areaPill.isHidden = true
+        areaPill.translatesAutoresizingMaskIntoConstraints = false
+
+        areaBadge.font = .systemFont(ofSize: 10.5, weight: .medium)
+        areaBadge.textColor = NSColor.white.withAlphaComponent(0.82)
+        areaBadge.translatesAutoresizingMaskIntoConstraints = false
+        areaPill.addSubview(areaBadge)
+
+        metaLabel.font = .systemFont(ofSize: 11.5)
+        metaLabel.textColor = NSColor.white.withAlphaComponent(0.62)
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "收起实时弹幕")
+        closeBtn.isBordered = false
+        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.72)
+        closeBtn.target = self
+        closeBtn.action = #selector(closeClicked)
+        closeBtn.toolTip = "收起实时弹幕"
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let nameRow = NSStackView(views: [anchorNameLabel, areaPill])
+        nameRow.orientation = .horizontal
+        nameRow.alignment = .centerY
+        nameRow.spacing = 6
+        nameRow.translatesAutoresizingMaskIntoConstraints = false
+
+        headerBox.addSubview(avatarView)
+        headerBox.addSubview(nameRow)
+        headerBox.addSubview(metaLabel)
+        headerBox.addSubview(closeBtn)
+
+        let headerDivider = NSView()
+        headerDivider.wantsLayer = true
+        headerDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        headerDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        // ---- Section Header ("直播弹幕  实时") ----
+        let sectionBar = NSView()
+        sectionBar.translatesAutoresizingMaskIntoConstraints = false
+
+        sectionTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        sectionTitle.textColor = NSColor.white.withAlphaComponent(0.95)
+        sectionTitle.translatesAutoresizingMaskIntoConstraints = false
+
+        liveDot.wantsLayer = true
+        liveDot.layer?.cornerRadius = 3
+        liveDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        liveDot.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel.font = .systemFont(ofSize: 11.5)
+        statusLabel.textColor = NSColor.white.withAlphaComponent(0.58)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        clearBtn.isBordered = false
+        clearBtn.font = .systemFont(ofSize: 11.5)
+        clearBtn.contentTintColor = NSColor.white.withAlphaComponent(0.58)
+        clearBtn.target = self
+        clearBtn.action = #selector(clearClicked)
+        clearBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        sectionBar.addSubview(sectionTitle)
+        sectionBar.addSubview(liveDot)
+        sectionBar.addSubview(statusLabel)
+        sectionBar.addSubview(clearBtn)
+
+        // ---- Real-Time Chat Scroll List ----
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 12, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(stack)
+        scrollView.documentView = docView
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(scrollBoundsChanged),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView)
+
+        emptyHint.font = .systemFont(ofSize: 12)
+        emptyHint.textColor = NSColor.white.withAlphaComponent(0.45)
+        emptyHint.alignment = .center
+        emptyHint.translatesAutoresizingMaskIntoConstraints = false
+
+        configureCenteredPillButton(
+            jumpBottomBtn,
+            title: "↓ 有新弹幕",
+            font: .systemFont(ofSize: 11.5, weight: .semibold),
+            textColor: .white,
+            horizontalPadding: 12)
+        jumpBottomBtn.layer?.cornerRadius = 13
+        jumpBottomBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.60, alpha: 0.94).cgColor
+        jumpBottomBtn.isHidden = true
+        jumpBottomBtn.target = self
+        jumpBottomBtn.action = #selector(jumpToBottomClicked)
+        jumpBottomBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        // ---- Bottom Quick Send Bar ----
+        let bottomDivider = NSView()
+        bottomDivider.wantsLayer = true
+        bottomDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        let sendBar = NSView()
+        sendBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let inputCell = VerticallyCenteredTextFieldCell(textCell: "")
+        inputCell.horizontalInset = 10
+        inputCell.isEditable = true
+        inputCell.isSelectable = true
+        inputCell.usesSingleLineMode = true
+        inputCell.isScrollable = true
+        inputCell.wraps = false
+        inputCell.lineBreakMode = .byTruncatingTail
+        inputCell.drawsBackground = false
+        inputCell.isBordered = false
+        inputCell.isBezeled = false
+        inputCell.font = .systemFont(ofSize: 12.5, weight: .regular)
+        inputCell.textColor = .white
+        inputCell.placeholderAttributedString = NSAttributedString(
+            string: "发一条实时弹幕（最多 20 字）",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.45)
+            ])
+        inputField.cell = inputCell
+        inputField.focusRingType = .none
+        inputField.appearance = NSAppearance(named: .darkAqua)
+        inputField.wantsLayer = true
+        inputField.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        inputField.layer?.cornerRadius = 8
+        inputField.layer?.borderWidth = 0.75
+        inputField.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        inputField.delegate = self
+        inputField.translatesAutoresizingMaskIntoConstraints = false
+
+        emoteBtn.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: "表情与表情包")
+        emoteBtn.isBordered = false
+        emoteBtn.wantsLayer = true
+        emoteBtn.layer?.cornerRadius = 8
+        emoteBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        emoteBtn.layer?.borderWidth = 0.75
+        emoteBtn.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        emoteBtn.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+        emoteBtn.toolTip = "选择直播表情与表情包"
+        emoteBtn.target = self
+        emoteBtn.action = #selector(emoteButtonClicked)
+        emoteBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        configureCenteredPillButton(
+            sendBtn,
+            title: "发送",
+            font: .systemFont(ofSize: 12, weight: .semibold),
+            textColor: .white,
+            horizontalPadding: 10)
+        sendBtn.layer?.cornerRadius = 8
+        sendBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.60, alpha: 0.92).cgColor
+        sendBtn.target = self
+        sendBtn.action = #selector(sendClicked)
+        sendBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        sendBar.addSubview(inputField)
+        sendBar.addSubview(emoteBtn)
+        sendBar.addSubview(sendBtn)
+
+        addSubview(headerBox)
+        addSubview(headerDivider)
+        addSubview(sectionBar)
+        addSubview(scrollView)
+        addSubview(emptyHint)
+        addSubview(jumpBottomBtn)
+        addSubview(bottomDivider)
+        addSubview(sendBar)
+
+        NSLayoutConstraint.activate([
+            headerBox.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            headerBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            headerBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            headerBox.heightAnchor.constraint(equalToConstant: 44),
+
+            avatarView.leadingAnchor.constraint(equalTo: headerBox.leadingAnchor),
+            avatarView.centerYAnchor.constraint(equalTo: headerBox.centerYAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 38),
+            avatarView.heightAnchor.constraint(equalToConstant: 38),
+
+            closeBtn.trailingAnchor.constraint(equalTo: headerBox.trailingAnchor),
+            closeBtn.topAnchor.constraint(equalTo: headerBox.topAnchor, constant: 2),
+            closeBtn.widthAnchor.constraint(equalToConstant: 24),
+            closeBtn.heightAnchor.constraint(equalToConstant: 24),
+
+            nameRow.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 10),
+            nameRow.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -6),
+            nameRow.topAnchor.constraint(equalTo: avatarView.topAnchor, constant: 1),
+
+            areaPill.heightAnchor.constraint(equalToConstant: 18),
+            areaBadge.centerYAnchor.constraint(equalTo: areaPill.centerYAnchor),
+            areaBadge.leadingAnchor.constraint(equalTo: areaPill.leadingAnchor, constant: 6),
+            areaBadge.trailingAnchor.constraint(equalTo: areaPill.trailingAnchor, constant: -6),
+
+            metaLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 10),
+            metaLabel.trailingAnchor.constraint(equalTo: headerBox.trailingAnchor, constant: -4),
+            metaLabel.bottomAnchor.constraint(equalTo: avatarView.bottomAnchor, constant: -1),
+
+            headerDivider.topAnchor.constraint(equalTo: headerBox.bottomAnchor, constant: 10),
+            headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            headerDivider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            headerDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            sectionBar.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: 8),
+            sectionBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            sectionBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            sectionBar.heightAnchor.constraint(equalToConstant: 22),
+
+            sectionTitle.leadingAnchor.constraint(equalTo: sectionBar.leadingAnchor),
+            sectionTitle.centerYAnchor.constraint(equalTo: sectionBar.centerYAnchor),
+
+            liveDot.leadingAnchor.constraint(equalTo: sectionTitle.trailingAnchor, constant: 8),
+            liveDot.centerYAnchor.constraint(equalTo: sectionBar.centerYAnchor),
+            liveDot.widthAnchor.constraint(equalToConstant: 6),
+            liveDot.heightAnchor.constraint(equalToConstant: 6),
+
+            statusLabel.leadingAnchor.constraint(equalTo: liveDot.trailingAnchor, constant: 5),
+            statusLabel.centerYAnchor.constraint(equalTo: sectionBar.centerYAnchor),
+
+            clearBtn.trailingAnchor.constraint(equalTo: sectionBar.trailingAnchor),
+            clearBtn.centerYAnchor.constraint(equalTo: sectionBar.centerYAnchor),
+
+            scrollView.topAnchor.constraint(equalTo: sectionBar.bottomAnchor, constant: 4),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
+
+            docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            docView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+            docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+
+            stack.topAnchor.constraint(equalTo: docView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+
+            emptyHint.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyHint.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            jumpBottomBtn.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            jumpBottomBtn.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: -10),
+            jumpBottomBtn.heightAnchor.constraint(equalToConstant: 26),
+            jumpBottomBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 96),
+
+            bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomDivider.bottomAnchor.constraint(equalTo: sendBar.topAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            sendBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            sendBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            sendBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            sendBar.heightAnchor.constraint(equalToConstant: 36),
+
+            inputField.leadingAnchor.constraint(equalTo: sendBar.leadingAnchor),
+            inputField.trailingAnchor.constraint(equalTo: emoteBtn.leadingAnchor, constant: -6),
+            inputField.centerYAnchor.constraint(equalTo: sendBar.centerYAnchor),
+            inputField.heightAnchor.constraint(equalToConstant: 30),
+
+            emoteBtn.trailingAnchor.constraint(equalTo: sendBtn.leadingAnchor, constant: -6),
+            emoteBtn.centerYAnchor.constraint(equalTo: sendBar.centerYAnchor),
+            emoteBtn.widthAnchor.constraint(equalToConstant: 30),
+            emoteBtn.heightAnchor.constraint(equalToConstant: 30),
+
+            sendBtn.trailingAnchor.constraint(equalTo: sendBar.trailingAnchor),
+            sendBtn.centerYAnchor.constraint(equalTo: sendBar.centerYAnchor),
+            sendBtn.widthAnchor.constraint(equalToConstant: 52),
+            sendBtn.heightAnchor.constraint(equalToConstant: 30)
+        ])
+    }
+
+    func reset(fallbackTitle: String) {
+        roomMeta = nil
+        loadedAvatarUrl = ""
+        avatarTask?.cancel()
+        avatarView.image = nil
+        emoticonPackages = nil
+        emoticonPopover?.performClose(nil)
+        anchorNameLabel.stringValue = fallbackTitle.isEmpty ? "直播间" : fallbackTitle
+        areaPill.isHidden = true
+        metaLabel.stringValue = "正在获取直播间信息…"
+        clearMessages()
+        updateStatus(connected: false, status: "连接中…")
+    }
+
+    func updateRoom(_ room: LiveRoomSnapshot) {
+        roomMeta = room
+        if !room.anchorName.isEmpty { anchorNameLabel.stringValue = room.anchorName }
+        if !room.areaName.isEmpty {
+            areaBadge.stringValue = room.areaName
+            areaPill.isHidden = false
+        } else {
+            areaPill.isHidden = true
+        }
+        refreshMetaLine()
+        if !room.anchorFace.isEmpty && room.anchorFace != loadedAvatarUrl {
+            loadedAvatarUrl = room.anchorFace
+            avatarTask?.cancel()
+            let face = room.anchorFace
+            avatarTask = Task { [weak self] in
+                guard let self, let loader = self.imageLoader else { return }
+                if let img = await loader(face), !Task.isCancelled {
+                    self.avatarView.image = img
+                }
+            }
+        }
+    }
+
+    func updateStatus(connected: Bool, status: String) {
+        liveDot.layer?.backgroundColor = (connected ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+        statusLabel.stringValue = connected ? "实时" : status
+    }
+
+    func append(_ items: [LiveDanmakuItem]) {
+        guard !items.isEmpty else { return }
+        emptyHint.isHidden = true
+        let shouldStick = autoScrollEnabled || isNearBottom()
+        for item in items {
+            let row = buildMessageRow(item)
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -20).isActive = true
+            rowCount += 1
+        }
+        while rowCount > maxRows, let first = stack.arrangedSubviews.first {
+            stack.removeArrangedSubview(first)
+            first.removeFromSuperview()
+            rowCount -= 1
+        }
+        if shouldStick {
+            pendingNewCount = 0
+            jumpBottomBtn.isHidden = true
+            DispatchQueue.main.async { [weak self] in self?.scrollToBottom() }
+        } else {
+            pendingNewCount += items.count
+            jumpBottomBtn.title = "↓ \(min(99, pendingNewCount))\(pendingNewCount > 99 ? "+" : "") 条新弹幕"
+            jumpBottomBtn.isHidden = false
+        }
+    }
+
+    func clearMessages() {
+        for v in stack.arrangedSubviews {
+            stack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        rowCount = 0
+        pendingNewCount = 0
+        autoScrollEnabled = true
+        jumpBottomBtn.isHidden = true
+        emptyHint.isHidden = false
+    }
+
+    private func buildPrefixAttributedString(for item: LiveDanmakuItem, isSC: Bool, para: NSMutableParagraphStyle) -> NSMutableAttributedString {
+        let text = NSMutableAttributedString()
+        if isSC {
+            let price = item.superChatPrice ?? 0
+            let scText = price > 0 ? "SC ¥\(price)" : "SC"
+            if let badge = renderPillBadge(text: scText, bg: NSColor(calibratedRed: 0.94, green: 0.65, blue: 0.10, alpha: 1)) {
+                let att = NSTextAttachment()
+                att.image = badge
+                att.bounds = CGRect(x: 0, y: -3.5, width: badge.size.width, height: badge.size.height)
+                text.append(NSAttributedString(attachment: att))
+                text.append(NSAttributedString(string: " "))
+            }
+        }
+
+        if let mName = item.medalName, !mName.isEmpty, let mLvl = item.medalLevel, mLvl > 0 {
+            let badgeImg = medalBadge(name: mName, level: mLvl, rawColor: item.medalColor ?? 0)
+            let att = NSTextAttachment()
+            att.image = badgeImg
+            att.bounds = CGRect(x: 0, y: -3.5, width: badgeImg.size.width, height: badgeImg.size.height)
+            text.append(NSAttributedString(attachment: att))
+            text.append(NSAttributedString(string: " "))
+        }
+
+        if let user = item.userName, !user.isEmpty {
+            text.append(NSAttributedString(string: "\(user)：", attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: isSC
+                    ? NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.55, alpha: 0.96)
+                    : NSColor.white.withAlphaComponent(0.64),
+                .paragraphStyle: para
+            ]))
+        }
+        return text
+    }
+
+    private func loadCachedEmote(_ url: String) async -> NSImage? {
+        if let cached = emoteImageCache[url] { return cached }
+        guard let loader = imageLoader, let img = await loader(url) else { return nil }
+        if emoteImageCache.count > 300 { emoteImageCache.removeAll() }
+        emoteImageCache[url] = img
+        return img
+    }
+
+    private func buildMessageRow(_ item: LiveDanmakuItem) -> NSView {
+        let isSC = item.isSuperChat == true
+        let bubble = NSView()
+        bubble.wantsLayer = true
+        bubble.layer?.cornerRadius = 8
+        bubble.layer?.borderWidth = 0.75
+        if isSC {
+            bubble.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 0.18).cgColor
+            bubble.layer?.borderColor = NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.25, alpha: 0.50).cgColor
+        } else {
+            bubble.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.065).cgColor
+            bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.075).cgColor
+        }
+        bubble.translatesAutoresizingMaskIntoConstraints = false
+
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 2.5
+        let prefix = buildPrefixAttributedString(for: item, isSC: isSC, para: para)
+
+        // Case 1: Big Live Sticker (表情包)
+        if let stickerUrl = item.stickerUrl, !stickerUrl.isEmpty {
+            let contentStack = NSStackView()
+            contentStack.orientation = .vertical
+            contentStack.alignment = .leading
+            contentStack.spacing = 5
+            contentStack.translatesAutoresizingMaskIntoConstraints = false
+
+            if prefix.length > 0 {
+                let headerLabel = NSTextField(wrappingLabelWithString: "")
+                headerLabel.attributedStringValue = prefix
+                headerLabel.isSelectable = true
+                headerLabel.allowsEditingTextAttributes = false
+                headerLabel.translatesAutoresizingMaskIntoConstraints = false
+                contentStack.addArrangedSubview(headerLabel)
+            }
+
+            let rawW = CGFloat(item.stickerWidth ?? 0)
+            let rawH = CGFloat(item.stickerHeight ?? 0)
+            let displaySize: NSSize
+            if rawW > 0 && rawH > 0 {
+                let ratio = rawW / rawH
+                let targetH: CGFloat = ratio > 2.2 ? 44 : 56
+                let w = min(156, max(42, round(targetH * ratio)))
+                let h = min(66, max(38, round(w / max(0.4, ratio))))
+                displaySize = NSSize(width: w, height: h)
+            } else {
+                displaySize = NSSize(width: 56, height: 56)
+            }
+
+            let stickerView = NSImageView()
+            stickerView.animates = true
+            stickerView.imageScaling = .scaleProportionallyUpOrDown
+            stickerView.wantsLayer = true
+            stickerView.layer?.cornerRadius = 6
+            stickerView.layer?.masksToBounds = true
+            stickerView.toolTip = item.text
+            stickerView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                stickerView.widthAnchor.constraint(equalToConstant: displaySize.width),
+                stickerView.heightAnchor.constraint(equalToConstant: displaySize.height)
+            ])
+
+            if let cached = emoteImageCache[stickerUrl] {
+                stickerView.image = cached
+                stickerView.layer?.backgroundColor = NSColor.clear.cgColor
+            } else {
+                stickerView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+                let fallbackText = item.text
+                Task { [weak self, weak stickerView, weak contentStack] in
+                    guard let self, let stickerView else { return }
+                    if let img = await self.loadCachedEmote(stickerUrl) {
+                        stickerView.image = img
+                        stickerView.layer?.backgroundColor = NSColor.clear.cgColor
+                    } else if let contentStack, !fallbackText.isEmpty {
+                        stickerView.isHidden = true
+                        let fallbackLabel = NSTextField(wrappingLabelWithString: fallbackText)
+                        fallbackLabel.font = .systemFont(ofSize: 12.5)
+                        fallbackLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+                        contentStack.addArrangedSubview(fallbackLabel)
+                    }
+                }
+            }
+
+            contentStack.addArrangedSubview(stickerView)
+            bubble.addSubview(contentStack)
+            NSLayoutConstraint.activate([
+                contentStack.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 6),
+                contentStack.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -6),
+                contentStack.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 9),
+                contentStack.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -9)
+            ])
+            return bubble
+        }
+
+        // Case 2 & 3: Text message (with optional inline emotes 小表情)
+        let bodyFont = NSFont.systemFont(ofSize: 13, weight: isSC ? .medium : .regular)
+        let bodyColor: NSColor = isSC
+            ? NSColor(calibratedRed: 1.0, green: 0.95, blue: 0.80, alpha: 1.0)
+            : readableChatColor(item.color)
+        let bodyAttrs: [NSAttributedString.Key: Any] = [
+            .font: bodyFont,
+            .foregroundColor: bodyColor,
+            .paragraphStyle: para
+        ]
+
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.isSelectable = true
+        label.allowsEditingTextAttributes = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        if let emotes = item.emotes, !emotes.isEmpty {
+            let nsBody = item.text as NSString
+            struct Hit { let range: NSRange; let info: LiveEmoteInfo }
+            var hits: [Hit] = []
+            for key in emotes.keys.sorted(by: { $0.count > $1.count }) {
+                guard !key.isEmpty, let info = emotes[key], !info.url.isEmpty else { continue }
+                var loc = 0
+                while loc < nsBody.length {
+                    let r = nsBody.range(of: key, options: [], range: NSRange(location: loc, length: nsBody.length - loc))
+                    if r.location == NSNotFound { break }
+                    if !hits.contains(where: { NSIntersectionRange($0.range, r).length > 0 }) {
+                        hits.append(Hit(range: r, info: info))
+                    }
+                    loc = r.location + r.length
+                }
+            }
+            hits.sort { $0.range.location < $1.range.location }
+
+            if hits.isEmpty {
+                prefix.append(NSAttributedString(string: item.text, attributes: bodyAttrs))
+                label.attributedStringValue = prefix
+            } else {
+                var cursor = 0
+                var pendingByUrl: [String: [NSTextAttachment]] = [:]
+                for hit in hits {
+                    if hit.range.location > cursor {
+                        let slice = nsBody.substring(with: NSRange(location: cursor, length: hit.range.location - cursor))
+                        prefix.append(NSAttributedString(string: slice, attributes: bodyAttrs))
+                    }
+                    let isBig = (hit.info.isSticker == true)
+                    let targetH: CGFloat = isBig ? 28 : 20
+                    let rawW = CGFloat(hit.info.width ?? 0)
+                    let rawH = CGFloat(hit.info.height ?? 0)
+                    let ratio: CGFloat = (rawW > 0 && rawH > 0) ? (rawW / rawH) : 1.0
+                    let drawW = min(48, max(16, round(targetH * ratio)))
+                    let drawH = targetH
+                    let yOffset = round((bodyFont.capHeight - drawH) / 2.0)
+
+                    let att = NSTextAttachment()
+                    att.bounds = CGRect(x: 0, y: yOffset, width: drawW, height: drawH)
+                    if let cached = emoteImageCache[hit.info.url] {
+                        att.image = cached
+                    } else {
+                        att.image = NSImage(size: NSSize(width: drawW, height: drawH))
+                        pendingByUrl[hit.info.url, default: []].append(att)
+                    }
+                    let attStr = NSMutableAttributedString(attachment: att)
+                    attStr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attStr.length))
+                    prefix.append(attStr)
+                    cursor = hit.range.location + hit.range.length
+                }
+                if cursor < nsBody.length {
+                    let tail = nsBody.substring(from: cursor)
+                    prefix.append(NSAttributedString(string: tail, attributes: bodyAttrs))
+                }
+                label.attributedStringValue = prefix
+
+                for (url, attachments) in pendingByUrl {
+                    Task { [weak self, weak label] in
+                        guard let self, let label, let img = await self.loadCachedEmote(url) else { return }
+                        for att in attachments { att.image = img }
+                        label.attributedStringValue = NSAttributedString(attributedString: prefix)
+                    }
+                }
+            }
+        } else {
+            prefix.append(NSAttributedString(string: item.text, attributes: bodyAttrs))
+            label.attributedStringValue = prefix
+        }
+
+        bubble.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -6),
+            label.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 9),
+            label.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -9)
+        ])
+        return bubble
+    }
+
+    private func readableChatColor(_ rgb: UInt32) -> NSColor {
+        let masked = rgb & 0xFFFFFF
+        if masked == 0 || masked == 0xFFFFFF { return NSColor.white.withAlphaComponent(0.95) }
+        var r = CGFloat((masked >> 16) & 0xFF) / 255.0
+        var g = CGFloat((masked >> 8) & 0xFF) / 255.0
+        var b = CGFloat(masked & 0xFF) / 255.0
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if lum < 0.36 {
+            let boost = (0.48 - lum)
+            r = min(1.0, r + boost)
+            g = min(1.0, g + boost)
+            b = min(1.0, b + boost)
+        }
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 0.98)
+    }
+
+    private func medalBadge(name: String, level: Int, rawColor: UInt32) -> NSImage {
+        let key = "\(name)#\(level)#\(rawColor)"
+        if let cached = medalBadgeCache[key] { return cached }
+        let bg: NSColor
+        let masked = rawColor & 0xFFFFFF
+        if masked > 0 {
+            bg = NSColor(
+                calibratedRed: CGFloat((masked >> 16) & 0xFF) / 255.0,
+                green: CGFloat((masked >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(masked & 0xFF) / 255.0,
+                alpha: 0.92)
+        } else {
+            switch level {
+            case 1...4: bg = NSColor(calibratedRed: 0.35, green: 0.65, blue: 0.60, alpha: 0.95)
+            case 5...8: bg = NSColor(calibratedRed: 0.36, green: 0.48, blue: 0.72, alpha: 0.95)
+            case 9...12: bg = NSColor(calibratedRed: 0.52, green: 0.43, blue: 0.74, alpha: 0.95)
+            case 13...16: bg = NSColor(calibratedRed: 0.76, green: 0.35, blue: 0.56, alpha: 0.95)
+            case 17...20: bg = NSColor(calibratedRed: 0.85, green: 0.56, blue: 0.22, alpha: 0.95)
+            case 21...24: bg = NSColor(calibratedRed: 0.16, green: 0.44, blue: 0.36, alpha: 0.95)
+            default: bg = NSColor(calibratedRed: 0.18, green: 0.27, blue: 0.58, alpha: 0.95)
+            }
+        }
+        let img = renderPillBadge(text: "\(name)\(level)", bg: bg) ?? NSImage(size: NSSize(width: 1, height: 1))
+        if medalBadgeCache.count > 160 { medalBadgeCache.removeAll() }
+        medalBadgeCache[key] = img
+        return img
+    }
+
+    private func renderPillBadge(text: String, bg: NSColor) -> NSImage? {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let str = NSAttributedString(string: text, attributes: attrs)
+        let textSize = str.size()
+        let size = NSSize(width: ceil(textSize.width) + 12, height: 17)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let rect = NSRect(origin: .zero, size: size)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8.5, yRadius: 8.5)
+        bg.setFill()
+        path.fill()
+        let drawPt = NSPoint(x: 6, y: (size.height - textSize.height) * 0.5)
+        str.draw(at: drawPt)
+        image.unlockFocus()
+        return image
+    }
+
+    private func startUptimeTimer() {
+        uptimeTimer?.invalidate()
+        uptimeTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshMetaLine() }
+        }
+    }
+
+    private func refreshMetaLine() {
+        guard let room = roomMeta else { return }
+        var parts: [String] = []
+        if room.liveStartTime > 0 {
+            let elapsed = max(0, Int(Date().timeIntervalSince1970) - Int(room.liveStartTime))
+            let hrs = elapsed / 3600
+            let mins = (elapsed % 3600) / 60
+            if hrs > 0 { parts.append("已开播 \(hrs) 小时 \(mins) 分钟") }
+            else { parts.append("已开播 \(max(1, mins)) 分钟") }
+        }
+        if !room.watchedText.isEmpty { parts.append(room.watchedText) }
+        metaLabel.stringValue = parts.isEmpty ? "直播中" : parts.joined(separator: " · ")
+    }
+
+    private func isNearBottom() -> Bool {
+        let docH = docView.bounds.height
+        let visRect = scrollView.documentVisibleRect
+        return docH <= visRect.height + 24 || (docH - visRect.maxY) <= 44
+    }
+
+    private func scrollToBottom() {
+        docView.layoutSubtreeIfNeeded()
+        let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    @objc private func scrollBoundsChanged() {
+        let near = isNearBottom()
+        autoScrollEnabled = near
+        if near {
+            pendingNewCount = 0
+            jumpBottomBtn.isHidden = true
+        }
+    }
+
+    @objc private func jumpToBottomClicked() {
+        autoScrollEnabled = true
+        pendingNewCount = 0
+        jumpBottomBtn.isHidden = true
+        scrollToBottom()
+    }
+
+    @objc private func closeClicked() {
+        emoticonPopover?.performClose(nil)
+        onClose?()
+    }
+    @objc private func clearClicked() { clearMessages() }
+
+    @objc private func emoteButtonClicked() {
+        if let pop = emoticonPopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let vc = LiveEmoticonPickerController()
+        vc.imageLoader = { [weak self] url in await self?.loadCachedEmote(url) }
+        vc.onPickInline = { [weak self] emoji in
+            guard let self else { return }
+            let next = self.inputField.stringValue + emoji
+            if next.count <= 20 {
+                self.inputField.stringValue = next
+            } else {
+                self.onToast?("直播弹幕最多 20 字")
+            }
+            self.window?.makeFirstResponder(self.inputField)
+        }
+        vc.onPickSticker = { [weak self] item in
+            guard let self else { return }
+            if !item.unlocked {
+                let hint = (item.unlockHint ?? "").isEmpty ? "该表情包尚未解锁" : item.unlockHint!
+                self.onToast?(hint)
+                return
+            }
+            self.emoticonPopover?.performClose(nil)
+            self.onSendSticker?(item.unique)
+        }
+        emoticonPickerVC = vc
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentSize = NSSize(width: 316, height: 292)
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentViewController = vc
+        emoticonPopover = pop
+        pop.show(relativeTo: emoteBtn.bounds, of: emoteBtn, preferredEdge: .maxY)
+
+        if let cached = emoticonPackages, !cached.isEmpty {
+            vc.setPackages(cached)
+        } else {
+            vc.showMessage("正在加载表情包…")
+            Task { [weak self, weak vc] in
+                guard let self, let vc, let loader = self.onLoadEmoticons else { return }
+                let resp = await loader()
+                if resp.ok, let pkgs = resp.packages, !pkgs.isEmpty {
+                    self.emoticonPackages = pkgs
+                    vc.setPackages(pkgs)
+                } else {
+                    vc.showMessage(resp.error ?? "暂无可用直播表情")
+                }
+            }
+        }
+    }
+
+    @objc private func sendClicked() {
+        let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        onSend?(text)
+    }
+
+    func clearInputAfterSend() {
+        inputField.stringValue = ""
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            sendClicked()
+            return true
+        }
+        return false
+    }
+}
+
+private final class ClickThroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Dark popover picker for Bilibili live inline emotes (小表情) and room/official sticker packs (表情包).
+@MainActor
+private final class LiveEmoticonPickerController: NSViewController {
+    var imageLoader: ((String) async -> NSImage?)?
+    var onPickInline: ((String) -> Void)?
+    var onPickSticker: ((LiveEmoticonItem) -> Void)?
+
+    private let tabScroll = NSScrollView()
+    private let tabStack = NSStackView()
+    private let gridScroll = NSScrollView()
+    private let gridDoc = FlippedView()
+    private let gridStack = NSStackView()
+    private let statusLabel = NSTextField(wrappingLabelWithString: "正在加载表情包…")
+
+    private var packages: [LiveEmoticonPackage] = []
+    private var selectedIndex = 0
+    private var tabButtons: [NSButton] = []
+    private var itemActions: [Int: LiveEmoticonItem] = [:]
+
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 316, height: 292))
+        root.wantsLayer = true
+        root.appearance = NSAppearance(named: .darkAqua)
+
+        tabScroll.drawsBackground = false
+        tabScroll.borderType = .noBorder
+        tabScroll.hasHorizontalScroller = false
+        tabScroll.hasVerticalScroller = false
+        tabScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let tabDoc = FlippedView()
+        tabDoc.translatesAutoresizingMaskIntoConstraints = false
+        tabStack.orientation = .horizontal
+        tabStack.alignment = .centerY
+        tabStack.spacing = 6
+        tabStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        tabStack.translatesAutoresizingMaskIntoConstraints = false
+        tabDoc.addSubview(tabStack)
+        tabScroll.documentView = tabDoc
+
+        let divider = NSView()
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        gridScroll.drawsBackground = false
+        gridScroll.borderType = .noBorder
+        gridScroll.hasVerticalScroller = true
+        gridScroll.autohidesScrollers = true
+        gridScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        gridDoc.translatesAutoresizingMaskIntoConstraints = false
+        gridStack.orientation = .vertical
+        gridStack.alignment = .leading
+        gridStack.spacing = 6
+        gridStack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        gridStack.translatesAutoresizingMaskIntoConstraints = false
+        gridDoc.addSubview(gridStack)
+        gridScroll.documentView = gridDoc
+
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = NSColor.white.withAlphaComponent(0.62)
+        statusLabel.alignment = .center
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        root.addSubview(tabScroll)
+        root.addSubview(divider)
+        root.addSubview(gridScroll)
+        root.addSubview(statusLabel)
+
+        NSLayoutConstraint.activate([
+            tabScroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
+            tabScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            tabScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            tabScroll.heightAnchor.constraint(equalToConstant: 32),
+
+            tabDoc.topAnchor.constraint(equalTo: tabScroll.contentView.topAnchor),
+            tabDoc.bottomAnchor.constraint(equalTo: tabScroll.contentView.bottomAnchor),
+            tabDoc.leadingAnchor.constraint(equalTo: tabScroll.contentView.leadingAnchor),
+            tabDoc.heightAnchor.constraint(equalTo: tabScroll.contentView.heightAnchor),
+
+            tabStack.topAnchor.constraint(equalTo: tabDoc.topAnchor),
+            tabStack.bottomAnchor.constraint(equalTo: tabDoc.bottomAnchor),
+            tabStack.leadingAnchor.constraint(equalTo: tabDoc.leadingAnchor),
+            tabStack.trailingAnchor.constraint(equalTo: tabDoc.trailingAnchor),
+
+            divider.topAnchor.constraint(equalTo: tabScroll.bottomAnchor, constant: 4),
+            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+
+            gridScroll.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            gridScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            gridScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            gridScroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            gridDoc.topAnchor.constraint(equalTo: gridScroll.contentView.topAnchor),
+            gridDoc.leadingAnchor.constraint(equalTo: gridScroll.contentView.leadingAnchor),
+            gridDoc.trailingAnchor.constraint(equalTo: gridScroll.contentView.trailingAnchor),
+            gridDoc.widthAnchor.constraint(equalTo: gridScroll.contentView.widthAnchor),
+
+            gridStack.topAnchor.constraint(equalTo: gridDoc.topAnchor),
+            gridStack.leadingAnchor.constraint(equalTo: gridDoc.leadingAnchor),
+            gridStack.trailingAnchor.constraint(equalTo: gridDoc.trailingAnchor),
+            gridStack.bottomAnchor.constraint(equalTo: gridDoc.bottomAnchor),
+
+            statusLabel.centerXAnchor.constraint(equalTo: gridScroll.centerXAnchor),
+            statusLabel.centerYAnchor.constraint(equalTo: gridScroll.centerYAnchor),
+            statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 260)
+        ])
+        self.view = root
+    }
+
+    func showMessage(_ text: String) {
+        statusLabel.stringValue = text
+        statusLabel.isHidden = false
+    }
+
+    func setPackages(_ pkgs: [LiveEmoticonPackage]) {
+        packages = pkgs
+        selectedIndex = 0
+        rebuildTabs()
+        renderSelectedPackage()
+    }
+
+    private func rebuildTabs() {
+        for v in tabStack.arrangedSubviews {
+            tabStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        tabButtons.removeAll()
+        for (idx, pkg) in packages.enumerated() {
+            let btn = NSButton(title: pkg.name, target: self, action: #selector(tabClicked(_:)))
+            btn.tag = idx
+            configureCenteredPillButton(
+                btn,
+                title: pkg.name,
+                font: .systemFont(ofSize: 11.5, weight: .medium),
+                textColor: NSColor.white.withAlphaComponent(0.75),
+                horizontalPadding: 11)
+            btn.layer?.cornerRadius = 7
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            tabStack.addArrangedSubview(btn)
+            tabButtons.append(btn)
+        }
+        updateTabStyles()
+    }
+
+    private func updateTabStyles() {
+        for (idx, btn) in tabButtons.enumerated() {
+            let active = idx == selectedIndex
+            btn.layer?.backgroundColor = active
+                ? NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.60, alpha: 0.90).cgColor
+                : NSColor.white.withAlphaComponent(0.08).cgColor
+            btn.setPillTextColor(active ? .white : NSColor.white.withAlphaComponent(0.75))
+        }
+    }
+
+    @objc private func tabClicked(_ sender: NSButton) {
+        selectedIndex = sender.tag
+        updateTabStyles()
+        renderSelectedPackage()
+    }
+
+    private func renderSelectedPackage() {
+        for v in gridStack.arrangedSubviews {
+            gridStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        itemActions.removeAll()
+        guard packages.indices.contains(selectedIndex) else {
+            showMessage("暂无可用直播表情")
+            return
+        }
+        let items = packages[selectedIndex].items
+        guard !items.isEmpty else {
+            showMessage("该表情包暂无内容")
+            return
+        }
+        statusLabel.isHidden = true
+
+        let isStickerPack = items.contains(where: { $0.isSticker })
+        let cols = isStickerPack ? 4 : 6
+        let cellSize: CGFloat = isStickerPack ? 68 : 44
+        let iconSize: CGFloat = isStickerPack ? 52 : 28
+
+        var rowStack: NSStackView?
+        for (idx, item) in items.enumerated() {
+            if idx % cols == 0 {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 6
+                row.translatesAutoresizingMaskIntoConstraints = false
+                gridStack.addArrangedSubview(row)
+                rowStack = row
+            }
+
+            let btn = NSButton(title: "", target: self, action: #selector(itemClicked(_:)))
+            btn.tag = idx
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 8
+            btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+            btn.alphaValue = item.unlocked ? 1.0 : 0.42
+            let hint = (item.unlockHint ?? "").isEmpty ? "" : "（\(item.unlockHint!)）"
+            btn.toolTip = item.unlocked ? item.emoji : "\(item.emoji)\(hint)"
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                btn.widthAnchor.constraint(equalToConstant: cellSize),
+                btn.heightAnchor.constraint(equalToConstant: cellSize)
+            ])
+
+            let iv = ClickThroughImageView()
+            iv.animates = true
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(iv)
+            NSLayoutConstraint.activate([
+                iv.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+                iv.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
+                iv.widthAnchor.constraint(equalToConstant: iconSize),
+                iv.heightAnchor.constraint(equalToConstant: iconSize)
+            ])
+
+            itemActions[idx] = item
+            rowStack?.addArrangedSubview(btn)
+
+            let url = item.url
+            Task { [weak self, weak iv] in
+                guard let self, let iv, let loader = self.imageLoader else { return }
+                if let img = await loader(url) {
+                    iv.image = img
+                }
+            }
+        }
+        gridScroll.contentView.scroll(to: .zero)
+        gridScroll.reflectScrolledClipView(gridScroll.contentView)
+    }
+
+    @objc private func itemClicked(_ sender: NSButton) {
+        guard let item = itemActions[sender.tag] else { return }
+        if item.isSticker {
+            onPickSticker?(item)
+        } else {
+            onPickInline?(item.emoji)
+        }
     }
 }

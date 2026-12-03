@@ -1,0 +1,671 @@
+using System.Diagnostics;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Markup.Xaml.MarkupExtensions;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using BiliDesk.Models;
+using BiliDesk.Services;
+
+namespace BiliDesk.Mac;
+
+/// <summary>
+/// Embedded 4-tab Settings view matching upstream SettingsPage (通用 / 播放与弹幕 / 数据与缓存 / 关于与更新)
+/// with instant-apply controls, accent presets + system follow, CardColumns, CDN speed test, and SponsorBlock checkboxes.
+/// </summary>
+public sealed class SettingsView : Grid
+{
+    private readonly ApiClient _api;
+    private readonly Action<string>? _toast;
+    private readonly Action<long>? _openAuthorSpace;
+    private readonly Action? _minimizeToTray;
+
+    public SettingsView(ApiClient api, Action<string>? toast = null, Action<long>? openAuthorSpace = null, Action? minimizeToTray = null)
+    {
+        _api = api;
+        _toast = toast;
+        _openAuthorSpace = openAuthorSpace;
+        _minimizeToTray = minimizeToTray;
+
+        RowDefinitions = new RowDefinitions("Auto,*");
+        Margin = new Thickness(0, 4, 0, 12);
+
+        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 14) };
+        var contentHost = new ContentControl();
+        var tabs = new List<(string Title, Func<Control> Builder, Button Btn)>();
+
+        void SelectTab(int index)
+        {
+            for (int i = 0; i < tabs.Count; i++)
+            {
+                bool active = i == index;
+                tabs[i].Btn.Classes.Set("accent-btn", active);
+                if (!active) tabs[i].Btn.Classes.Add("glass-chip");
+                else tabs[i].Btn.Classes.Remove("glass-chip");
+            }
+            contentHost.Content = new ScrollViewer
+            {
+                Content = tabs[index].Builder(),
+                HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+            };
+        }
+
+        void AddTab(string title, Func<Control> builder)
+        {
+            int idx = tabs.Count;
+            var btn = new Button { Content = title, Padding = new Thickness(16, 7) };
+            btn.Click += (_, _) => SelectTab(idx);
+            tabs.Add((title, builder, btn));
+            tabBar.Children.Add(btn);
+        }
+
+        AddTab("通用与外观", BuildGeneralTab);
+        AddTab("播放与弹幕", BuildPlaybackTab);
+        AddTab("数据与缓存", BuildDataTab);
+        AddTab("关于与更新", BuildAboutTab);
+
+        Children.Add(tabBar);
+        SetRow(contentHost, 1);
+        Children.Add(contentHost);
+        SelectTab(0);
+    }
+
+    private Window? OwnerWindow => TopLevel.GetTopLevel(this) as Window;
+
+    private static TextBlock Label(string text, double size = 13.5, bool bold = false)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = size,
+            FontWeight = bold ? FontWeight.SemiBold : FontWeight.Normal,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        tb[!TextBlock.ForegroundProperty] = new DynamicResourceExtension(bold ? "HeadingBrush" : "MutedBrush");
+        return tb;
+    }
+
+    private static Border SectionCard(string heading, params Control[] rows)
+    {
+        var stack = new StackPanel { Spacing = 12 };
+        stack.Children.Add(Label(heading, 15.5, true));
+        foreach (var r in rows) stack.Children.Add(r);
+        var card = new Border
+        {
+            Padding = new Thickness(18, 16),
+            CornerRadius = new CornerRadius(14),
+            BorderThickness = new Thickness(1),
+            Child = stack
+        };
+        card[!Border.BackgroundProperty] = new DynamicResourceExtension("CardBackground");
+        card[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+        return card;
+    }
+
+    private static Grid SettingRow(string title, string? subtitle, Control control)
+    {
+        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 16 };
+        var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(Label(title, 13.5, true));
+        if (!string.IsNullOrWhiteSpace(subtitle)) left.Children.Add(Label(subtitle, 12));
+        control.VerticalAlignment = VerticalAlignment.Center;
+        grid.Children.Add(left);
+        SetColumn(control, 1);
+        grid.Children.Add(control);
+        return grid;
+    }
+
+    private Control BuildGeneralTab()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+
+        // Theme
+        var themeCombo = new ComboBox { ItemsSource = new[] { "跟随系统", "亮色", "暗色" }, SelectedIndex = (int)s.ThemeMode, MinWidth = 150 };
+        themeCombo.SelectionChanged += (_, _) =>
+        {
+            if (themeCombo.SelectedIndex < 0) return;
+            s.ThemeMode = (AppTheme)Math.Clamp(themeCombo.SelectedIndex, 0, 2);
+            s.Save();
+            MacTheme.Apply();
+        };
+
+        // Accent presets + system follow + custom HEX
+        var accentRow = new StackPanel { Spacing = 8 };
+        var swatchWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
+        var hexBox = new TextBox { Text = s.AccentColor, Watermark = "#FB7299 或 system", Width = 170 };
+        var previewDot = new Border
+        {
+            Width = 24, Height = 24, CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        previewDot[!Border.BackgroundProperty] = new DynamicResourceExtension("AccentBrush");
+        previewDot[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+        void ApplyAccent(string val)
+        {
+            s.AccentColor = val;
+            hexBox.Text = val;
+            s.Save();
+            MacTheme.UpdatePalette();
+        }
+
+        var presets = new (string Name, string Val, string Preview)[]
+        {
+            ("B 站粉", "", "#FB7299"),
+            ("跟随系统", "system", "#007AFF"),
+            ("天蓝", "#00A1D6", "#00A1D6"),
+            ("翡翠", "#22C55E", "#22C55E"),
+            ("琥珀", "#F59E0B", "#F59E0B"),
+            ("暮紫", "#8B5CF6", "#8B5CF6"),
+            ("珊瑚", "#FF5C5C", "#FF5C5C"),
+        };
+        foreach (var (name, val, prevHex) in presets)
+        {
+            var dot = new Border { Width = 12, Height = 12, CornerRadius = new CornerRadius(6), Background = Brush.Parse(prevHex), VerticalAlignment = VerticalAlignment.Center };
+            var inner = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            inner.Children.Add(dot);
+            inner.Children.Add(new TextBlock { Text = name, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
+            var btn = new Button { Content = inner, Padding = new Thickness(10, 5) };
+            btn.Classes.Add("glass-chip");
+            btn.Click += (_, _) => ApplyAccent(val);
+            swatchWrap.Children.Add(btn);
+        }
+        var hexRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var applyHex = new Button { Content = "应用色值" };
+        applyHex.Click += (_, _) =>
+        {
+            var v = hexBox.Text?.Trim() ?? "";
+            if (v.Length > 0 && !v.Equals("system", StringComparison.OrdinalIgnoreCase) && !Color.TryParse(v, out _))
+            {
+                _toast?.Invoke("强调色格式错误，请使用 #RRGGBB、system 或留空");
+                return;
+            }
+            ApplyAccent(v);
+            _toast?.Invoke("已更新主题强调色");
+        };
+        hexRow.Children.Add(previewDot);
+        hexRow.Children.Add(hexBox);
+        hexRow.Children.Add(applyHex);
+        accentRow.Children.Add(swatchWrap);
+        accentRow.Children.Add(hexRow);
+
+        // UI scale
+        var uiLabel = Label(s.UiScalePercent + "%", 13, true);
+        var uiSlider = new Slider { Minimum = 80, Maximum = 150, Value = Math.Clamp(s.UiScalePercent, 80, 150), TickFrequency = 5, IsSnapToTickEnabled = true, Width = 180 };
+        uiSlider.PropertyChanged += (_, e) =>
+        {
+            if (e.Property != Slider.ValueProperty) return;
+            int v = (int)Math.Clamp(uiSlider.Value, 80, 150);
+            uiLabel.Text = v + "%";
+            if (s.UiScalePercent != v) { s.UiScalePercent = v; s.SaveDebounced(); MacTheme.Apply(); }
+        };
+        var uiRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        uiRow.Children.Add(uiSlider);
+        uiRow.Children.Add(uiLabel);
+
+        // Card Columns
+        var colOptions = new[] { "自动适应宽度", "固定 2 列", "固定 3 列", "固定 4 列", "固定 5 列", "固定 6 列", "固定 7 列", "固定 8 列" };
+        int colIdx = s.CardColumns is >= 2 and <= 8 ? s.CardColumns - 1 : 0;
+        var colCombo = new ComboBox { ItemsSource = colOptions, SelectedIndex = colIdx, MinWidth = 150 };
+        colCombo.SelectionChanged += (_, _) =>
+        {
+            if (colCombo.SelectedIndex < 0) return;
+            s.CardColumns = colCombo.SelectedIndex == 0 ? 0 : colCombo.SelectedIndex + 1;
+            s.Save();
+            s.NotifyLayoutChanged();
+        };
+
+        var reduceMotion = new ToggleSwitch { IsChecked = s.MacReduceMotion, OnContent = "开", OffContent = "关" };
+        reduceMotion.IsCheckedChanged += (_, _) => { s.MacReduceMotion = reduceMotion.IsChecked == true; s.Save(); MacTheme.Apply(); };
+
+        root.Children.Add(SectionCard("外观与布局",
+            SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
+            SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
+            SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
+            SettingRow("减少动画", "关闭应用页面与卡片过渡动画，保留系统窗口动画", reduceMotion),
+            Label("主题强调色（支持预设、跟随系统或自定义 HEX）", 13.5, true),
+            accentRow));
+
+        // Tray
+        var closeToTray = new ToggleSwitch { IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };
+        closeToTray.IsCheckedChanged += (_, _) => { s.CloseToTray = closeToTray.IsChecked == true; s.Save(); };
+        var trayRows = new List<Control>
+        {
+            SettingRow("关闭主窗口时常驻菜单栏", "点击左上角红叉隐藏窗口而非退出，保障播放器选集与弹幕连接", closeToTray)
+        };
+        if (_minimizeToTray is not null)
+        {
+            var minBtn = new Button { Content = "立即收进菜单栏" };
+            minBtn.Click += (_, _) => _minimizeToTray();
+            trayRows.Add(SettingRow("快速隐藏窗口", "收起到顶部 macOS 菜单栏图标", minBtn));
+        }
+        root.Children.Add(SectionCard("系统与托盘", trayRows.ToArray()));
+        return root;
+    }
+
+    private Control BuildPlaybackTab()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+
+        var qualityCombo = new ComboBox
+        {
+            ItemsSource = QualityPreference.All.Select(c => c.Label).ToArray(),
+            SelectedIndex = Math.Max(0, Array.FindIndex(QualityPreference.All, c => c.Qn == QualityPreference.Normalize(s.PreferredQualityQn))),
+            MinWidth = 170
+        };
+        qualityCombo.SelectionChanged += (_, _) =>
+        {
+            if (qualityCombo.SelectedIndex < 0) return;
+            s.PreferredQualityQn = QualityPreference.All[qualityCombo.SelectedIndex].Qn;
+            s.Save();
+        };
+
+        var noLogin = new ToggleSwitch { IsChecked = s.NoLogin1080P, OnContent = "开", OffContent = "关" };
+        noLogin.IsCheckedChanged += (_, _) => { s.NoLogin1080P = noLogin.IsChecked == true; s.Save(); };
+
+        var volLabel = Label(s.PlayerVolume + "%", 13, true);
+        var volSlider = new Slider { Minimum = 0, Maximum = 100, Value = s.PlayerVolume, TickFrequency = 1, IsSnapToTickEnabled = true, Width = 180 };
+        volSlider.PropertyChanged += (_, e) =>
+        {
+            if (e.Property != Slider.ValueProperty) return;
+            int v = (int)Math.Clamp(volSlider.Value, 0, 100);
+            volLabel.Text = v + "%";
+            if (s.PlayerVolume != v) { s.PlayerVolume = v; s.SaveDebounced(); }
+        };
+        var volRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        volRow.Children.Add(volSlider); volRow.Children.Add(volLabel);
+
+        var hideLabel = Label(s.PlayerChromeHideSeconds.ToString("0.0") + " 秒", 13, true);
+        var hideSlider = new Slider { Minimum = 0.5, Maximum = 6.0, Value = Math.Clamp(s.PlayerChromeHideSeconds, 0.5, 6.0), TickFrequency = 0.5, IsSnapToTickEnabled = true, Width = 180 };
+        hideSlider.PropertyChanged += (_, e) =>
+        {
+            if (e.Property != Slider.ValueProperty) return;
+            double v = Math.Round(Math.Clamp(hideSlider.Value, 0.5, 6.0), 1);
+            hideLabel.Text = v.ToString("0.0") + " 秒";
+            if (Math.Abs(s.PlayerChromeHideSeconds - v) > 0.01) { s.PlayerChromeHideSeconds = v; s.SaveDebounced(); }
+        };
+        var hideRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        hideRow.Children.Add(hideSlider); hideRow.Children.Add(hideLabel);
+
+        var cloudHistory = new ToggleSwitch { IsChecked = s.MacReportCloudHistory, OnContent = "开", OffContent = "关" };
+        cloudHistory.IsCheckedChanged += (_, _) => { s.MacReportCloudHistory = cloudHistory.IsChecked == true; s.Save(); };
+
+        root.Children.Add(SectionCard("视频播放",
+            SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
+            SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
+            SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
+            SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
+            SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
+
+        // CDN & Speed Test
+        var manualCombo = new ComboBox
+        {
+            ItemsSource = CdnOption.All.Select(c => c.Name).ToArray(),
+            SelectedIndex = Math.Max(0, Array.FindIndex(CdnOption.All, c => c.Id == s.CdnManualId)),
+            MinWidth = 190,
+            IsEnabled = s.CdnMode == CdnSelectMode.Manual
+        };
+        var cdnCombo = new ComboBox { ItemsSource = new[] { "自动测速", "手动指定", "跟随服务端" }, SelectedIndex = (int)s.CdnMode, MinWidth = 150 };
+        cdnCombo.SelectionChanged += (_, _) =>
+        {
+            if (cdnCombo.SelectedIndex < 0) return;
+            s.CdnMode = (CdnSelectMode)Math.Clamp(cdnCombo.SelectedIndex, 0, 2);
+            manualCombo.IsEnabled = s.CdnMode == CdnSelectMode.Manual;
+            s.Save();
+            s.NotifyCdnChanged();
+        };
+        manualCombo.SelectionChanged += (_, _) =>
+        {
+            if (manualCombo.SelectedIndex < 0) return;
+            s.CdnManualId = CdnOption.All[manualCombo.SelectedIndex].Id;
+            s.Save();
+            s.NotifyCdnChanged();
+        };
+        var blockPcdn = new ToggleSwitch { IsChecked = s.BlockPcdn, OnContent = "开", OffContent = "关" };
+        blockPcdn.IsCheckedChanged += (_, _) => { s.BlockPcdn = blockPcdn.IsChecked == true; s.Save(); s.NotifyCdnChanged(); };
+
+        var cdnStatus = Label(string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "点击测速检查各镜像线路下载速度（实时生效）" : CdnService.Instance.LastReport, 12);
+        var testCdnBtn = new Button { Content = "立即测速" };
+        testCdnBtn.Click += async (_, _) =>
+        {
+            testCdnBtn.IsEnabled = false;
+            cdnStatus.Text = "正在获取测试样本并并发测速…";
+            try
+            {
+                CdnService.Instance.InvalidateCache();
+                var pop = await _api.GetPopularAsync(1);
+                var first = pop.items?.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.Bvid));
+                if (first is null) { cdnStatus.Text = "获取测速样本失败，请检查网络连接"; return; }
+                var det = await _api.GetVideoAsync(first.Bvid);
+                if (!det.ok || det.data is null || det.data.Cid <= 0) { cdnStatus.Text = "获取样本视频详情失败"; return; }
+                var sample = await _api.GetCdnSampleUrlsAsync(det.data.Bvid, det.data.Cid, 80);
+                if (sample.Count == 0) { cdnStatus.Text = "未获取到测速线路样本"; return; }
+                await CdnService.Instance.RankAsync(sample);
+                cdnStatus.Text = string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "测速完成" : CdnService.Instance.LastReport;
+                _toast?.Invoke("CDN 测速完成");
+            }
+            catch (Exception ex) { cdnStatus.Text = "测速失败：" + ex.Message; }
+            finally { testCdnBtn.IsEnabled = true; }
+        };
+
+        root.Children.Add(SectionCard("CDN 线路与测速",
+            SettingRow("线路策略", "切换策略会自动清空旧测速缓存，下次起播立即生效", cdnCombo),
+            SettingRow("手动指定节点", "仅在「手动指定」模式下生效", manualCombo),
+            SettingRow("屏蔽 PCDN 节点", "跳过慢速/限流 PCDN，优先官方镜像", blockPcdn),
+            SettingRow("线路测速", null, testCdnBtn),
+            cdnStatus));
+
+        // Danmaku
+        var dmEnabled = new ToggleSwitch { IsChecked = s.DanmakuEnabled, OnContent = "开", OffContent = "关" };
+        dmEnabled.IsCheckedChanged += (_, _) => { s.DanmakuEnabled = dmEnabled.IsChecked == true; s.Save(); s.NotifyDanmakuChanged(); };
+
+        Control SliderRow(string title, int min, int max, int cur, string suffix, Action<int> apply)
+        {
+            var valLbl = Label(cur + suffix, 13, true);
+            var sl = new Slider { Minimum = min, Maximum = max, Value = Math.Clamp(cur, min, max), TickFrequency = 1, IsSnapToTickEnabled = true, Width = 180 };
+            sl.PropertyChanged += (_, e) =>
+            {
+                if (e.Property != Slider.ValueProperty) return;
+                int v = (int)Math.Clamp(sl.Value, min, max);
+                valLbl.Text = v + suffix;
+                apply(v);
+                s.SaveDebounced();
+                s.NotifyDanmakuChanged();
+            };
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            row.Children.Add(sl); row.Children.Add(valLbl);
+            return SettingRow(title, null, row);
+        }
+
+        var speedCombo = new ComboBox { ItemsSource = new[] { "最慢", "较慢", "标准", "较快", "最快" }, SelectedIndex = Math.Clamp(s.DanmakuSpeedLevel, 0, 4), MinWidth = 140 };
+        speedCombo.SelectionChanged += (_, _) => { if (speedCombo.SelectedIndex >= 0) { s.DanmakuSpeedLevel = speedCombo.SelectedIndex; s.Save(); s.NotifyDanmakuChanged(); } };
+
+        var dmFlags = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 16, LineSpacing = 6 };
+        void AddDmFlag(string text, bool init, Action<bool> set)
+        {
+            var cb = new CheckBox { Content = text, IsChecked = init };
+            cb.IsCheckedChanged += (_, _) => { set(cb.IsChecked == true); s.Save(); s.NotifyDanmakuChanged(); };
+            dmFlags.Children.Add(cb);
+        }
+        AddDmFlag("使用原始弹幕颜色", s.DanmakuColorful, v => s.DanmakuColorful = v);
+        AddDmFlag("智能过滤刷屏/超长/纯符号", s.DanmakuSmartFilter, v => s.DanmakuSmartFilter = v);
+        AddDmFlag("显示滚动/逆向弹幕", s.DanmakuFilterScroll, v => s.DanmakuFilterScroll = v);
+        AddDmFlag("显示顶部/底部弹幕", s.DanmakuFilterFixed, v => s.DanmakuFilterFixed = v);
+        AddDmFlag("保留彩色弹幕", s.DanmakuFilterColorful, v => s.DanmakuFilterColorful = v);
+
+        var ruleCountLbl = Label("", 12);
+        void UpdateRuleCount(string text)
+        {
+            int n = text.Split(new[] { '\n', '\r', ',', '，', ';', '；' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length;
+            ruleCountLbl.Text = $"当前共 {n} 条屏蔽规则（支持换行或逗号分隔，re: 前缀表示正则）";
+        }
+        UpdateRuleCount(s.DanmakuBlockKeywords);
+        var kwBox = new TextBox { Text = s.DanmakuBlockKeywords, AcceptsReturn = true, MinHeight = 76, TextWrapping = TextWrapping.Wrap, Watermark = "剧透\nre:^\\d+$" };
+        kwBox.TextChanged += (_, _) =>
+        {
+            s.DanmakuBlockKeywords = kwBox.Text ?? "";
+            UpdateRuleCount(s.DanmakuBlockKeywords);
+            s.SaveDebounced(400);
+            s.NotifyDanmakuChanged();
+        };
+
+        root.Children.Add(SectionCard("弹幕外观与屏蔽（播放器底栏也可实时调节）",
+            SettingRow("默认开启弹幕", "渲染滚动、逆向、顶部、底部及直播间实时弹幕", dmEnabled),
+            SliderRow("显示区域", 25, 100, s.DanmakuAreaPercent, "%", v => s.DanmakuAreaPercent = v),
+            SliderRow("不透明度", 20, 100, s.DanmakuOpacityPercent, "%", v => s.DanmakuOpacityPercent = v),
+            SliderRow("字号倍率", 50, 300, s.DanmakuFontScalePercent, "%", v => s.DanmakuFontScalePercent = v),
+            SettingRow("滚动速度", null, speedCombo),
+            dmFlags,
+            ruleCountLbl,
+            kwBox));
+
+        // SponsorBlock checkboxes
+        var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };
+        var sbSelected = SponsorBlockService.SplitCsv(s.SponsorBlockCategories);
+        var sbWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 14, LineSpacing = 8, IsEnabled = s.SponsorBlockEnabled };
+        foreach (var cat in BiliDesk.Services.SponsorCategories.All)
+        {
+            var c = cat;
+            var dot = new Border { Width = 9, Height = 9, CornerRadius = new CornerRadius(5), Background = Brush.Parse(c.ColorHex), VerticalAlignment = VerticalAlignment.Center };
+            var lbl = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            lbl.Children.Add(dot);
+            lbl.Children.Add(new TextBlock { Text = c.Label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var cb = new CheckBox { Content = lbl, IsChecked = sbSelected.Contains(c.Id) };
+            ToolTip.SetTip(cb, c.Description);
+            cb.IsCheckedChanged += (_, _) =>
+            {
+                if (cb.IsChecked == true) sbSelected.Add(c.Id);
+                else sbSelected.Remove(c.Id);
+                s.SponsorBlockCategories = BiliDesk.Services.SponsorCategories.Sanitize(string.Join(",", sbSelected));
+                s.Save();
+                s.NotifySponsorBlockChanged();
+            };
+            sbWrap.Children.Add(cb);
+        }
+        sbEnabled.IsCheckedChanged += (_, _) =>
+        {
+            s.SponsorBlockEnabled = sbEnabled.IsChecked == true;
+            sbWrap.IsEnabled = s.SponsorBlockEnabled;
+            s.Save();
+            s.NotifySponsorBlockChanged();
+        };
+
+        root.Children.Add(SectionCard("SponsorBlock 社区跳过标注",
+            SettingRow("启用自动跳过赞助片段", "开启后会向第三方 www.bsbsb.top 查询当前视频 BV 号；支持播放器内一键撤回", sbEnabled),
+            sbWrap));
+
+        return root;
+    }
+
+    private Control BuildDataTab()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+
+        var pathBox = new TextBox { Text = AppPaths.DownloadDir, IsReadOnly = true };
+        var pickDir = new Button { Content = "选择目录" };
+        pickDir.Click += async (_, _) =>
+        {
+            if (OwnerWindow is null) return;
+            var selected = await OwnerWindow.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "选择下载目录", AllowMultiple = false });
+            var local = selected.FirstOrDefault()?.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(local)) return;
+            s.DownloadDir = AppPaths.SetDownloadDir(local);
+            s.Save();
+            s.NotifyDownloadDirChanged();
+            pathBox.Text = s.DownloadDir;
+            _toast?.Invoke("下载目录已更新");
+        };
+        var resetDir = new Button { Content = "恢复默认" };
+        resetDir.Click += (_, _) =>
+        {
+            s.DownloadDir = AppPaths.SetDownloadDir(AppPaths.DefaultDownloadDir);
+            s.Save();
+            s.NotifyDownloadDirChanged();
+            pathBox.Text = s.DownloadDir;
+            _toast?.Invoke("已恢复默认下载目录");
+        };
+        var openDir = new Button { Content = "在访达中打开" };
+        openDir.Click += (_, _) => { Directory.CreateDirectory(AppPaths.DownloadDir); Process.Start(new ProcessStartInfo("/usr/bin/open", AppPaths.DownloadDir) { UseShellExecute = false }); };
+        var dirBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        dirBtns.Children.Add(pickDir); dirBtns.Children.Add(resetDir); dirBtns.Children.Add(openDir);
+
+        root.Children.Add(SectionCard("下载目录与 MP4 导出",
+            Label("下载完成后会自动无损合流导出标准单文件 .mp4 到该目录（QuickTime / IINA / VLC 可直接有声播放）。", 12),
+            pathBox,
+            dirBtns));
+
+        var shortCache = new ToggleSwitch { IsChecked = s.MacShortVideoCache, OnContent = "开", OffContent = "关" };
+        shortCache.IsCheckedChanged += (_, _) => { s.MacShortVideoCache = shortCache.IsChecked == true; s.Save(); };
+
+        var cacheStats = Label("", 13);
+        void RefreshSizes()
+        {
+            double imgMb = CoverLoader.GetDiskCacheBytes() / 1048576.0;
+            double vidMb = DirSizeBytes(AppPaths.VideoCacheDir) / 1048576.0;
+            cacheStats.Text = $"封面图片磁盘缓存：{imgMb:0.1} MiB\n短视频自动缓存：{vidMb:0.1} MiB\n（不会影响你主动下载保存的视频文件）";
+        }
+        RefreshSizes();
+
+        var clearImg = new Button { Content = "清理图片缓存" };
+        clearImg.Click += (_, _) => { CoverLoader.ClearDiskCache(); RefreshSizes(); _toast?.Invoke("已清理封面图片缓存"); };
+        var clearVid = new Button { Content = "清理短视频缓存" };
+        clearVid.Click += (_, _) => { ClearDir(AppPaths.VideoCacheDir); RefreshSizes(); _toast?.Invoke("已清理短视频自动缓存"); };
+        var cacheBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        cacheBtns.Children.Add(clearImg); cacheBtns.Children.Add(clearVid);
+
+        root.Children.Add(SectionCard("本地缓存",
+            SettingRow("3 分钟内短视频后台自动缓存", "总预算 1 GiB、单个 512 MiB、7 天自动淘汰，不阻塞起播", shortCache),
+            cacheStats,
+            cacheBtns));
+
+        var viewLog = new Button { Content = "查看实时日志" };
+        viewLog.Click += (_, _) => ShowLogViewer();
+        var exportLog = new Button { Content = "导出脱敏日志…" };
+        exportLog.Click += async (_, _) => await ExportLogAsync();
+        var openLogDir = new Button { Content = "打开日志目录" };
+        openLogDir.Click += (_, _) => { Directory.CreateDirectory(AppLogger.LogsDir); Process.Start(new ProcessStartInfo("/usr/bin/open", AppLogger.LogsDir) { UseShellExecute = false }); };
+        var logBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        logBtns.Children.Add(viewLog); logBtns.Children.Add(exportLog); logBtns.Children.Add(openLogDir);
+
+        root.Children.Add(SectionCard("诊断与排错",
+            Label("所有日志导出均会自动脱敏 Cookie、Token 等敏感凭据。", 12),
+            logBtns));
+
+        return root;
+    }
+
+    private Control BuildAboutTab()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+
+        var autoUpd = new ToggleSwitch { IsChecked = s.AutoCheckUpdate, OnContent = "开", OffContent = "关" };
+        autoUpd.IsCheckedChanged += (_, _) => { s.AutoCheckUpdate = autoUpd.IsChecked == true; s.Save(); };
+
+        var chanCombo = new ComboBox { ItemsSource = new[] { "稳定版", "包含预览版" }, SelectedIndex = s.MacUpdateChannel == "preview" ? 1 : 0, MinWidth = 140 };
+        chanCombo.SelectionChanged += (_, _) => { s.MacUpdateChannel = chanCombo.SelectedIndex == 1 ? "preview" : "stable"; s.Save(); };
+
+        var repoBox = new TextBox { Text = s.MacUpdateRepository, Watermark = "owner/repo", MinWidth = 220 };
+        repoBox.TextChanged += (_, _) =>
+        {
+            var v = repoBox.Text?.Trim() ?? "";
+            if (System.Text.RegularExpressions.Regex.IsMatch(v, @"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
+            {
+                s.MacUpdateRepository = v;
+                s.SaveDebounced();
+            }
+        };
+
+        var updateStatus = Label($"当前版本：v{MacUpdateService.CurrentVersion} · Apple Silicon / macOS", 12.5);
+        var checkBtn = new Button { Content = "立即检查更新" };
+        checkBtn.Classes.Add("accent-btn");
+        checkBtn.Click += async (_, _) =>
+        {
+            checkBtn.IsEnabled = false;
+            updateStatus.Text = "正在检查 GitHub 发布记录…";
+            try
+            {
+                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+                var found = await new MacUpdateService(http).CheckAsync(s.MacUpdateRepository, s.MacUpdateChannel);
+                updateStatus.Text = found.Message;
+                if (found.Available && found.ReleaseUrl is not null)
+                    _toast?.Invoke($"发现新版本 {found.Version}，可前往 GitHub 下载");
+            }
+            catch (Exception ex) { updateStatus.Text = "检查失败：" + ex.Message; }
+            finally { checkBtn.IsEnabled = true; }
+        };
+
+        root.Children.Add(SectionCard("版本与更新",
+            SettingRow("启动后自动匿名检查更新", "仅查询 GitHub Release 列表，不自动下载或执行安装器", autoUpd),
+            SettingRow("更新通道", null, chanCombo),
+            SettingRow("发布仓库", "仅匹配对应架构的 Mac 安装包", repoBox),
+            SettingRow("检查更新", null, checkBtn),
+            updateStatus));
+
+        var linkBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        if (_openAuthorSpace is not null)
+        {
+            var authorBtn = new Button { Content = "原作者 B 站主页 (_ABing_)" };
+            authorBtn.Classes.Add("accent-btn");
+            authorBtn.Click += (_, _) => _openAuthorSpace(697238372);
+            linkBtns.Children.Add(authorBtn);
+        }
+        var upstreamBtn = new Button { Content = "上游仓库 ABING1111/BiliDesk" };
+        upstreamBtn.Click += (_, _) => Process.Start(new ProcessStartInfo("https://github.com/ABING1111/BiliDesk") { UseShellExecute = true });
+        linkBtns.Children.Add(upstreamBtn);
+
+        root.Children.Add(SectionCard("关于与免责声明",
+            Label("BiliDesk for Mac 基于原作者 ABING1111/BiliDesk 开源项目移植，沿用 GNU GPL v3.0 协议开源。", 13, true),
+            Label("本软件为非官方、非商业的第三方开源客户端，与哔哩哔哩官方无任何关联。所有视频、弹幕、评论与直播内容版权均归哔哩哔哩及原作者所有；您的账号凭证仅保存在本机 0600 私有文件中，不会上传到任何第三方服务器。", 12.5),
+            linkBtns));
+
+        return root;
+    }
+
+    private async Task ExportLogAsync()
+    {
+        if (OwnerWindow is null) return;
+        var suggested = $"BiliDesk-Mac-Log-{DateTime.Now:yyyyMMdd-HHmmss}.txt";
+        var file = await OwnerWindow.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "导出 BiliDesk 诊断日志（已自动脱敏 Cookie 与凭证）",
+            SuggestedFileName = suggested,
+            DefaultExtension = "txt",
+            FileTypeChoices = new[] { new FilePickerFileType("日志文件") { Patterns = new[] { "*.txt", "*.log" } } }
+        });
+        var dest = file?.TryGetLocalPath();
+        if (string.IsNullOrWhiteSpace(dest)) return;
+        AppLogger.ExportToFile(dest, MacUpdateService.CurrentVersion);
+        _toast?.Invoke("诊断日志已导出（已脱敏）");
+    }
+
+    private void ShowLogViewer()
+    {
+        var w = new Window { Title = "实时诊断日志", Width = 760, Height = 520, MinWidth = 520, MinHeight = 360, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var box = new TextBox
+        {
+            Text = AppLogger.GetRecentText(300),
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new FontFamily("Menlo, SF Mono, Monaco, Courier New"),
+            FontSize = 11.5
+        };
+        var statusLine = Label("日志已自动脱敏 Cookie、Token 等敏感信息。", 12);
+        var refreshBtn = new Button { Content = "刷新" };
+        refreshBtn.Click += (_, _) => { box.Text = AppLogger.GetRecentText(300); statusLine.Text = $"已刷新（{DateTime.Now:HH:mm:ss}）"; };
+        var copyBtn = new Button { Content = "复制全部" };
+        copyBtn.Click += async (_, _) =>
+        {
+            if (w.Clipboard is not null)
+            {
+                await w.Clipboard.SetTextAsync(AppLogger.BuildDiagnosticBundle(MacUpdateService.CurrentVersion));
+                statusLine.Text = "已复制完整诊断日志到剪贴板";
+            }
+        };
+        var exportBtn = new Button { Content = "导出日志…" };
+        exportBtn.Classes.Add("accent-btn");
+        exportBtn.Click += async (_, _) => await ExportLogAsync();
+
+        var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        bar.Children.Add(refreshBtn); bar.Children.Add(copyBtn); bar.Children.Add(exportBtn);
+
+        var layout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Margin = new Thickness(16), RowSpacing = 10 };
+        layout.Children.Add(bar);
+        SetRow(box, 1); layout.Children.Add(box);
+        SetRow(statusLine, 2); layout.Children.Add(statusLine);
+        w.Content = MacTheme.WrapDialog(w, layout, "实时诊断日志");
+        if (OwnerWindow is not null) w.Show(OwnerWindow);
+        else w.Show();
+    }
+
+    private static readonly EnumerationOptions EnumOpts = new() { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+    private static long DirSizeBytes(string dir) { try { return Directory.Exists(dir) ? Directory.EnumerateFiles(dir, "*", EnumOpts).Sum(p => new FileInfo(p).Length) : 0; } catch { return 0; } }
+    private static void ClearDir(string dir) { if (!Directory.Exists(dir)) return; foreach (var p in Directory.EnumerateFiles(dir, "*", EnumOpts)) try { File.Delete(p); } catch { } }
+}

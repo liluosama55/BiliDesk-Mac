@@ -30,7 +30,7 @@ public sealed class DownloadsWindow : Window
         this.api = api; this.manager = manager; Title = "下载与离线播放"; Width = 920; Height = 720; MinWidth = 700; MinHeight = 480; WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var root = new DockPanel { Margin = new Thickness(20) }; var top = new StackPanel { Spacing = 10 }; DockPanel.SetDock(top,Dock.Top); root.Children.Add(top);
         top.Children.Add(new TextBlock { Text = "下载管理", FontSize = 24 });
-        top.Children.Add(new TextBlock { Text = "最多并发2个任务；部分轨道失败可重试。分离音视频保留原始轨道，由内置播放器离线合成。", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        top.Children.Add(new TextBlock { Text = "最多并发2个任务；完成后自动无损合流导出标准单文件 .mp4（QuickTime / IINA / VLC 可直接播放），同时保留内置离线播放。", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
         parts.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<VideoPage>((p,_) => new TextBlock { Text = $"P{p?.Page} · {p?.Part}" });
         qualities.PlaceholderText = "选择下载画质";
         qualities.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<PlaybackQuality>((q,_) => new TextBlock { Text = q?.label });
@@ -128,11 +128,18 @@ public sealed class DownloadsWindow : Window
             body.Children.Add(new TextBlock { Text = $"{quality}{item.State} · {count}" });
             if (!string.IsNullOrWhiteSpace(item.Error)) body.Children.Add(new TextBlock { Text = item.Error, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
             if (item.State.StartsWith("下载")) body.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = item.Total > 0 ? item.Received * 100.0 / item.Total : 0, IsIndeterminate = item.Total == 0, Height = 5 });
-            var actions = new WrapPanel(); if (item.State == "已完成") actions.Children.Add(Action("离线播放",() => Play(item)));
+            var actions = new WrapPanel(); if (item.State == "已完成") {
+                actions.Children.Add(Action("内置播放",() => Play(item)));
+                if (!string.IsNullOrWhiteSpace(item.ExportPath) && File.Exists(item.ExportPath))
+                    actions.Children.Add(Action("定位导出 MP4",() => { Process.Start(new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false, ArgumentList = { "-R", item.ExportPath } })?.Dispose(); return Task.CompletedTask; }));
+            }
             else { actions.Children.Add(Action("取消",() => { manager.Cancel(item.Id); return Task.CompletedTask; })); actions.Children.Add(Action("重试 / 继续",() => { manager.Retry(item.Id); return Task.CompletedTask; })); }
             actions.Children.Add(Action("访达定位",() => { if (!Directory.Exists(manager.Folder(item))) throw new InvalidOperationException("任务目录尚未创建"); Reveal(manager.Folder(item)); return Task.CompletedTask; }));
             actions.Children.Add(Action("移除记录（保留文件）",() => { manager.RemoveRecord(item.Id); return Task.CompletedTask; })); body.Children.Add(actions);
-            rows.Children.Add(new Border { Child = body, Padding = new Thickness(14), BorderThickness = new Thickness(1), BorderBrush = Avalonia.Media.Brushes.Gray, CornerRadius = new CornerRadius(8) });
+            var rowCard = new Border { Child = body, Padding = new Thickness(14), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12) };
+            rowCard[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("CardBackground");
+            rowCard[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("BorderBrush");
+            rows.Children.Add(rowCard);
         }
         if (rows.Children.Count == 0) rows.Children.Add(new TextBlock { Text = "还没有下载任务。可从视频详情点击下载，或在上方输入 BV 号。" });
     }

@@ -20,11 +20,59 @@ struct DanmakuPayload: Decodable {
     var items: [DanmakuEntry]
     var options: DanmakuOptions
 }
+struct LiveEmoteInfo: Decodable {
+    var key: String
+    var url: String
+    var width: Int? = nil
+    var height: Int? = nil
+    var isSticker: Bool? = nil
+}
+struct LiveEmoticonItem: Decodable {
+    var emoji: String
+    var unique: String
+    var url: String
+    var width: Int
+    var height: Int
+    var isSticker: Bool
+    var unlocked: Bool
+    var unlockHint: String? = nil
+}
+struct LiveEmoticonPackage: Decodable {
+    var id: Int
+    var name: String
+    var type: Int
+    var coverUrl: String
+    var items: [LiveEmoticonItem]
+}
+struct LiveEmoticonsResponse: Decodable {
+    var ok: Bool
+    var error: String? = nil
+    var packages: [LiveEmoticonPackage]? = nil
+}
 struct LiveDanmakuItem: Decodable {
     var id: Int64
     var text: String
     var mode: Int
     var color: UInt32
+    var userName: String? = nil
+    var medalName: String? = nil
+    var medalLevel: Int? = nil
+    var medalColor: UInt32? = nil
+    var isSuperChat: Bool? = nil
+    var superChatPrice: Int? = nil
+    var stickerUrl: String? = nil
+    var stickerWidth: Int? = nil
+    var stickerHeight: Int? = nil
+    var emotes: [String: LiveEmoteInfo]? = nil
+}
+struct LiveRoomSnapshot: Decodable {
+    var roomId: Int64
+    var anchorName: String
+    var anchorFace: String
+    var areaName: String
+    var roomTitle: String
+    var liveStartTime: Int64
+    var watchedText: String
 }
 struct LiveDanmakuBatch: Decodable {
     var nextSeq: Int64
@@ -32,6 +80,7 @@ struct LiveDanmakuBatch: Decodable {
     var status: String
     var items: [LiveDanmakuItem]
     var options: DanmakuOptions
+    var room: LiveRoomSnapshot? = nil
 }
 
 /// Rasterize each caption once; move independent GPU layers at the display cadence.
@@ -130,6 +179,23 @@ final class DanmakuOverlay: NSView {
         scheduledSize = .zero; clock = -1; renderedFrameCount = 0
         render(time: player?.currentTime().seconds ?? 0,force: true)
     }
+    var currentOptions: DanmakuOptions { options }
+    func updateOptions(_ newOptions: DanmakuOptions) {
+        options = newOptions
+        if var existing = source {
+            existing.options = newOptions
+            source = existing
+        }
+        scheduledSize = .zero
+        clearActiveLayersOnly()
+        render(time: isLiveMode ? liveClock : (player?.currentTime().seconds ?? max(0, clock)), force: true)
+    }
+    private func clearActiveLayersOnly() {
+        for layer in activeLayers.values { layer.removeFromSuperlayer() }
+        activeLayers.removeAll()
+        images.removeAll()
+        imageBytes = 0
+    }
     func addLocalVodDanmaku(text: String, time: Double, mode: Int = 1, color: UInt32 = 0xFFFFFF) {
         guard !isLiveMode, time.isFinite, !text.isEmpty else { return }
         let entry = DanmakuEntry(time: max(0, time), text: text, mode: mode, color: color)
@@ -173,7 +239,8 @@ final class DanmakuOverlay: NSView {
             let rgb = options.colorful ? (entry.color & 0xFFFFFF) : 0xFFFFFF
             let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
             let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0, height: -1)
-            let text = NSAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
+            let overlayText = entry.isSuperChat == true ? "[SC] \(entry.text)" : entry.text
+            let text = NSAttributedString(string: overlayText, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
             let width = ceil(text.size().width), height = ceil(text.size().height)
             let duration = kind == 4 || kind == 5 ? 4.0 : Double((bounds.width + width) / speed)
             let candidates = kind == 4 ? Array((rows - areaRows..<rows).reversed()) : Array(0..<areaRows)

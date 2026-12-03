@@ -1345,6 +1345,289 @@ public class ApiClient : IDisposable
     }
 
     /// <summary>
+    /// 获取动态页完整门户信息（关注 UP 列表 + 正在直播的关注 UP）。
+    /// </summary>
+    public async Task<(bool ok, string? err, List<DynamicUpEntry> ups, List<DynamicLiveUser> lives)>
+        GetDynamicPortalAsync()
+    {
+        var ups = new List<DynamicUpEntry>();
+        var lives = new List<DynamicLiveUser>();
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/portal",
+                new Dictionary<string, string>(),
+                sign: true, referer: "https://t.bilibili.com/");
+            if (code != 0 || data == null)
+                return (false, code == -101 ? "请先登录后查看动态" : (msg ?? "动态门户加载失败"), ups, lives);
+
+            var d = data.Value;
+            if (d.TryGetProperty("up_list", out var ul) && ul.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var u in ul.EnumerateArray())
+                {
+                    if (u.ValueKind != JsonValueKind.Object) continue;
+                    long mid = GetLongLoose(u, "mid");
+                    if (mid <= 0) continue;
+                    ups.Add(new DynamicUpEntry
+                    {
+                        Mid = mid,
+                        Name = GetStr(u, "uname"),
+                        Face = UrlUtil.Normalize(GetStr(u, "face")),
+                        HasUpdate = u.TryGetProperty("has_update", out var hu) && hu.ValueKind == JsonValueKind.True
+                    });
+                }
+            }
+            if (d.TryGetProperty("live_users", out var lu) && lu.ValueKind == JsonValueKind.Object &&
+                lu.TryGetProperty("items", out var li) && li.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var l in li.EnumerateArray())
+                {
+                    if (l.ValueKind != JsonValueKind.Object) continue;
+                    long roomId = GetLongLoose(l, "room_id");
+                    if (roomId <= 0) continue;
+                    lives.Add(new DynamicLiveUser
+                    {
+                        Mid = GetLongLoose(l, "mid"),
+                        RoomId = roomId,
+                        Name = GetStr(l, "uname"),
+                        Face = UrlUtil.Normalize(GetStr(l, "face")),
+                        Title = GetStr(l, "title")
+                    });
+                }
+            }
+            return (true, null, ups, lives);
+        }
+        catch (Exception ex)
+        {
+            CoreDiagnostics.ReportError(ex);
+            return (false, ex.Message, ups, lives);
+        }
+    }
+
+    /// <summary>
+    /// 获取完整网页版动态流（支持视频、图文、专栏、纯文字、转发，以及按 host_mid 筛选单个 UP）。
+    /// </summary>
+    public async Task<(bool ok, string? err, List<DynamicPost> items, string? nextOffset, bool hasMore)>
+        GetDynamicAllFeedAsync(string? offset = null, long? hostMid = null)
+    {
+        var items = new List<DynamicPost>();
+        try
+        {
+            await EnsureBuvidAsync();
+            var ps = new Dictionary<string, string>
+            {
+                ["type"] = "all",
+                ["timezone_offset"] = "-480",
+                ["features"] = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote"
+            };
+            if (!string.IsNullOrEmpty(offset)) ps["offset"] = offset;
+            if (hostMid.HasValue && hostMid.Value > 0) ps["host_mid"] = hostMid.Value.ToString();
+
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all",
+                ps, sign: true, referer: "https://t.bilibili.com/");
+            if (code != 0 || data == null)
+                return (false, code == -101 ? "请先登录后查看动态" : (msg ?? "动态加载失败"), items, null, false);
+
+            var d = data.Value;
+            bool hasMore = d.TryGetProperty("has_more", out var hm) &&
+                           (hm.ValueKind == JsonValueKind.True || (hm.ValueKind == JsonValueKind.Number && hm.GetInt32() == 1));
+            string? next = d.TryGetProperty("offset", out var off) && off.ValueKind == JsonValueKind.String ? off.GetString() : null;
+
+            if (d.TryGetProperty("items", out var list) && list.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var e in list.EnumerateArray())
+                {
+                    var post = ParseDynamicPost(e);
+                    if (post != null) items.Add(post);
+                }
+            }
+            return (true, null, items, next, hasMore);
+        }
+        catch (Exception ex)
+        {
+            CoreDiagnostics.ReportError(ex);
+            return (false, ex.Message, items, null, false);
+        }
+    }
+
+    public async Task<(bool ok, string? err)> ToggleDynamicLikeAsync(string dynamicId, bool like)
+    {
+        try
+        {
+            var csrf = SessionManager.Instance.Current.BiliJct ?? "";
+            if (string.IsNullOrEmpty(csrf)) return (false, "请先登录");
+            var body = new Dictionary<string, string>
+            {
+                ["dynamic_id_str"] = dynamicId,
+                ["up"] = like ? "1" : "2",
+                ["csrf"] = csrf
+            };
+            var (ok, err) = await PostFormAsync(
+                "https://api.bilibili.com/x/dynamic/feed/operate/like",
+                body, referer: "https://t.bilibili.com/");
+            return ok ? (true, null) : (false, err ?? "点赞操作失败");
+        }
+        catch (Exception ex)
+        {
+            CoreDiagnostics.ReportError(ex);
+            return (false, ex.Message);
+        }
+    }
+
+    private static DynamicPost? ParseDynamicPost(JsonElement e)
+    {
+        if (e.ValueKind != JsonValueKind.Object) return null;
+        try
+        {
+            var post = new DynamicPost
+            {
+                Id = GetStr(e, "id_str"),
+                Type = GetStr(e, "type")
+            };
+            if (!e.TryGetProperty("modules", out var mods) || mods.ValueKind != JsonValueKind.Object) return null;
+
+            if (mods.TryGetProperty("module_author", out var au) && au.ValueKind == JsonValueKind.Object)
+            {
+                post.AuthorMid = GetLongLoose(au, "mid");
+                post.AuthorName = GetStr(au, "name");
+                post.AuthorFace = UrlUtil.Normalize(GetStr(au, "face"));
+                post.PubTime = GetStr(au, "pub_time");
+                post.PubAction = GetStr(au, "pub_action");
+            }
+
+            if (mods.TryGetProperty("module_dynamic", out var dyn) && dyn.ValueKind == JsonValueKind.Object)
+            {
+                if (dyn.TryGetProperty("desc", out var desc) && desc.ValueKind == JsonValueKind.Object)
+                    post.Text = GetStr(desc, "text");
+
+                if (dyn.TryGetProperty("major", out var major) && major.ValueKind == JsonValueKind.Object)
+                {
+                    string mtype = GetStr(major, "type");
+                    if (mtype == "MAJOR_TYPE_ARCHIVE" && major.TryGetProperty("archive", out var arc) && arc.ValueKind == JsonValueKind.Object)
+                    {
+                        string bvid = GetStr(arc, "bvid");
+                        if (!string.IsNullOrEmpty(bvid))
+                        {
+                            var v = new VideoItem
+                            {
+                                Bvid = bvid,
+                                Aid = GetLongLoose(arc, "aid"),
+                                Title = GetStr(arc, "title"),
+                                Cover = UrlUtil.Normalize(GetStr(arc, "cover")),
+                                Author = post.AuthorName,
+                                OwnerMid = post.AuthorMid,
+                                AuthorFace = post.AuthorFace
+                            };
+                            if (arc.TryGetProperty("stat", out var st) && st.ValueKind == JsonValueKind.Object)
+                            {
+                                v.ViewCount = ParseChineseCount(GetStr(st, "play"));
+                            }
+                            string dur = GetStr(arc, "duration_text");
+                            if (!string.IsNullOrEmpty(dur))
+                            {
+                                v.Duration = dur;
+                                v.DurationSec = ParseDurationText(dur);
+                            }
+                            post.Video = v;
+                            post.JumpUrl = $"https://www.bilibili.com/video/{bvid}";
+                        }
+                    }
+                    else if (mtype == "MAJOR_TYPE_OPUS" && major.TryGetProperty("opus", out var opus) && opus.ValueKind == JsonValueKind.Object)
+                    {
+                        post.Title = GetStr(opus, "title");
+                        post.JumpUrl = UrlUtil.Normalize(GetStr(opus, "jump_url"));
+                        if (string.IsNullOrEmpty(post.Text) && opus.TryGetProperty("summary", out var sum) && sum.ValueKind == JsonValueKind.Object)
+                            post.Text = GetStr(sum, "text");
+                        if (opus.TryGetProperty("pics", out var pics) && pics.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var p in pics.EnumerateArray())
+                            {
+                                var url = UrlUtil.Normalize(GetStr(p, "url"));
+                                if (url.Length > 0) post.Pictures.Add(url);
+                            }
+                        }
+                    }
+                    else if (mtype == "MAJOR_TYPE_DRAW" && major.TryGetProperty("draw", out var draw) && draw.ValueKind == JsonValueKind.Object)
+                    {
+                        if (draw.TryGetProperty("items", out var ditems) && ditems.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var p in ditems.EnumerateArray())
+                            {
+                                var url = UrlUtil.Normalize(GetStr(p, "src"));
+                                if (url.Length > 0) post.Pictures.Add(url);
+                            }
+                        }
+                    }
+                    else if (mtype == "MAJOR_TYPE_ARTICLE" && major.TryGetProperty("article", out var art) && art.ValueKind == JsonValueKind.Object)
+                    {
+                        post.Title = GetStr(art, "title");
+                        if (string.IsNullOrEmpty(post.Text)) post.Text = GetStr(art, "desc");
+                        post.JumpUrl = UrlUtil.Normalize(GetStr(art, "jump_url"));
+                        if (art.TryGetProperty("covers", out var covs) && covs.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var c in covs.EnumerateArray())
+                            {
+                                if (c.ValueKind == JsonValueKind.String)
+                                {
+                                    var url = UrlUtil.Normalize(c.GetString() ?? "");
+                                    if (url.Length > 0) post.Pictures.Add(url);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (mods.TryGetProperty("module_stat", out var stat) && stat.ValueKind == JsonValueKind.Object)
+            {
+                if (stat.TryGetProperty("forward", out var fw) && fw.ValueKind == JsonValueKind.Object) post.ForwardCount = GetLongSafe(fw, "count");
+                if (stat.TryGetProperty("comment", out var cm) && cm.ValueKind == JsonValueKind.Object) post.CommentCount = GetLongSafe(cm, "count");
+                if (stat.TryGetProperty("like", out var lk) && lk.ValueKind == JsonValueKind.Object)
+                {
+                    post.LikeCount = GetLongSafe(lk, "count");
+                    post.Liked = lk.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.True;
+                }
+            }
+
+            if (e.TryGetProperty("orig", out var orig) && orig.ValueKind == JsonValueKind.Object)
+                post.Origin = ParseDynamicPost(orig);
+
+            if (string.IsNullOrEmpty(post.JumpUrl) && !string.IsNullOrEmpty(post.Id))
+                post.JumpUrl = $"https://t.bilibili.com/{post.Id}";
+
+            return post;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static long ParseChineseCount(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return 0;
+        s = s.Trim();
+        if (s.EndsWith("万") && double.TryParse(s[..^1], out var w)) return (long)(w * 10000);
+        if (s.EndsWith("亿") && double.TryParse(s[..^1], out var y)) return (long)(y * 100_000_000);
+        return long.TryParse(s, out var n) ? n : 0;
+    }
+
+    private static int ParseDurationText(string s)
+    {
+        var parts = s.Split(':');
+        int total = 0;
+        foreach (var p in parts)
+        {
+            if (!int.TryParse(p, out var n)) return 0;
+            total = total * 60 + n;
+        }
+        return total;
+    }
+
+    /// <summary>
     /// 把一条动态卡映射成 VideoItem(只取"能播的视频"), 不是视频动态就返回 null。
     ///
     /// **实测的返回是扁平结构**(2026-09-25, 带 WBI + 登录态):
@@ -3028,8 +3311,79 @@ public class ApiClient : IDisposable
         return (false, friendly);
     }
 
+    public sealed record UploadedCommentImage(string Url, int Width, int Height, double SizeKb);
+
     /// <summary>
-    /// 发表评论, 或**回复楼中楼**。
+    /// 上传评论图片到 B 站 BFS（POST /x/dynamic/feed/draw/upload_bfs）。
+    /// 返回的 image_url / width / height / img_size 可直接拼入 /x/v2/reply/add 的 pictures 参数。
+    /// </summary>
+    public async Task<(bool ok, string? err, UploadedCommentImage? image)> UploadCommentImageAsync(
+        byte[] bytes, string fileName, string contentType)
+    {
+        if (bytes is null || bytes.Length == 0) return (false, "图片内容为空", null);
+        if (bytes.Length > 20 * 1024 * 1024) return (false, "单张图片不能超过 20 MB", null);
+        var csrf = SessionManager.Instance.Current.BiliJct;
+        if (string.IsNullOrEmpty(csrf)) return (false, "请先登录后再发送图片评论", null);
+
+        try
+        {
+            await EnsureWriteReadyAsync();
+            var safeFileName = string.IsNullOrWhiteSpace(fileName) ? "image.jpg" : Path.GetFileName(fileName);
+            var safeMime = string.IsNullOrWhiteSpace(contentType) ? "image/jpeg" : contentType.Split(';')[0].Trim();
+            if (!safeMime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) safeMime = "image/jpeg";
+
+            using var multipart = new MultipartFormDataContent();
+            var fileContent = new ByteArrayContent(bytes);
+            fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(safeMime);
+            multipart.Add(fileContent, "file_up", safeFileName);
+            multipart.Add(new StringContent("daily"), "category");
+            multipart.Add(new StringContent("new_dyn"), "biz");
+            multipart.Add(new StringContent(csrf), "csrf");
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs");
+            req.Headers.TryAddWithoutValidation("Cookie", AppendFingerprint(SessionManager.Instance.BuildCookieHeader()));
+            req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com/");
+            req.Headers.TryAddWithoutValidation("Origin", "https://www.bilibili.com");
+            req.Content = multipart;
+
+            using var resp = await _http.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            int code = root.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.Number ? c.GetInt32() : -999;
+            if (code != 0)
+            {
+                var msg = root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : $"code {code}";
+                var friendly = code switch
+                {
+                    -101 => "请先登录后再上传图片",
+                    -111 => "登录状态已失效，请重新登录",
+                    -412 or -509 => "操作太频繁，请稍后再试",
+                    _ => string.IsNullOrWhiteSpace(msg) ? $"图片上传失败 ({code})" : msg
+                };
+                return (false, friendly, null);
+            }
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+                return (false, "图片上传响应缺少数据", null);
+
+            string imageUrl = GetStr(data, "image_url");
+            if (string.IsNullOrWhiteSpace(imageUrl)) return (false, "未返回图片地址", null);
+            int width = GetInt(data, "image_width");
+            int height = GetInt(data, "image_height");
+            double sizeKb = Math.Round(bytes.Length / 1024.0, 2);
+            if (data.TryGetProperty("img_size", out var szEl) && szEl.ValueKind == JsonValueKind.Number && szEl.TryGetDouble(out var parsedSz) && parsedSz > 0)
+                sizeKb = parsedSz;
+
+            return (true, null, new UploadedCommentImage(imageUrl, width, height, sizeKb));
+        }
+        catch (Exception ex)
+        {
+            return (false, "图片上传失败：" + ex.Message, null);
+        }
+    }
+
+    /// <summary>
+    /// 发表评论, 或**回复楼中楼**（支持附带最多 9 张已上传图片）。
     ///
     /// 接口: `POST /x/v2/reply/add` —— `oid` 是**视频 aid**(不是 bvid)、`type=1`(稿件)、
     /// `message` 是正文(带换行也行, 表单编码会处理)。要带 csrf(bili_jct), 所以必须登录。
@@ -3041,20 +3395,27 @@ public class ApiClient : IDisposable
     /// </summary>
     /// <param name="rootRpid">要回复的**顶层评论** id; 0 = 发普通评论(挂在新楼层上)</param>
     /// <param name="parentRpid">被回复的那条 id; 传 0 表示"回复楼主"(自动用 rootRpid)</param>
+    /// <param name="pictures">已上传的评论图片列表（最多 9 张）</param>
     public async Task<(bool ok, string? err)> PostCommentAsync(
-        long aid, string message, long rootRpid = 0, long parentRpid = 0)
+        long aid, string message, long rootRpid = 0, long parentRpid = 0, List<UploadedCommentImage>? pictures = null)
     {
         if (aid <= 0) return (false, "没拿到视频 aid, 暂时不能评论");
-        if (string.IsNullOrWhiteSpace(message)) return (false, "评论内容不能为空");
+        bool hasPics = pictures is { Count: > 0 };
+        var safeMessage = (message ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(safeMessage))
+        {
+            if (!hasPics) return (false, "评论内容不能为空");
+            safeMessage = "[图片]";
+        }
         // B 站单条评论上限 1000 字。界面里也卡了 MaxLength, 这里再兜一次 ——
         // 超长会被服务端整条拒掉, 用户辛辛苦苦写的字就白费了。
-        if (message.Length > 1000) message = message[..1000];
+        if (safeMessage.Length > 1000) safeMessage = safeMessage[..1000];
 
         var form = new Dictionary<string, string>
         {
             ["oid"] = aid.ToString(),
             ["type"] = "1",
-            ["message"] = message,
+            ["message"] = safeMessage,
             ["plat"] = "1",
             ["ordering"] = "heat"
         };
@@ -3062,6 +3423,18 @@ public class ApiClient : IDisposable
         {
             form["root"] = rootRpid.ToString();
             form["parent"] = (parentRpid > 0 ? parentRpid : rootRpid).ToString();
+        }
+        if (hasPics)
+        {
+            var payload = pictures!.Take(9).Select(p => new
+            {
+                img_src = p.Url,
+                img_width = p.Width,
+                img_height = p.Height,
+                img_size = p.SizeKb
+            }).ToArray();
+            form["pictures"] = JsonSerializer.Serialize(payload);
+            form["gaia_source"] = "main_web";
         }
 
         var (code, msg) = await PostFormCodeAsync(
@@ -3473,6 +3846,17 @@ public class ApiClient : IDisposable
             }
         }
 
+        if (c.ValueKind == JsonValueKind.Object &&
+            c.TryGetProperty("pictures", out var pics) && pics.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var pic in pics.EnumerateArray())
+            {
+                if (pic.ValueKind != JsonValueKind.Object) continue;
+                var src = UrlUtil.Normalize(GetStr(pic, "img_src"));
+                if (src.Length > 0) item.Pictures.Add(src);
+            }
+        }
+
         item.Ctime = GetLongSafe(e, "ctime");
         item.RcTime = item.Ctime > 0
             ? DateTimeOffset.FromUnixTimeSeconds(item.Ctime).LocalDateTime.ToString("yyyy-MM-dd HH:mm")
@@ -3711,6 +4095,145 @@ public class ApiClient : IDisposable
 
     public sealed record LiveDanmuHost(string Host, int WssPort, int WsPort);
     public sealed record LiveDanmuInfo(long RealRoomId, string Token, List<LiveDanmuHost> Hosts);
+    public sealed record LiveRoomMeta(long RoomId, string AnchorName, string AnchorFace, string AreaName, string RoomTitle, long LiveStartTime, string WatchedText);
+    public sealed record LiveEmoticonItem(string emoji, string unique, string url, int width, int height, bool isSticker, bool unlocked, string unlockHint);
+    public sealed record LiveEmoticonPackage(int id, string name, int type, string coverUrl, List<LiveEmoticonItem> items);
+
+    private static string NormalizeLiveHttpsUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var s = raw.Trim();
+        if (s.StartsWith("//", StringComparison.Ordinal)) return "https:" + s;
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return "https://" + s[7..];
+        return s;
+    }
+
+    /// <summary>获取直播间可用表情与表情包列表（需登录态，用于侧栏表情选择器及弹幕表情兜底解析）。</summary>
+    public async Task<(bool ok, string? err, List<LiveEmoticonPackage>? packages)> GetLiveEmoticonsAsync(long roomId)
+    {
+        try
+        {
+            if (roomId <= 0) return (false, "缺少直播间号", null);
+            if (!SessionManager.Instance.HasLogin) return (false, "请先登录后使用直播表情", null);
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.live.bilibili.com/xlive/web-ucenter/v2/emoticon/GetEmoticons",
+                new Dictionary<string, string>
+                {
+                    ["platform"] = "pc",
+                    ["room_id"] = roomId.ToString()
+                },
+                referer: $"https://live.bilibili.com/{roomId}");
+            if (code != 0 || data is null) return (false, string.IsNullOrWhiteSpace(msg) ? $"获取表情失败 ({code})" : msg, null);
+
+            var root = data.Value;
+            JsonElement pkgArray = default;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var inner) && inner.ValueKind == JsonValueKind.Array)
+                pkgArray = inner;
+            else if (root.ValueKind == JsonValueKind.Array)
+                pkgArray = root;
+            else
+                return (true, null, new List<LiveEmoticonPackage>());
+
+            var packages = new List<LiveEmoticonPackage>();
+            foreach (var pkg in pkgArray.EnumerateArray())
+            {
+                if (pkg.ValueKind != JsonValueKind.Object) continue;
+                int pkgId = GetInt(pkg, "pkg_id");
+                string pkgName = GetStr(pkg, "pkg_name");
+                int pkgType = GetInt(pkg, "pkg_type");
+                string coverUrl = NormalizeLiveHttpsUrl(GetStr(pkg, "current_cover"));
+                var items = new List<LiveEmoticonItem>();
+                if (pkg.TryGetProperty("emoticons", out var ems) && ems.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var em in ems.EnumerateArray())
+                    {
+                        if (em.ValueKind != JsonValueKind.Object) continue;
+                        var emoji = GetStr(em, "emoji");
+                        var unique = GetStr(em, "emoticon_unique");
+                        var url = NormalizeLiveHttpsUrl(GetStr(em, "url"));
+                        if (string.IsNullOrWhiteSpace(url)) continue;
+                        int w = GetInt(em, "width");
+                        int h = GetInt(em, "height");
+                        int bulge = GetInt(em, "bulge_display");
+                        int perm = em.TryGetProperty("perm", out var permEl) && permEl.ValueKind == JsonValueKind.Number ? permEl.GetInt32() : 1;
+                        var unlockHint = GetStr(em, "unlock_show_text");
+                        bool isInline = string.IsNullOrWhiteSpace(unique)
+                            || unique.StartsWith("emoji_", StringComparison.OrdinalIgnoreCase)
+                            || (pkgType == 3 && bulge == 0);
+                        items.Add(new LiveEmoticonItem(
+                            emoji,
+                            unique,
+                            url,
+                            w,
+                            h,
+                            isSticker: !isInline,
+                            unlocked: perm != 0,
+                            unlockHint: unlockHint));
+                    }
+                }
+                if (items.Count > 0)
+                {
+                    if (string.IsNullOrWhiteSpace(pkgName)) pkgName = $"表情包 {packages.Count + 1}";
+                    packages.Add(new LiveEmoticonPackage(pkgId, pkgName, pkgType, coverUrl, items));
+                }
+            }
+            return (true, null, packages);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+    }
+
+    /// <summary>获取直播间主播资料、分区、开播时间与观看人数（用于实时弹幕侧栏顶部）。</summary>
+    public async Task<(bool ok, LiveRoomMeta? info)> GetLiveRoomInfoAsync(long roomId)
+    {
+        try
+        {
+            if (roomId <= 0) return (false, null);
+            var (code, _, data) = await GetJsonAsync(
+                "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
+                new Dictionary<string, string> { ["room_id"] = roomId.ToString() },
+                referer: $"https://live.bilibili.com/{roomId}");
+            if (code != 0 || data is null) return (false, null);
+            var root = data.Value;
+            string roomTitle = "", areaName = "", anchorName = "", anchorFace = "", watchedText = "";
+            long resolvedId = roomId, liveStart = 0, online = 0;
+
+            if (root.TryGetProperty("room_info", out var ri) && ri.ValueKind == JsonValueKind.Object)
+            {
+                var rid = GetLong(ri, "room_id");
+                if (rid > 0) resolvedId = rid;
+                roomTitle = GetStr(ri, "title");
+                areaName = GetStr(ri, "area_name");
+                if (string.IsNullOrWhiteSpace(areaName)) areaName = GetStr(ri, "parent_area_name");
+                liveStart = GetLong(ri, "live_start_time");
+                online = GetLong(ri, "online");
+            }
+            if (root.TryGetProperty("anchor_info", out var ai) && ai.ValueKind == JsonValueKind.Object &&
+                ai.TryGetProperty("base_info", out var bi) && bi.ValueKind == JsonValueKind.Object)
+            {
+                anchorName = GetStr(bi, "uname");
+                anchorFace = GetStr(bi, "face");
+            }
+            if (root.TryGetProperty("watched_show", out var ws) && ws.ValueKind == JsonValueKind.Object)
+            {
+                watchedText = GetStr(ws, "text_large");
+                if (string.IsNullOrWhiteSpace(watchedText)) watchedText = GetStr(ws, "text_small");
+            }
+            if (string.IsNullOrWhiteSpace(watchedText) && online > 0)
+            {
+                watchedText = online >= 10000
+                    ? $"{online / 10000.0:0.0}万人气"
+                    : $"{online}人气";
+            }
+            return (true, new LiveRoomMeta(resolvedId, anchorName, anchorFace, areaName, roomTitle, liveStart, watchedText));
+        }
+        catch
+        {
+            return (false, null);
+        }
+    }
 
     /// <summary>获取直播弹幕 WebSocket 节点列表与认证 token（自动解析短号为真实房间号）</summary>
     public async Task<(bool ok, string? err, LiveDanmuInfo? info)> GetLiveDanmuInfoAsync(long roomId)
@@ -3813,30 +4336,33 @@ public class ApiClient : IDisposable
         catch (Exception ex) { return (false, ex.Message, null); }
     }
 
-    /// <summary>发送直播弹幕（需要登录态）</summary>
-    public async Task<(bool ok, string? err)> SendLiveDanmakuAsync(long roomId, string message, int mode = 1, uint color = 0xFFFFFF)
+    /// <summary>发送直播弹幕（需要登录态；dmType=1 时发送直播表情包，message 为 emoticon_unique）</summary>
+    public async Task<(bool ok, string? err)> SendLiveDanmakuAsync(long roomId, string message, int mode = 1, uint color = 0xFFFFFF, int dmType = 0)
     {
         var text = (message ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
         if (roomId <= 0) return (false, "缺少直播间号");
         if (!SessionManager.Instance.HasLogin) return (false, "请先登录后再发送弹幕");
         if (text.Length == 0) return (false, "弹幕内容不能为空");
-        if (text.Length > 20) return (false, "直播弹幕最多 20 字");
+        bool isSticker = dmType == 1;
+        if (!isSticker && text.Length > 20) return (false, "直播弹幕最多 20 字");
         await EnsureBuvidAsync();
         var safeMode = mode is 4 or 5 ? mode : 1;
+        var form = new Dictionary<string, string>
+        {
+            ["bubble"] = "0",
+            ["msg"] = text,
+            ["color"] = (color & 0xFFFFFFu).ToString(),
+            ["mode"] = safeMode.ToString(),
+            ["fontsize"] = "25",
+            ["rnd"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
+            ["roomid"] = roomId.ToString(),
+            ["reply_mid"] = "0",
+            ["csrf_token"] = SessionManager.Instance.Current.BiliJct ?? ""
+        };
+        if (isSticker) form["dm_type"] = "1";
         return await PostFormAsync(
             "https://api.live.bilibili.com/msg/send",
-            new Dictionary<string, string>
-            {
-                ["bubble"] = "0",
-                ["msg"] = text,
-                ["color"] = (color & 0xFFFFFFu).ToString(),
-                ["mode"] = safeMode.ToString(),
-                ["fontsize"] = "25",
-                ["rnd"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),
-                ["roomid"] = roomId.ToString(),
-                ["reply_mid"] = "0",
-                ["csrf_token"] = SessionManager.Instance.Current.BiliJct ?? ""
-            },
+            form,
             referer: $"https://live.bilibili.com/{roomId}");
     }
 

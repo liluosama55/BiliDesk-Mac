@@ -12,8 +12,45 @@ using BiliDesk.Models;
 
 namespace BiliDesk.Services;
 
-public sealed record LiveDanmakuItem(long id, string text, int mode, uint color);
-public sealed record LiveDanmakuBatch(long nextSeq, bool connected, string status, List<LiveDanmakuItem> items, DanmakuOptions options);
+public sealed record LiveEmoteInfo(
+    string key,
+    string url,
+    int width = 0,
+    int height = 0,
+    bool isSticker = false);
+
+public sealed record LiveDanmakuItem(
+    long id,
+    string text,
+    int mode,
+    uint color,
+    string? userName = null,
+    string? medalName = null,
+    int medalLevel = 0,
+    uint medalColor = 0,
+    bool isSuperChat = false,
+    int superChatPrice = 0,
+    string? stickerUrl = null,
+    int stickerWidth = 0,
+    int stickerHeight = 0,
+    Dictionary<string, LiveEmoteInfo>? emotes = null);
+
+public sealed record LiveRoomSnapshot(
+    long roomId,
+    string anchorName,
+    string anchorFace,
+    string areaName,
+    string roomTitle,
+    long liveStartTime,
+    string watchedText);
+
+public sealed record LiveDanmakuBatch(
+    long nextSeq,
+    bool connected,
+    string status,
+    List<LiveDanmakuItem> items,
+    DanmakuOptions options,
+    LiveRoomSnapshot? room = null);
 
 /// <summary>
 /// Connects to Bilibili's live danmaku WebSocket (protover 3 / Brotli + Zlib)
@@ -33,6 +70,11 @@ public sealed class LiveDanmakuBridge : IDisposable
     private long seq;
     private volatile bool connected;
     private volatile string statusMessage = "正在连接直播弹幕…";
+    private LiveRoomSnapshot? roomSnapshot;
+    private List<ApiClient.LiveEmoticonPackage>? cachedEmoticonPackages;
+    private Dictionary<string, LiveEmoteInfo> fallbackInlineEmotes = new(StringComparer.Ordinal);
+    private Dictionary<string, LiveEmoteInfo> fallbackStickersByUnique = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, LiveEmoteInfo> fallbackStickersByText = new(StringComparer.Ordinal);
     private bool disposed;
 
     public string Url { get; }
@@ -112,7 +154,28 @@ public sealed class LiveDanmakuBridge : IDisposable
                     (items, nextSeq, _) = DequeueSince(after);
                 }
 
-                await WriteJsonAsync(res, new LiveDanmakuBatch(nextSeq, connected, statusMessage, items, CurrentOptions()));
+                LiveRoomSnapshot? snap;
+                lock (gate) { snap = roomSnapshot; }
+                await WriteJsonAsync(res, new LiveDanmakuBatch(nextSeq, connected, statusMessage, items, CurrentOptions(), snap));
+                return;
+            }
+            if (req.HttpMethod == "GET" && req.Url?.AbsolutePath == "/live-danmaku/emoticons")
+            {
+                List<ApiClient.LiveEmoticonPackage>? pkgs;
+                lock (gate) { pkgs = cachedEmoticonPackages; }
+                if (pkgs is null)
+                {
+                    var targetRoom = Volatile.Read(ref realRoomId);
+                    var (ok, err, fetched) = await api.GetLiveEmoticonsAsync(targetRoom);
+                    if (!ok || fetched is null)
+                    {
+                        await WriteJsonAsync(res, new { ok = false, error = err ?? "获取直播表情失败", packages = Array.Empty<object>() });
+                        return;
+                    }
+                    CacheEmoticonPackages(fetched);
+                    pkgs = fetched;
+                }
+                await WriteJsonAsync(res, new { ok = true, packages = pkgs });
                 return;
             }
             if (req.HttpMethod == "POST" && req.Url?.AbsolutePath == "/live-danmaku/send")
@@ -124,8 +187,9 @@ public sealed class LiveDanmakuBridge : IDisposable
                 var text = root.TryGetProperty("text", out var tEl) ? tEl.GetString() ?? "" : "";
                 int mode = root.TryGetProperty("mode", out var mEl) && mEl.ValueKind == JsonValueKind.Number ? mEl.GetInt32() : 1;
                 uint color = root.TryGetProperty("color", out var cEl) && cEl.ValueKind == JsonValueKind.Number ? cEl.GetUInt32() : 0xFFFFFFu;
+                int dmType = root.TryGetProperty("dmType", out var dtEl) && dtEl.ValueKind == JsonValueKind.Number ? dtEl.GetInt32() : 0;
                 var targetRoom = Volatile.Read(ref realRoomId);
-                var (ok, err) = await api.SendLiveDanmakuAsync(targetRoom, text, mode, color);
+                var (ok, err) = await api.SendLiveDanmakuAsync(targetRoom, text, mode, color, dmType);
                 if (!ok)
                 {
                     res.StatusCode = 400;
@@ -169,26 +233,126 @@ public sealed class LiveDanmakuBridge : IDisposable
             s.DanmakuColorful);
     }
 
-    private void Enqueue(string text, int mode, uint color)
+    private void Enqueue(
+        string text,
+        int mode,
+        uint color,
+        string? userName = null,
+        string? medalName = null,
+        int medalLevel = 0,
+        uint medalColor = 0,
+        bool isSuperChat = false,
+        int superChatPrice = 0,
+        string? stickerUrl = null,
+        int stickerWidth = 0,
+        int stickerHeight = 0,
+        Dictionary<string, LiveEmoteInfo>? emotes = null)
     {
-        if (string.IsNullOrWhiteSpace(text) || text.Length > 300) return;
+        bool hasSticker = !string.IsNullOrWhiteSpace(stickerUrl);
+        if (!hasSticker && string.IsNullOrWhiteSpace(text)) return;
+        var safeText = string.IsNullOrWhiteSpace(text) ? "[表情]" : text;
+        if (safeText.Length > 300) return;
         var s = SettingsStore.Instance;
         if (mode is not (1 or 2 or 3 or 4 or 5 or 6)) mode = 1;
-        if (mode is 1 or 2 or 3 or 6 && !s.DanmakuFilterScroll) return;
-        if (mode is 4 or 5 && !s.DanmakuFilterFixed) return;
-        if (color != 0xFFFFFF && !s.DanmakuFilterColorful) return;
-        if (IsBlocked(text, s)) return;
-        uint finalColor = s.DanmakuColorful ? (color & 0xFFFFFFu) : 0xFFFFFFu;
+        if (!isSuperChat)
+        {
+            if (mode is 1 or 2 or 3 or 6 && !s.DanmakuFilterScroll) return;
+            if (mode is 4 or 5 && !s.DanmakuFilterFixed) return;
+            if (color != 0xFFFFFF && !s.DanmakuFilterColorful) return;
+            if (!hasSticker && IsBlocked(safeText, s)) return;
+        }
+        uint finalColor = (isSuperChat || s.DanmakuColorful) ? (color & 0xFFFFFFu) : 0xFFFFFFu;
 
         lock (gate)
         {
-            var item = new LiveDanmakuItem(++seq, text, mode, finalColor);
+            var item = new LiveDanmakuItem(
+                ++seq,
+                safeText,
+                mode,
+                finalColor,
+                userName,
+                medalName,
+                medalLevel,
+                medalColor & 0xFFFFFFu,
+                isSuperChat,
+                superChatPrice,
+                hasSticker ? stickerUrl : null,
+                stickerWidth,
+                stickerHeight,
+                emotes is { Count: > 0 } ? emotes : null);
             buffer.Enqueue(item);
             while (buffer.Count > 300) buffer.Dequeue();
             var prev = signal;
             signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             prev.TrySetResult(true);
         }
+    }
+
+    private void CacheEmoticonPackages(List<ApiClient.LiveEmoticonPackage> packages)
+    {
+        var inlineMap = new Dictionary<string, LiveEmoteInfo>(StringComparer.Ordinal);
+        var stickerByUnique = new Dictionary<string, LiveEmoteInfo>(StringComparer.OrdinalIgnoreCase);
+        var stickerByText = new Dictionary<string, LiveEmoteInfo>(StringComparer.Ordinal);
+        foreach (var pkg in packages)
+        {
+            foreach (var item in pkg.items)
+            {
+                if (string.IsNullOrWhiteSpace(item.url)) continue;
+                var info = new LiveEmoteInfo(item.emoji, item.url, item.width, item.height, item.isSticker);
+                if (item.isSticker)
+                {
+                    if (!string.IsNullOrWhiteSpace(item.unique))
+                        stickerByUnique[item.unique] = info;
+                    if (!string.IsNullOrWhiteSpace(item.emoji))
+                        stickerByText[item.emoji] = info;
+                }
+                else if (!string.IsNullOrWhiteSpace(item.emoji))
+                {
+                    inlineMap[item.emoji] = info;
+                }
+            }
+        }
+        lock (gate)
+        {
+            cachedEmoticonPackages = packages;
+            fallbackInlineEmotes = inlineMap;
+            fallbackStickersByUnique = stickerByUnique;
+            fallbackStickersByText = stickerByText;
+        }
+    }
+
+    private async Task PreloadEmoticonsAsync(long targetRoomId)
+    {
+        try
+        {
+            var (ok, _, pkgs) = await api.GetLiveEmoticonsAsync(targetRoomId);
+            if (ok && pkgs is not null) CacheEmoticonPackages(pkgs);
+        }
+        catch { }
+    }
+
+    private async Task RefreshRoomMetaAsync(long targetRoomId)
+    {
+        try
+        {
+            var (ok, meta) = await api.GetLiveRoomInfoAsync(targetRoomId);
+            if (!ok || meta is null) return;
+            lock (gate)
+            {
+                roomSnapshot = new LiveRoomSnapshot(
+                    meta.RoomId,
+                    meta.AnchorName,
+                    NormalizeHttpsUrl(meta.AnchorFace),
+                    meta.AreaName,
+                    meta.RoomTitle,
+                    meta.LiveStartTime,
+                    meta.WatchedText);
+                var prev = signal;
+                signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                prev.TrySetResult(true);
+            }
+        }
+        catch { }
     }
 
     private static bool IsBlocked(string text, AppSettings s)
@@ -231,6 +395,8 @@ public sealed class LiveDanmakuBridge : IDisposable
                 }
 
                 Volatile.Write(ref realRoomId, info.RealRoomId);
+                _ = RefreshRoomMetaAsync(info.RealRoomId);
+                _ = PreloadEmoticonsAsync(info.RealRoomId);
                 var host = info.Hosts[hostIndex % info.Hosts.Count];
                 hostIndex++;
                 var uri = new Uri($"wss://{host.Host}:{host.WssPort}/sub");
@@ -366,19 +532,124 @@ public sealed class LiveDanmakuBridge : IDisposable
             {
                 if (!root.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Array || info.GetArrayLength() < 2)
                     return;
-                var text = info[1].ValueKind == JsonValueKind.String ? info[1].GetString() : null;
-                if (string.IsNullOrWhiteSpace(text)) return;
+                var rawText = info[1].ValueKind == JsonValueKind.String ? info[1].GetString() : null;
+                var text = rawText?.Trim() ?? "";
 
                 int mode = 1;
                 uint color = 0xFFFFFFu;
+                bool isEmoticonMode = false;
+                string? stickerUrl = null;
+                int stickerWidth = 0;
+                int stickerHeight = 0;
+                string? emoticonUnique = null;
+                Dictionary<string, LiveEmoteInfo>? emotes = null;
+
                 if (info[0].ValueKind == JsonValueKind.Array)
                 {
-                    if (info[0].GetArrayLength() > 1 && info[0][1].ValueKind == JsonValueKind.Number)
-                        mode = info[0][1].GetInt32();
-                    if (info[0].GetArrayLength() > 3 && info[0][3].ValueKind == JsonValueKind.Number)
-                        color = info[0][3].GetUInt32();
+                    var meta = info[0];
+                    int metaLen = meta.GetArrayLength();
+                    if (metaLen > 1 && meta[1].ValueKind == JsonValueKind.Number)
+                        mode = meta[1].GetInt32();
+                    if (metaLen > 3 && meta[3].ValueKind == JsonValueKind.Number)
+                        color = meta[3].GetUInt32();
+                    if (metaLen > 12 && meta[12].ValueKind == JsonValueKind.Number && meta[12].GetInt32() == 1)
+                        isEmoticonMode = true;
+
+                    // info[0][13]: Big live sticker object (or JSON-encoded object string)
+                    if (metaLen > 13)
+                    {
+                        TryExtractStickerObject(meta[13], ref stickerUrl, ref stickerWidth, ref stickerHeight, ref emoticonUnique);
+                        if (!string.IsNullOrEmpty(stickerUrl)) isEmoticonMode = true;
+                    }
+
+                    // info[0][15].extra: JSON-encoded string (or object) carrying dm_type, emoticon_unique, and inline emots map
+                    if (metaLen > 15 && meta[15].ValueKind == JsonValueKind.Object && meta[15].TryGetProperty("extra", out var extraEl))
+                    {
+                        TryExtractExtraEmotes(extraEl, ref isEmoticonMode, ref emoticonUnique, ref emotes);
+                    }
                 }
-                Enqueue(text.Trim(), mode, color);
+
+                // Fallback promotion & room-pack resolution when Bilibili omits URL in DANMU_MSG
+                if (isEmoticonMode && string.IsNullOrEmpty(stickerUrl))
+                {
+                    if (emotes is { Count: > 0 })
+                    {
+                        LiveEmoteInfo? matched = null;
+                        if (!string.IsNullOrEmpty(text) && emotes.TryGetValue(text, out var byText))
+                            matched = byText;
+                        else if (emotes.Count == 1)
+                            matched = emotes.Values.First();
+                        if (matched is not null)
+                        {
+                            stickerUrl = matched.url;
+                            stickerWidth = matched.width;
+                            stickerHeight = matched.height;
+                        }
+                    }
+                    if (string.IsNullOrEmpty(stickerUrl))
+                    {
+                        LiveEmoteInfo? fallback = null;
+                        lock (gate)
+                        {
+                            if (!string.IsNullOrEmpty(emoticonUnique))
+                                fallbackStickersByUnique.TryGetValue(emoticonUnique, out fallback);
+                            if (fallback is null && !string.IsNullOrEmpty(text))
+                                fallbackStickersByText.TryGetValue(text, out fallback);
+                        }
+                        if (fallback is not null)
+                        {
+                            stickerUrl = fallback.url;
+                            stickerWidth = fallback.width;
+                            stickerHeight = fallback.height;
+                        }
+                    }
+                }
+                else if (string.IsNullOrEmpty(stickerUrl) && (emotes is null || emotes.Count == 0) && text.Contains('['))
+                {
+                    // Fallback match inline [xxx] tokens against room's preloaded emote pack
+                    Dictionary<string, LiveEmoteInfo> snapshotMap;
+                    lock (gate) { snapshotMap = fallbackInlineEmotes; }
+                    if (snapshotMap.Count > 0)
+                    {
+                        foreach (var kv in snapshotMap)
+                        {
+                            if (text.Contains(kv.Key, StringComparison.Ordinal))
+                            {
+                                emotes ??= new Dictionary<string, LiveEmoteInfo>(StringComparer.Ordinal);
+                                emotes[kv.Key] = kv.Value;
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(text) && string.IsNullOrWhiteSpace(stickerUrl)) return;
+
+                string? userName = null;
+                if (info.GetArrayLength() > 2 && info[2].ValueKind == JsonValueKind.Array && info[2].GetArrayLength() > 1 && info[2][1].ValueKind == JsonValueKind.String)
+                    userName = info[2][1].GetString();
+
+                string? medalName = null;
+                int medalLevel = 0;
+                uint medalColor = 0;
+                if (info.GetArrayLength() > 3 && info[3].ValueKind == JsonValueKind.Array && info[3].GetArrayLength() >= 2)
+                {
+                    if (info[3][0].ValueKind == JsonValueKind.Number) medalLevel = info[3][0].GetInt32();
+                    if (info[3][1].ValueKind == JsonValueKind.String) medalName = info[3][1].GetString();
+                    if (info[3].GetArrayLength() > 4 && info[3][4].ValueKind == JsonValueKind.Number) medalColor = info[3][4].GetUInt32();
+                }
+
+                Enqueue(
+                    text,
+                    mode,
+                    color,
+                    userName,
+                    medalName,
+                    medalLevel,
+                    medalColor,
+                    stickerUrl: stickerUrl,
+                    stickerWidth: stickerWidth,
+                    stickerHeight: stickerHeight,
+                    emotes: emotes);
             }
             else if (cmd == "SUPER_CHAT_MESSAGE" && root.TryGetProperty("data", out var scData) && scData.ValueKind == JsonValueKind.Object)
             {
@@ -386,11 +657,164 @@ public sealed class LiveDanmakuBridge : IDisposable
                 {
                     var text = msgEl.GetString()?.Trim();
                     if (!string.IsNullOrWhiteSpace(text))
-                        Enqueue("[SC] " + text, 5, 0xFFD54Fu);
+                    {
+                        string? userName = null;
+                        if (scData.TryGetProperty("user_info", out var ui) && ui.ValueKind == JsonValueKind.Object &&
+                            ui.TryGetProperty("uname", out var un) && un.ValueKind == JsonValueKind.String)
+                            userName = un.GetString();
+                        int price = scData.TryGetProperty("price", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetInt32() : 0;
+                        string? medalName = null;
+                        int medalLevel = 0;
+                        uint medalColor = 0;
+                        if (scData.TryGetProperty("medal_info", out var mi) && mi.ValueKind == JsonValueKind.Object)
+                        {
+                            if (mi.TryGetProperty("medal_name", out var mn) && mn.ValueKind == JsonValueKind.String) medalName = mn.GetString();
+                            if (mi.TryGetProperty("medal_level", out var ml) && ml.ValueKind == JsonValueKind.Number) medalLevel = ml.GetInt32();
+                            if (mi.TryGetProperty("medal_color", out var mc) && mc.ValueKind == JsonValueKind.String)
+                            {
+                                var hex = mc.GetString()?.TrimStart('#');
+                                if (!string.IsNullOrEmpty(hex)) uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out medalColor);
+                            }
+                        }
+                        Enqueue(text, 5, 0xFFD54Fu, userName, medalName, medalLevel, medalColor, isSuperChat: true, superChatPrice: price);
+                    }
+                }
+            }
+            else if (cmd == "WATCHED_CHANGE" && root.TryGetProperty("data", out var wd) && wd.ValueKind == JsonValueKind.Object)
+            {
+                string? watched = null;
+                if (wd.TryGetProperty("text_large", out var tl) && tl.ValueKind == JsonValueKind.String) watched = tl.GetString();
+                else if (wd.TryGetProperty("text_small", out var ts) && ts.ValueKind == JsonValueKind.String) watched = ts.GetString();
+                if (!string.IsNullOrWhiteSpace(watched))
+                {
+                    lock (gate)
+                    {
+                        if (roomSnapshot is not null && roomSnapshot.watchedText != watched)
+                            roomSnapshot = roomSnapshot with { watchedText = watched };
+                    }
                 }
             }
         }
         catch { /* ignore malformed command frames */ }
+    }
+
+    private static string NormalizeHttpsUrl(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var s = raw.Trim();
+        if (s.StartsWith("//", StringComparison.Ordinal)) return "https:" + s;
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) return "https://" + s[7..];
+        return s;
+    }
+
+    private static void TryExtractStickerObject(
+        JsonElement el,
+        ref string? stickerUrl,
+        ref int stickerWidth,
+        ref int stickerHeight,
+        ref string? emoticonUnique)
+    {
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            ReadStickerFields(el, ref stickerUrl, ref stickerWidth, ref stickerHeight, ref emoticonUnique);
+        }
+        else if (el.ValueKind == JsonValueKind.String)
+        {
+            var raw = el.GetString();
+            if (!string.IsNullOrWhiteSpace(raw) && raw.Length > 2 && raw[0] == '{')
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        ReadStickerFields(doc.RootElement, ref stickerUrl, ref stickerWidth, ref stickerHeight, ref emoticonUnique);
+                }
+                catch { }
+            }
+        }
+    }
+
+    private static void ReadStickerFields(
+        JsonElement obj,
+        ref string? stickerUrl,
+        ref int stickerWidth,
+        ref int stickerHeight,
+        ref string? emoticonUnique)
+    {
+        if (obj.TryGetProperty("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String)
+        {
+            var url = NormalizeHttpsUrl(urlEl.GetString());
+            if (!string.IsNullOrEmpty(url))
+            {
+                stickerUrl = url;
+                if (obj.TryGetProperty("width", out var wEl) && wEl.ValueKind == JsonValueKind.Number)
+                    stickerWidth = wEl.GetInt32();
+                if (obj.TryGetProperty("height", out var hEl) && hEl.ValueKind == JsonValueKind.Number)
+                    stickerHeight = hEl.GetInt32();
+            }
+        }
+        if (string.IsNullOrEmpty(emoticonUnique) && obj.TryGetProperty("emoticon_unique", out var uqEl) && uqEl.ValueKind == JsonValueKind.String)
+        {
+            var uq = uqEl.GetString();
+            if (!string.IsNullOrWhiteSpace(uq)) emoticonUnique = uq;
+        }
+    }
+
+    private static void TryExtractExtraEmotes(
+        JsonElement extraEl,
+        ref bool isEmoticonMode,
+        ref string? emoticonUnique,
+        ref Dictionary<string, LiveEmoteInfo>? emotes)
+    {
+        if (extraEl.ValueKind == JsonValueKind.Object)
+        {
+            ReadExtraObject(extraEl, ref isEmoticonMode, ref emoticonUnique, ref emotes);
+        }
+        else if (extraEl.ValueKind == JsonValueKind.String)
+        {
+            var raw = extraEl.GetString();
+            if (!string.IsNullOrWhiteSpace(raw) && raw.Length > 2 && raw[0] == '{')
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                        ReadExtraObject(doc.RootElement, ref isEmoticonMode, ref emoticonUnique, ref emotes);
+                }
+                catch { }
+            }
+        }
+    }
+
+    private static void ReadExtraObject(
+        JsonElement obj,
+        ref bool isEmoticonMode,
+        ref string? emoticonUnique,
+        ref Dictionary<string, LiveEmoteInfo>? emotes)
+    {
+        if (obj.TryGetProperty("dm_type", out var dtEl) && dtEl.ValueKind == JsonValueKind.Number && dtEl.GetInt32() == 1)
+            isEmoticonMode = true;
+        if (string.IsNullOrEmpty(emoticonUnique) && obj.TryGetProperty("emoticon_unique", out var uqEl) && uqEl.ValueKind == JsonValueKind.String)
+        {
+            var uq = uqEl.GetString();
+            if (!string.IsNullOrWhiteSpace(uq)) emoticonUnique = uq;
+        }
+        if (obj.TryGetProperty("emots", out var emotsEl) && emotsEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in emotsEl.EnumerateObject())
+            {
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                var val = prop.Value;
+                if (!val.TryGetProperty("url", out var urlEl) || urlEl.ValueKind != JsonValueKind.String) continue;
+                var url = NormalizeHttpsUrl(urlEl.GetString());
+                if (string.IsNullOrEmpty(url)) continue;
+                int w = val.TryGetProperty("width", out var wEl) && wEl.ValueKind == JsonValueKind.Number ? wEl.GetInt32() : 0;
+                int h = val.TryGetProperty("height", out var hEl) && hEl.ValueKind == JsonValueKind.Number ? hEl.GetInt32() : 0;
+                bool bulge = val.TryGetProperty("bulge_display", out var bEl) && bEl.ValueKind == JsonValueKind.Number && bEl.GetInt32() == 1;
+                emotes ??= new Dictionary<string, LiveEmoteInfo>(StringComparer.Ordinal);
+                emotes[prop.Name] = new LiveEmoteInfo(prop.Name, url, w, h, bulge);
+            }
+        }
     }
 
     private static byte[] EncodePacket(int op, short protoVer, byte[] body)

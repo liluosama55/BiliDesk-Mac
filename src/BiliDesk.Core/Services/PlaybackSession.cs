@@ -8,7 +8,7 @@ namespace BiliDesk.Services;
 
 public sealed record PlaybackQuality(int qn,string label);
 public sealed record PlaybackDescriptor(string title, string videoUrl, string? audioUrl, string referer, string userAgent,
-    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.5, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null);
+    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.5, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false);
 public sealed record NavigationItem(int index, string title, bool current, string cover = "", string author = "", string duration = "");
 public sealed record NavigationGroup(string kind, string title, List<NavigationItem> items, bool hasMore = false);
 public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel);
@@ -35,6 +35,8 @@ public sealed class PlaybackSession
     private readonly Func<long,long,long,Task>? report;
     private string? completedSeasonBvid;
     private readonly Func<string,long,int,Task<PlaybackDescriptor>>? qualityResolver;
+    private string? lastCloudReportKey;
+    private long lastCloudReportPos = -10;
 
     public PlaybackSession(Func<string, Task<VideoDetail>> detail, Func<string, long, Task<PlaybackDescriptor>> resolve,
         Func<string, Task<SeasonInfo?>> season, Func<int, Task<FavoritePage>>? favorites = null, string queueTitle = "收藏夹", Func<long,long,long,Task>? report = null, Func<string,long,int,Task<PlaybackDescriptor>>? qualityResolver = null)
@@ -57,6 +59,51 @@ public sealed class PlaybackSession
             folderTitle ?? "收藏夹",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },Resolve);
     }
 
+    public async Task<PlaybackDescriptor> SwitchAudioModeAsync(string bvid, long reportedCid, bool audioOnly, long position)
+    {
+        if (position < 0 || position > 86400) throw new ArgumentException("位置参数无效");
+        await gate.WaitAsync();
+        try
+        {
+            if (current is null || current.Bvid != bvid || cid != reportedCid) throw new InvalidOperationException("播放已切换，请重试");
+            var value = await resolve(bvid, cid);
+            int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
+            if (audioOnly && !string.IsNullOrWhiteSpace(value.audioUrl))
+            {
+                return value with
+                {
+                    title = current.Title,
+                    videoUrl = value.audioUrl!,
+                    audioUrl = null,
+                    progressiveUrl = null,
+                    autoAdvance = inQueue || current.Pages.Count > 1,
+                    navigationLabel = Label,
+                    bvid = bvid,
+                    cid = cid,
+                    resumeSeconds = position,
+                    durationSeconds = duration,
+                    cover = current.Pic,
+                    audioOnly = true,
+                    cacheDirectory = null
+                };
+            }
+            return value with
+            {
+                title = current.Title,
+                autoAdvance = inQueue || current.Pages.Count > 1,
+                navigationLabel = Label,
+                bvid = bvid,
+                cid = cid,
+                resumeSeconds = position,
+                durationSeconds = duration,
+                cover = current.Pic,
+                audioOnly = false,
+                cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null
+            };
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task<PlaybackDescriptor> ChangeQualityAsync(string bvid,long reportedCid,int qn,long position)
     {
         if (qn is not (0 or 16 or 32 or 64 or 74 or 80 or 112 or 116 or 120 or 125 or 126 or 127) || position < 0 || position > 86400) throw new ArgumentException("画质参数无效");
@@ -65,7 +112,7 @@ public sealed class PlaybackSession
             if (current is null || current.Bvid != bvid || cid != reportedCid || qualityResolver is null) throw new InvalidOperationException("播放已切换，请重试");
             var value = await qualityResolver(bvid,cid,QualityPreference.RequestQn(qn));
             int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
-            return value with { title = current.Title,autoAdvance = inQueue,navigationLabel = Label,bvid = bvid,cid = cid,resumeSeconds = position,durationSeconds = duration,cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
+            return value with { title = current.Title,autoAdvance = inQueue,navigationLabel = Label,bvid = bvid,cid = cid,resumeSeconds = position,durationSeconds = duration,cover = current.Pic,audioOnly = false,cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
         } finally { gate.Release(); }
     }
 
@@ -94,13 +141,20 @@ public sealed class PlaybackSession
     public async Task ReportProgressAsync(string bvid,long reportedCid,long position)
     {
         if (position < 0 || position > 86400) throw new ArgumentOutOfRangeException(nameof(position));
-        long aid; await gate.WaitAsync();
+        long aid; bool shouldReportCloud = false; await gate.WaitAsync();
         try {
             if (current is null || current.Bvid != bvid || cid != reportedCid) return;
             int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
             aid = current.Aid; PlaybackProgressStore.Save(bvid,cid,duration > 0 && position >= duration - 3 ? 0 : position);
+            string key = $"{bvid}|{reportedCid}";
+            if (position >= 3 && (lastCloudReportKey != key || Math.Abs(position - lastCloudReportPos) >= 2))
+            {
+                lastCloudReportKey = key;
+                lastCloudReportPos = position;
+                shouldReportCloud = true;
+            }
         } finally { gate.Release(); }
-        if (report is not null) try { await report(aid,reportedCid,position); } catch { /* History synchronization never interrupts playback. */ }
+        if (report is not null && shouldReportCloud) try { await report(aid,reportedCid,position); } catch { /* History synchronization never interrupts playback. */ }
     }
 
     public async Task<NavigationState> StateAsync(bool expandQueue = false)
@@ -181,7 +235,7 @@ public sealed class PlaybackSession
         var title = d.Title + (d.Pages.Count > 1 && p >= 0 ? $" · P{d.Pages[p].Page} {d.Pages[p].DisplayTitle}" : "");
         int duration = d.Pages.FirstOrDefault(page => page.Cid == cid)?.DurationSec ?? d.DurationSec;
         long resume = PlaybackProgressStore.Get(bvid,cid); if (resume < 3 || duration <= 0 || resume >= duration - 3) resume = 0;
-        return descriptor with { title = title, autoAdvance = inQueue || d.Pages.Count > 1, navigationLabel = Label, bvid = bvid, cid = cid, resumeSeconds = resume, durationSeconds = duration, cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
+        return descriptor with { title = title, autoAdvance = inQueue || d.Pages.Count > 1, navigationLabel = Label, bvid = bvid, cid = cid, resumeSeconds = resume, durationSeconds = duration, cover = d.Pic, cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
     }
 
     private async Task FetchPageAsync()
@@ -211,6 +265,7 @@ public sealed class PlaybackBridge : IDisposable
     private readonly PlaybackSession session;
     private readonly Func<string, Task>? openDetails;
     private readonly Func<long, Task>? openSpace;
+    private readonly Func<string, Task>? openDownload;
     private readonly Func<Task<DanmakuPayload>>? danmaku;
     private readonly Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks;
     private readonly Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues;
@@ -226,9 +281,10 @@ public sealed class PlaybackBridge : IDisposable
         Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks = null,
         Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues = null,
         ApiClient? api = null,
-        Func<long, Task>? openSpace = null)
+        Func<long, Task>? openSpace = null,
+        Func<string, Task>? openDownload = null)
     {
-        this.session = session; this.openDetails = openDetails; this.openSpace = openSpace; this.danmaku = danmaku;
+        this.session = session; this.openDetails = openDetails; this.openSpace = openSpace; this.openDownload = openDownload; this.danmaku = danmaku;
         this.subtitleTracks = subtitleTracks; this.subtitleCues = subtitleCues; this.api = api;
         for (int attempt = 0; ; attempt++)
         {
@@ -314,7 +370,67 @@ public sealed class PlaybackBridge : IDisposable
             }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/sponsor") {
                 var state = await session.StateAsync(); var segments = await SponsorBlockService.Instance.GetSegmentsAsync(state.currentBvid,state.currentCid,stop.Token);
-                result = segments.Select(s => new { start = s.StartSec, end = s.EndSec, category = s.Category }).ToArray();
+                result = segments.Select(s => new { start = s.StartSec, end = s.EndSec, category = s.Category, label = SponsorCategories.LabelOf(s.Category), color = SponsorCategories.ColorOf(s.Category), uuid = s.Uuid }).ToArray();
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/volume") {
+                if (r.ContentLength64 < 0 || r.ContentLength64 > 512) throw new ArgumentException("音量请求长度错误");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                var bytes = new byte[(int)r.ContentLength64]; await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var body = JsonDocument.Parse(bytes);
+                int vol = Math.Clamp(body.RootElement.GetProperty("volume").GetInt32(), 0, 100);
+                SettingsStore.Instance.PlayerVolume = vol;
+                SettingsStore.Instance.SaveDebounced();
+                result = new { ok = true, volume = vol };
+            }
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/danmaku-settings") {
+                var s = SettingsStore.Instance;
+                result = new {
+                    enabled = s.DanmakuEnabled,
+                    areaPercent = Math.Clamp(s.DanmakuAreaPercent, 25, 100),
+                    opacityPercent = Math.Clamp(s.DanmakuOpacityPercent, 20, 100),
+                    fontScalePercent = Math.Clamp(s.DanmakuFontScalePercent, 50, 300),
+                    speedLevel = Math.Clamp(s.DanmakuSpeedLevel, 0, 4),
+                    colorful = s.DanmakuColorful,
+                    smartFilter = s.DanmakuSmartFilter,
+                    filterScroll = s.DanmakuFilterScroll,
+                    filterFixed = s.DanmakuFilterFixed,
+                    filterColorful = s.DanmakuFilterColorful
+                };
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/danmaku-settings") {
+                if (r.ContentLength64 < 0 || r.ContentLength64 > 2048) throw new ArgumentException("弹幕设置请求长度错误");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                var bytes = new byte[(int)r.ContentLength64]; await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var body = JsonDocument.Parse(bytes); var root = body.RootElement;
+                var s = SettingsStore.Instance;
+                if (root.TryGetProperty("enabled", out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuEnabled = el.GetBoolean();
+                if (root.TryGetProperty("areaPercent", out var ap) && ap.TryGetInt32(out var apv)) s.DanmakuAreaPercent = Math.Clamp(apv, 25, 100);
+                if (root.TryGetProperty("opacityPercent", out var op) && op.TryGetInt32(out var opv)) s.DanmakuOpacityPercent = Math.Clamp(opv, 20, 100);
+                if (root.TryGetProperty("fontScalePercent", out var fs) && fs.TryGetInt32(out var fsv)) s.DanmakuFontScalePercent = Math.Clamp(fsv, 50, 300);
+                if (root.TryGetProperty("speedLevel", out var sp) && sp.TryGetInt32(out var spv)) s.DanmakuSpeedLevel = Math.Clamp(spv, 0, 4);
+                if (root.TryGetProperty("colorful", out var cl) && cl.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuColorful = cl.GetBoolean();
+                if (root.TryGetProperty("smartFilter", out var sf) && sf.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuSmartFilter = sf.GetBoolean();
+                if (root.TryGetProperty("filterScroll", out var sc) && sc.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuFilterScroll = sc.GetBoolean();
+                if (root.TryGetProperty("filterFixed", out var fx) && fx.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuFilterFixed = fx.GetBoolean();
+                if (root.TryGetProperty("filterColorful", out var fc) && fc.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuFilterColorful = fc.GetBoolean();
+                s.SaveDebounced();
+                s.NotifyDanmakuChanged();
+                result = new {
+                    ok = true,
+                    options = new DanmakuOptions(s.DanmakuAreaPercent, s.DanmakuOpacityPercent, s.DanmakuFontScalePercent, s.DanmakuSpeedLevel, s.DanmakuColorful)
+                };
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/audio-mode") {
+                if (r.ContentLength64 < 0 || r.ContentLength64 > 2048) throw new ArgumentException("音频模式请求长度错误");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                var bytes = new byte[(int)r.ContentLength64]; await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var body = JsonDocument.Parse(bytes); var root = body.RootElement;
+                var switched = await session.SwitchAudioModeAsync(
+                    root.GetProperty("bvid").GetString() ?? "",
+                    root.GetProperty("cid").GetInt64(),
+                    root.GetProperty("audioOnly").GetBoolean(),
+                    root.GetProperty("position").GetInt64());
+                result = switched.audioOnly ? switched with { bridgeUrl = Url, bridgeToken = token } : Attach(switched);
             }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/chapters") {
                 if (api is null) result = Array.Empty<object>();
@@ -381,14 +497,17 @@ public sealed class PlaybackBridge : IDisposable
                 var d = v.data;
                 bool hasLogin = SessionManager.Instance.HasLogin;
                 bool liked = false, inLater = false, followed = false, favorited = false;
+                int userCoins = 0;
                 var relatedTask = api.GetRelatedAsync(d.Bvid);
                 if (hasLogin) {
                     var lt = api.HasLikedAsync(d.Aid);
+                    var ct = api.GetCoinCountAsync(d.Aid);
                     var wt = api.IsInWatchLaterAsync(d.Aid);
                     var ft = api.GetRelationAsync(d.OwnerMid);
                     var favt = api.GetVideoFavFoldersAsync(d.Aid);
-                    await Task.WhenAll(lt, wt, ft, favt);
+                    await Task.WhenAll(lt, ct, wt, ft, favt);
                     if (lt.Result.ok) liked = lt.Result.value;
+                    if (ct.Result.ok) userCoins = ct.Result.coins;
                     if (wt.Result.ok) inLater = wt.Result.value;
                     if (ft.Result.ok) followed = ft.Result.value;
                     if (favt.Result.ok && favt.Result.folders is not null) favorited = favt.Result.folders.Any(f => f.HasVideo);
@@ -396,12 +515,12 @@ public sealed class PlaybackBridge : IDisposable
                 var rel = await relatedTask;
                 var relatedList = (rel.ok ? rel.items : null) ?? new List<VideoItem>();
                 result = new {
-                    bvid = d.Bvid, aid = d.Aid, title = d.Title, desc = d.Desc,
+                    bvid = d.Bvid, aid = d.Aid, title = d.Title, desc = d.Desc, cover = d.Pic,
                     owner = d.Owner, ownerMid = d.OwnerMid, ownerFace = d.OwnerFace,
                     viewCount = d.ViewCount, likeCount = d.LikeCount, coinCount = d.CoinCount,
                     favoriteCount = d.FavoriteCount, danmakuCount = d.DanmakuCount, pubdate = d.Pubdate,
-                    hasLogin, liked, inWatchLater = inLater, followed, favorited,
-                    related = relatedList.Take(16).Select(x => new {
+                    hasLogin, liked, isCoined = userCoins > 0, userCoins, inWatchLater = inLater, followed, favorited,
+                    related = relatedList.Take(40).Select(x => new {
                         bvid = x.Bvid, title = x.Title, author = x.Author, cover = x.Cover,
                         duration = x.Duration, viewCountText = x.ViewCountText
                     }).ToArray()
@@ -427,13 +546,17 @@ public sealed class PlaybackBridge : IDisposable
                 var c = await api.GetCommentsAsync(v.data.Aid, 20, mode, pn);
                 if (!c.ok) throw new InvalidOperationException(c.err ?? "读取评论失败");
                 static object MapComment(CommentItem x) => new {
-                    rpid = x.Rpid, userName = x.UserName, userFace = x.UserFace, levelText = x.LevelText,
+                    rpid = x.Rpid, mid = x.Mid, parentRpid = x.ParentRpid, userName = x.UserName, userFace = x.UserFace, levelText = x.LevelText,
                     isUp = x.IsUp, isPinned = x.IsPinned, canDelete = x.CanDelete, rcTime = x.RcTime, location = x.Location,
-                    content = x.Content, likeCount = x.LikeCount, isLiked = x.IsLiked, replyCount = x.ReplyCount,
+                    content = x.Content, likeCount = x.LikeCount, isLiked = x.IsLiked, isDisliked = x.IsDisliked, replyCount = x.ReplyCount,
+                    emotes = x.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
+                    pictures = x.Pictures.ToArray(),
                     replies = x.Replies.Select(sub => new {
-                        rpid = sub.Rpid, userName = sub.UserName, userFace = sub.UserFace, levelText = sub.LevelText,
+                        rpid = sub.Rpid, mid = sub.Mid, parentRpid = sub.ParentRpid, userName = sub.UserName, userFace = sub.UserFace, levelText = sub.LevelText,
                         isUp = sub.IsUp, isPinned = false, canDelete = sub.CanDelete, rcTime = sub.RcTime, location = sub.Location,
-                        content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, replyCount = 0
+                        content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, isDisliked = sub.IsDisliked, replyCount = 0,
+                        emotes = sub.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
+                        pictures = sub.Pictures.ToArray()
                     }).ToArray()
                 };
                 result = new { aid = v.data.Aid, total = c.total, hasLogin = SessionManager.Instance.HasLogin, items = c.items.Select(MapComment).ToArray() };
@@ -449,9 +572,11 @@ public sealed class PlaybackBridge : IDisposable
                 if (!rr.ok) throw new InvalidOperationException(rr.err ?? "读取回复失败");
                 result = new {
                     items = rr.items.Select(sub => new {
-                        rpid = sub.Rpid, userName = sub.UserName, userFace = sub.UserFace, levelText = sub.LevelText,
+                        rpid = sub.Rpid, mid = sub.Mid, parentRpid = sub.ParentRpid, userName = sub.UserName, userFace = sub.UserFace, levelText = sub.LevelText,
                         isUp = sub.IsUp, isPinned = false, canDelete = sub.CanDelete, rcTime = sub.RcTime, location = sub.Location,
-                        content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, replyCount = 0
+                        content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, isDisliked = sub.IsDisliked, replyCount = 0,
+                        emotes = sub.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
+                        pictures = sub.Pictures.ToArray()
                     }).ToArray()
                 };
             }
@@ -473,11 +598,31 @@ public sealed class PlaybackBridge : IDisposable
                     var res = await api.LikeVideoAsync(d.Bvid, val);
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "点赞失败");
                     result = new { ok = true, liked = val };
+                } else if (action == "triple") {
+                    var likeTask = api.LikeVideoAsync(d.Bvid, true);
+                    var coinTask = api.CoinVideoAsync(d.Aid, 2, d.Bvid);
+                    var favFoldersTask = api.GetVideoFavFoldersAsync(d.Aid);
+                    await Task.WhenAll(likeTask, coinTask, favFoldersTask);
+                    bool favOk = false;
+                    if (favFoldersTask.Result.ok && favFoldersTask.Result.folders is { Count: > 0 } folders)
+                    {
+                        var defaultFolder = folders[0];
+                        if (defaultFolder.HasVideo) favOk = true;
+                        else
+                        {
+                            var favRes = await api.DealFavoriteAsync(d.Aid, new[] { defaultFolder.Id }, Array.Empty<long>());
+                            favOk = favRes.ok;
+                        }
+                    }
+                    bool likeOk = likeTask.Result.ok;
+                    bool coinOk = coinTask.Result.ok;
+                    result = new { ok = true, liked = likeOk, coined = coinOk, favorited = favOk };
                 } else if (action == "coin") {
                     int num = root.GetProperty("count").GetInt32();
-                    var res = await api.CoinVideoAsync(d.Aid, Math.Clamp(num, 1, 2), d.Bvid);
+                    bool alsoLike = root.TryGetProperty("alsoLike", out var al) && al.ValueKind == JsonValueKind.True;
+                    var res = await api.CoinVideoAsync(d.Aid, Math.Clamp(num, 1, 2), d.Bvid, alsoLike);
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "投币失败");
-                    result = new { ok = true, count = num };
+                    result = new { ok = true, count = num, alsoLike };
                 } else if (action == "watchlater") {
                     bool val = root.GetProperty("value").GetBoolean();
                     var res = val ? await api.AddWatchLaterAsync(d.Aid) : await api.RemoveWatchLaterAsync(d.Aid);
@@ -498,19 +643,61 @@ public sealed class PlaybackBridge : IDisposable
                     }
                     var res = await api.DealFavoriteAsync(d.Aid, val ? new[] { folderId } : Array.Empty<long>(), val ? Array.Empty<long>() : new[] { folderId });
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "收藏操作失败");
-                    result = new { ok = true, favorited = val };
+                    var after = await api.GetVideoFavFoldersAsync(d.Aid);
+                    bool anyFav = after.ok && after.folders is not null ? after.folders.Any(f => f.HasVideo) : val;
+                    result = new { ok = true, favorited = anyFav };
+                } else if (action == "favorite_batch") {
+                    long[] ReadIds(string prop) => root.TryGetProperty(prop, out var arr) && arr.ValueKind == JsonValueKind.Array
+                        ? arr.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetInt64()).ToArray()
+                        : Array.Empty<long>();
+                    var addIds = ReadIds("addIds");
+                    var delIds = ReadIds("delIds");
+                    if (addIds.Length > 0 || delIds.Length > 0) {
+                        var res = await api.DealFavoriteAsync(d.Aid, addIds, delIds);
+                        if (!res.ok) throw new InvalidOperationException(res.err ?? "收藏操作失败");
+                    }
+                    var after = await api.GetVideoFavFoldersAsync(d.Aid);
+                    bool anyFav = after.ok && after.folders is not null && after.folders.Any(f => f.HasVideo);
+                    result = new { ok = true, favorited = anyFav };
                 } else if (action == "comment_like") {
                     long rpid = root.GetProperty("rpid").GetInt64();
                     bool val = root.GetProperty("value").GetBoolean();
                     var res = await api.CommentLikeAsync(d.Aid, rpid, val);
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "评论点赞失败");
                     result = new { ok = true, isLiked = val };
+                } else if (action == "comment_dislike") {
+                    long rpid = root.GetProperty("rpid").GetInt64();
+                    bool val = root.GetProperty("value").GetBoolean();
+                    var res = await api.CommentDislikeAsync(d.Aid, rpid, val);
+                    if (!res.ok) throw new InvalidOperationException(res.err ?? "评论点踩失败");
+                    result = new { ok = true, isDisliked = val };
+                } else if (action == "download") {
+                    if (openDownload is null) throw new InvalidOperationException("未接入下载窗口回调");
+                    await openDownload(d.Bvid);
+                    result = new { ok = true, bvid = d.Bvid };
                 } else if (action == "post_comment") {
-                    string text = (root.GetProperty("content").GetString() ?? "").Trim();
-                    if (string.IsNullOrEmpty(text)) throw new ArgumentException("评论内容不能为空");
+                    string text = root.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String
+                        ? (cEl.GetString() ?? "").Trim() : "";
                     long rootRpid = root.TryGetProperty("root", out var rr) ? rr.GetInt64() : 0;
                     long parentRpid = root.TryGetProperty("parent", out var pr) ? pr.GetInt64() : 0;
-                    var res = await api.PostCommentAsync(d.Aid, text, rootRpid, parentRpid);
+                    List<ApiClient.UploadedCommentImage>? pics = null;
+                    if (root.TryGetProperty("pictures", out var picArr) && picArr.ValueKind == JsonValueKind.Array)
+                    {
+                        pics = new List<ApiClient.UploadedCommentImage>();
+                        foreach (var item in picArr.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.Object) continue;
+                            var src = item.TryGetProperty("img_src", out var sEl) && sEl.ValueKind == JsonValueKind.String ? sEl.GetString() ?? "" : "";
+                            if (string.IsNullOrWhiteSpace(src)) continue;
+                            int w = item.TryGetProperty("img_width", out var wEl) && wEl.ValueKind == JsonValueKind.Number ? wEl.GetInt32() : 0;
+                            int h = item.TryGetProperty("img_height", out var hEl) && hEl.ValueKind == JsonValueKind.Number ? hEl.GetInt32() : 0;
+                            double sz = item.TryGetProperty("img_size", out var szEl) && szEl.ValueKind == JsonValueKind.Number ? szEl.GetDouble() : 0;
+                            pics.Add(new ApiClient.UploadedCommentImage(src, w, h, sz));
+                        }
+                    }
+                    if (string.IsNullOrEmpty(text) && (pics is null || pics.Count == 0))
+                        throw new ArgumentException("评论内容不能为空");
+                    var res = await api.PostCommentAsync(d.Aid, text, rootRpid, parentRpid, pics);
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "发送评论失败");
                     result = new { ok = true };
                 } else if (action == "comment_delete") {
@@ -519,6 +706,35 @@ public sealed class PlaybackBridge : IDisposable
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "删除评论失败");
                     result = new { ok = true, rpid };
                 } else throw new ArgumentException("未知互动操作");
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/upload-comment-image") {
+                if (api is null) throw new InvalidOperationException("未接入上传接口");
+                if (!SessionManager.Instance.HasLogin) throw new InvalidOperationException("请先在主程序扫码登录");
+                const long maxBytes = 20 * 1024 * 1024;
+                if (r.ContentLength64 > maxBytes) throw new ArgumentException("单张图片不能超过 20 MB");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                using var ms = new MemoryStream();
+                var buffer = new byte[65536];
+                int count;
+                while ((count = await r.InputStream.ReadAsync(buffer, timeout.Token)) > 0)
+                {
+                    if (ms.Length + count > maxBytes) throw new ArgumentException("单张图片不能超过 20 MB");
+                    await ms.WriteAsync(buffer.AsMemory(0, count), timeout.Token);
+                }
+                var rawName = r.Headers["X-File-Name"];
+                var fileName = string.IsNullOrWhiteSpace(rawName) ? "image.jpg" : Uri.UnescapeDataString(rawName);
+                var mime = string.IsNullOrWhiteSpace(r.ContentType) ? "image/jpeg" : r.ContentType;
+                var up = await api.UploadCommentImageAsync(ms.ToArray(), fileName, mime);
+                if (!up.ok || up.image is null) throw new InvalidOperationException(up.err ?? "上传图片失败");
+                result = new
+                {
+                    ok = true,
+                    img_src = up.image.Url,
+                    img_width = up.image.Width,
+                    img_height = up.image.Height,
+                    img_size = up.image.SizeKb
+                };
             }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/play-bvid") {
                 if (r.ContentLength64 > 2048) throw new ArgumentException("请求长度错误");

@@ -9,7 +9,7 @@ public sealed record MacUpdateResult(bool Available,string Version,string Messag
 /// <summary>Anonymous release checks only. Never downloads or launches an installer.</summary>
 public sealed class MacUpdateService
 {
-    public const string CurrentVersion = "1.0.0";
+    public const string CurrentVersion = "1.1.0";
     private readonly HttpClient client;
     public MacUpdateService(HttpClient client) { this.client = client; }
     public async Task<MacUpdateResult> CheckAsync(string repository,string channel,CancellationToken cancellation = default)

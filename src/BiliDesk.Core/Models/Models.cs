@@ -770,6 +770,9 @@ public class CommentItem : System.ComponentModel.INotifyPropertyChanged
     /// </summary>
     public Dictionary<string, CommentEmote> Emotes { get; } = new();
 
+    /// <summary>评论附带的图片列表（来自 content.pictures[].img_src）</summary>
+    public List<string> Pictures { get; } = new();
+
     /// <summary>
     /// IP 属地。来自接口的 `reply_control.location`, 是**已经带前缀的展示串**
     /// (形如 "IP属地：上海"), 所以直接显示、不再自己拼前缀。
@@ -1353,6 +1356,10 @@ public class AppSettings
     public int UiScalePercent { get; set; } = 100;
     public bool MacReduceMotion { get; set; }
     public List<string> HiddenSidebarSections { get; set; } = new();
+    /// <summary>保留兼容旧版配置文件字段</summary>
+    public bool MacCompactCapsuleNav { get; set; } = true;
+    /// <summary>左侧悬浮胶囊栏独立缩放比例（75–140%）</summary>
+    public int MacCapsuleScalePercent { get; set; } = 100;
 
     /// <summary>
     /// 自定义**下载/缓存位置**(空串 = 用默认的系统「下载」文件夹)——
@@ -1466,7 +1473,7 @@ public class AppSettings
     public bool MacReportCloudHistory { get; set; } = true;
     public bool MacShortVideoCache { get; set; } = true;
     public string MacUpdateChannel { get; set; } = "stable";
-    public string MacUpdateRepository { get; set; } = "ABING1111/BiliDesk";
+    public string MacUpdateRepository { get; set; } = "liluosama55/BiliDesk-Mac";
 
     /// <summary>
     /// 启动后自动检查更新(默认 true)。

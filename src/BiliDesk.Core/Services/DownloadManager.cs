@@ -6,7 +6,7 @@ namespace BiliDesk.Services;
 
 public sealed record DownloadEntry(string Id, string Bvid, long Cid, string Title, int Quality, string Root,
     string State = "等待", long Received = 0, long Total = 0, bool HasAudio = false,
-    bool ExactQuality = false, int ActualQuality = 0, string? Error = null);
+    bool ExactQuality = false, int ActualQuality = 0, string? Error = null, string? ExportPath = null);
 
 /// <summary>Private metadata contains IDs and local paths only, never signed URLs or cookies.</summary>
 public sealed class DownloadManager
@@ -74,6 +74,13 @@ public sealed class DownloadManager
         lock (gate) { entries.RemoveAll(x => x.Id == id); Save(); } Changed?.Invoke();
     }
     public string Folder(DownloadEntry entry) => Path.Combine(entry.Root,entry.Id);
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(name.Select(c => invalid.Contains(c) || c == '/' || c == ':' ? '_' : c).ToArray()).Trim();
+        if (cleaned.Length > 100) cleaned = cleaned[..100].TrimEnd();
+        return string.IsNullOrWhiteSpace(cleaned) ? "BiliDesk_Video" : cleaned;
+    }
     public PlaybackDescriptor Offline(DownloadEntry entry)
     {
         string dir = Folder(entry), video = Path.Combine(dir,"video.mp4"), audio = Path.Combine(dir,"audio.m4a");
@@ -98,9 +105,39 @@ public sealed class DownloadManager
             Update(entry.Id,x => x with { HasAudio = audio, ActualQuality = media.qualityQn, State = "下载视频" },true);
             await Transfer(media.videoUrl,Path.Combine(dir,"video.mp4"),media,entry.Id,"下载视频",cancel.Token);
             if (audio) await Transfer(media.audioUrl!,Path.Combine(dir,"audio.m4a"),media,entry.Id,"下载音频",cancel.Token);
+            string? exported = null;
+            try
+            {
+                string safeName = SanitizeFileName($"{entry.Title}_{entry.Bvid}");
+                string exportTarget = Path.Combine(AppPaths.DownloadDir, safeName + ".mp4");
+                if (File.Exists(exportTarget))
+                    exportTarget = Path.Combine(AppPaths.DownloadDir, $"{safeName}_{entry.Id[..6]}.mp4");
+                string videoFile = Path.Combine(dir, "video.mp4");
+                string audioFile = Path.Combine(dir, "audio.m4a");
+                if (audio)
+                {
+                    Update(entry.Id, x => x with { State = "合流导出" });
+                    string tmp = exportTarget + ".part";
+                    if (BiliDesk.Helpers.DashRemuxer.TryMerge(videoFile, audioFile, tmp, out _) && File.Exists(tmp))
+                    {
+                        File.Move(tmp, exportTarget, overwrite: true);
+                        exported = exportTarget;
+                    }
+                    else if (File.Exists(tmp))
+                    {
+                        try { File.Delete(tmp); } catch { }
+                    }
+                }
+                else if (File.Exists(videoFile))
+                {
+                    File.Copy(videoFile, exportTarget, overwrite: true);
+                    exported = exportTarget;
+                }
+            }
+            catch { /* Best-effort single-file export; raw tracks remain playable in BiliDeskPlayer. */ }
             long size = new FileInfo(Path.Combine(dir,"video.mp4")).Length +
                 (audio ? new FileInfo(Path.Combine(dir,"audio.m4a")).Length : 0);
-            Update(entry.Id,x => x with { State = "已完成", Received = size, Total = size },true);
+            Update(entry.Id,x => x with { State = "已完成", Received = size, Total = size, ExportPath = exported },true);
         } catch (OperationCanceledException) { Update(entry.Id,x => x with { State = "已取消" },true); }
         catch (DownloadUnavailableException ex) { Update(entry.Id,x => x with { State = "画质不可用", Error = ex.Message },true); }
         catch (Exception ex) { CoreDiagnostics.ReportError(new InvalidOperationException("下载任务失败：" + ex.GetType().Name)); Update(entry.Id,x => x with { State = "失败，可重试" },true); }

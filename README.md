@@ -2,9 +2,9 @@
 
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 
-**v1.0.0 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.1.0 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.0.0-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.0-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -15,6 +15,14 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.1.0 更新亮点
+
+- **原作者风格全新主界面排版**：采用与上游一致的 96px 左侧导航栏（窗口缩窄自动折叠为 68px 图标栏）、左上角 BrandLogo 一键弹出 30 分区彩色 SVG 浮层、顶部居中可展开搜索卡片（范围切换 + 热搜榜 + 搜索历史）、下划线首页标签栏及右下角悬浮工具条（含深浅色圆形扩散过渡动画、消息、屏蔽规则）。
+- **直播实时弹幕右滑抽屉 + 表情与表情包**：直播播放右侧新增拉手与底栏「实时弹幕」按钮，点击向左平滑滑出实时弹幕栏，展示主播头像/分区/开播时长/观看人数、粉丝牌彩色胶囊、SC 醒目卡片与智能吸底；完整解析并渲染直播内嵌小表情与大表情包（支持动图），内置房间表情/表情包选择器直接插入或发送。
+- **视频评论发图功能**：播放器评论侧栏与视频详情弹窗均支持多选添加最多 9 张图片（PNG / JPG / GIF / WebP / HEIC 自动转码），自动上传至 B 站 BFS 并附带发送，支持发送前缩略图预览与单张移除。
+- **上游核心能力全面同步**：新增内存缓存、全局 Toast 与 Spinner、卡片墙与番剧卡片、关键词/UP 主屏蔽服务、动态页增量加载与筛选、内置设置页、纯音频「听视频」模式、弹幕实时调节浮层、SponsorBlock 空降跳过与标准 MP4 导出。
+- **原生播放器细节打磨**：统一修复所有自定义胶囊按钮、标签页与输入框的水平/垂直几何居中对齐问题。
 
 ## v1.0.0 正式版亮点
 
@@ -27,7 +35,7 @@
 ## 安装与开始使用
 
 1. 退出旧版主窗口和独立播放器。
-2. 从源码构建或打开 `BiliDesk-Mac-1.0.0-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
+2. 从源码构建或打开 `BiliDesk-Mac-1.1.0-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
 3. 在访达启动应用。首次启动遇到开发者提示，可在“系统设置 → 隐私与安全性”选择“仍要打开”，保持系统整体防护开启。
 4. 首页浏览热门，输入关键词、BV 号、视频链接或 B 站短链搜索。搜索类型支持视频、直播、番剧与观看历史。
 5. 左下角扫码登录，或选择“官方网页登录 / 补全会话”；网页密码和验证码由 B 站官方页面处理。

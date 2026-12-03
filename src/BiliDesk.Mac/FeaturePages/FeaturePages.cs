@@ -2,31 +2,95 @@ using System.Diagnostics;
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
-using Avalonia.Media.Imaging;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
 namespace BiliDesk.Mac;
 
-/// <summary>Real API-backed secondary pages; account mutations are explicit user actions.</summary>
-public sealed class FeaturePages
+/// <summary>Real API-backed secondary pages rebuilt with CardWall, CoverLoader, LoadingRing, and inline views.</summary>
+public sealed partial class FeaturePages
 {
     public static readonly string[] Sections = { "排行榜", "直播", "分区", "动态", "关注", "消息", "我的", "番剧" };
     private readonly ApiClient api;
     private readonly Func<VideoItem, Task> play;
     private readonly Action<string> report;
     private readonly Action<string>? details;
+    private readonly Action<string, Control>? openEmbedded;
+    private readonly Func<string, long?, string?, Task>? navigateSection;
+    private readonly Action<string>? downloadVideo;
+    private readonly Func<string, string, Task>? saveCover;
+    private readonly Func<Task>? openAccount;
     private readonly Dictionary<long, string> latestDynamicByUp = new();
-    private static readonly HttpClient CoverHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private static readonly SemaphoreSlim CoverSlots = new(6);
 
-    public FeaturePages(ApiClient api, Func<VideoItem, Task> play, Action<string> report, Action<string>? details = null)
+    public FeaturePages(
+        ApiClient api,
+        Func<VideoItem, Task> play,
+        Action<string> report,
+        Action<string>? details = null,
+        Action<string, Control>? openEmbedded = null,
+        Func<string, long?, string?, Task>? navigateSection = null,
+        Action<string>? downloadVideo = null,
+        Func<string, string, Task>? saveCover = null,
+        Func<Task>? openAccount = null)
     {
-        this.api = api; this.play = play; this.report = report; this.details = details;
+        this.api = api;
+        this.play = play;
+        this.report = report;
+        this.details = details;
+        this.openEmbedded = openEmbedded;
+        this.navigateSection = navigateSection;
+        this.downloadVideo = downloadVideo;
+        this.saveCover = saveCover;
+        this.openAccount = openAccount;
     }
+
+    private static Window? MainOwner =>
+        (Application.Current?.ApplicationLifetime as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)?.MainWindow;
+
+    private VideoCardActions MakeCardActions((string Label, Func<VideoItem, Task> Handler)? extra = null) => new(
+        Play: play,
+        OpenDetails: details,
+        OpenUpSpace: OpenUpFromItemAsync,
+        AddWatchLater: AddToWatchLaterAsync,
+        DownloadVideo: downloadVideo,
+        SaveCover: saveCover,
+        ExtraMenu: extra);
+
+    private async Task OpenUpFromItemAsync(VideoItem item)
+    {
+        long mid = item.OwnerMid;
+        if (mid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid))
+        {
+            var r = await api.GetVideoAsync(item.Bvid);
+            if (r.ok && r.data is not null) mid = r.data.OwnerMid;
+        }
+        if (mid > 0) await ShowSpaceDialog(mid);
+    }
+
+    private async Task AddToWatchLaterAsync(VideoItem item)
+    {
+        if (!SessionManager.Instance.HasLogin) { report("请先扫码登录"); return; }
+        long aid = item.Aid;
+        if (aid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid))
+        {
+            var d = await api.GetVideoAsync(item.Bvid);
+            if (!d.ok || d.data is null) { report(d.err ?? "读取稿件失败"); return; }
+            aid = d.data.Aid;
+        }
+        var r = await api.AddWatchLaterAsync(aid);
+        report(r.ok ? "已加入稍后再看" : (r.err ?? "加入稍后再看失败"));
+    }
+
+    private static string FormatCount(long count) => count switch
+    {
+        >= 100_000_000 => (count / 100_000_000.0).ToString("0.0", CultureInfo.InvariantCulture) + "亿",
+        >= 10_000 => (count / 10_000.0).ToString("0.0", CultureInfo.InvariantCulture) + "万",
+        _ => count.ToString(CultureInfo.InvariantCulture)
+    };
 
     private static TextBlock Text(string value, double size = 14, bool bold = false)
     {
@@ -74,7 +138,7 @@ public sealed class FeaturePages
     private static async Task ErrorDialog(Control owner, string message)
     {
         if (TopLevel.GetTopLevel(owner) is not Window window) return;
-        var dialog = new Window { Title = "操作结果", Width = 450, Height = 200, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Title = "操作提示", Width = 440, Height = 190, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var body = new StackPanel { Margin = new Thickness(20), Spacing = 16 }; body.Children.Add(Text(message));
         var close = new Button { Content = "关闭" }; close.Click += (_, _) => dialog.Close(); body.Children.Add(close);
         dialog.Content = MacTheme.WrapDialog(dialog, new ScrollViewer { Content = body });
@@ -84,7 +148,7 @@ public sealed class FeaturePages
     private sealed class PageScope
     {
         public readonly StackPanel Body = new() { Spacing = 12, Margin = new Thickness(0, 0, 10, 20) };
-        public readonly List<Bitmap> Bitmaps = new();
+        public readonly List<Avalonia.Media.Imaging.Bitmap> Bitmaps = new();
         public CancellationTokenSource Cancel = new();
         public bool Active = true;
 
@@ -94,7 +158,6 @@ public sealed class FeaturePages
             {
                 Active = false;
                 Cancel.Cancel();
-                DisposeBitmaps();
             };
         }
 
@@ -103,66 +166,27 @@ public sealed class FeaturePages
             Cancel.Cancel();
             Cancel.Dispose();
             Cancel = new CancellationTokenSource();
-            DisposeBitmaps();
-        }
-
-        private void DisposeBitmaps()
-        {
-            foreach (var bmp in Bitmaps) bmp.Dispose();
-            Bitmaps.Clear();
         }
     }
 
-    private static async Task LoadCoverAsync(string? url, Image target, PageScope? scope, int decodeWidth = 420)
+    private static Task LoadCoverAsync(string? url, Image target, PageScope? scope, int decodeWidth = 420)
+        => CoverLoader.LoadAsync(url, target, decodeWidth, scope?.Cancel.Token ?? CancellationToken.None);
+
+    private Control LoginRequired() => CardBorder(new StackPanel
     {
-        if (string.IsNullOrWhiteSpace(url)) return;
-        var token = scope?.Cancel.Token ?? CancellationToken.None;
-        bool entered = false;
-        try
+        Spacing = 8,
+        Children =
         {
-            if (url.StartsWith("//")) url = "https:" + url;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http")) return;
-            await CoverSlots.WaitAsync(token);
-            entered = true;
-            var bitmap = await Task.Run(async () =>
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-                req.Headers.Referrer = new Uri("https://www.bilibili.com/");
-                using var resp = await CoverHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-                if (resp.Content.Headers.ContentLength > 8_000_000) return null;
-                using var input = await resp.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                using var data = new MemoryStream();
-                var buffer = new byte[16384];
-                int count;
-                while ((count = await input.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
-                {
-                    if (data.Length + count > 8_000_000) return null;
-                    await data.WriteAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
-                }
-                token.ThrowIfCancellationRequested();
-                data.Position = 0;
-                return Bitmap.DecodeToWidth(data, decodeWidth);
-            }, token);
-            if (bitmap is null) return;
-            if (token.IsCancellationRequested || (scope is not null && !scope.Active))
-            {
-                bitmap.Dispose();
-                return;
-            }
-            scope?.Bitmaps.Add(bitmap);
-            target.Source = bitmap;
+            Text("需要登录账号", 18, true),
+            Text("请先点击左侧头像扫码登录或网页登录，再刷新此页面。", 13.5)
         }
-        catch { /* Failed cover never blocks browsing. */ }
-        finally { if (entered) CoverSlots.Release(); }
-    }
-
-    private Control LoginRequired() => Text("请先点击左下角扫码登录，再刷新这个页面。", 17);
+    }, new Thickness(22));
 
     public Control Create(string section) => section switch
     {
-        "排行榜" => VideoPages(async pn => { var r = await api.GetRankingAsync(); return (r.ok, r.err, r.items, false); }),
-        "直播" => VideoPages(async pn => {
+        "排行榜" => VideoWallPage(async pn => { var r = await api.GetRankingAsync(); return (r.ok, r.err, r.items, false); }, enableFilter: true),
+        "直播" => VideoWallPage(async pn =>
+        {
             var r = await api.GetLiveListAsync(pn);
             var list = r.items ?? new List<VideoItem>();
             if (pn == 1 && SessionManager.Instance.HasLogin)
@@ -178,7 +202,7 @@ public sealed class FeaturePages
                 }
             }
             return (r.ok, r.err, list, list.Count > 0);
-        }),
+        }, enableFilter: true),
         "分区" => Regions(),
         "动态" => SessionManager.Instance.HasLogin ? Dynamics() : LoginRequired(),
         "关注" => SessionManager.Instance.HasLogin ? Followings() : LoginRequired(),
@@ -190,298 +214,1033 @@ public sealed class FeaturePages
 
     private static long MyMid => long.TryParse(SessionManager.Instance.Current.DedeUserID, out var mid) ? mid : 0;
 
-    private Control VideoRow(VideoItem item, PageScope? scope)
+    /// <summary>Unified responsive CardWall page with infinite scroll, LoadingRing, and FilterService.</summary>
+    private Control VideoWallPage(Func<int, Task<(bool ok, string? err, List<VideoItem>? items, bool more)>> load, bool enableFilter = false)
     {
-        var image = new Image { Stretch = Stretch.UniformToFill, Width = 208, Height = 117 };
-        RenderOptions.SetBitmapInterpolationMode(image, BitmapInterpolationMode.MediumQuality);
-        var coverGrid = new Grid { Width = 208, Height = 117, ClipToBounds = true };
-        coverGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
-        coverGrid.Children.Add(image);
+        var scope = new PageScope();
+        var wall = new CardWallPanel { MinCardWidth = 228, ColumnGap = 16, RowGap = 18 };
+        var spinner = new LoadingRing(30) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 24) };
+        var statusLine = Text("", 12.5);
+        statusLine.HorizontalAlignment = HorizontalAlignment.Center;
+        var loadMoreBtn = new Button { Content = "加载更多", HorizontalAlignment = HorizontalAlignment.Center, IsVisible = false };
+        var loadedItems = new List<VideoItem>();
+        var dedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int page = 0;
+        bool busy = false;
+        bool hasMore = true;
+        var cardActions = MakeCardActions();
 
-        string badgeText = item.IsLive ? "直播中" : item.Duration;
-        if (!string.IsNullOrWhiteSpace(badgeText))
+        void ApplyFilterToWall()
         {
-            var badge = new Border
-            {
-                Background = item.IsLive ? Brush.Parse("#E6FB7299") : Brush.Parse("#C412151E"),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 2),
-                Margin = new Thickness(7),
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Child = new TextBlock { Text = badgeText, Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeight.Medium }
-            };
-            coverGrid.Children.Add(badge);
+            if (!enableFilter) return;
+            foreach (var child in wall.Children.OfType<VideoCardControl>())
+                child.IsVisible = FilterService.Instance.Allows(child.Item);
+            wall.InvalidateMeasure();
         }
 
-        var coverBorder = new Border { Child = coverGrid, CornerRadius = new CornerRadius(9), ClipToBounds = true };
-        var coverButton = new Button { Content = coverBorder, VerticalAlignment = VerticalAlignment.Center };
-        coverButton.Classes.Add("video-card");
-        coverButton.Click += async (_, _) => await play(item);
-        _ = LoadCoverAsync(item.Cover, image, scope, 416);
-
-        var text = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) };
-        var titleBlock = Text(item.Title, 15.5, true);
-        titleBlock.MaxLines = 2;
-        titleBlock.TextTrimming = TextTrimming.CharacterEllipsis;
-        text.Children.Add(titleBlock);
-
-        var subParts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(item.Author)) subParts.Add(item.Author);
-        if (!string.IsNullOrWhiteSpace(item.Duration)) subParts.Add(item.Duration);
-        if (!string.IsNullOrWhiteSpace(item.ViewCountText)) subParts.Add(item.IsLive ? $"{item.ViewCountText} 人气" : $"{item.ViewCountText} 播放");
-        text.Children.Add(Text(string.Join("  ·  ", subParts), 12));
-
-        var actions = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        actions.Children.Add(Button(item.IsLive ? "进入直播间" : "播放", () => play(item), accent: true));
-        if (!item.IsLive && details is not null) actions.Children.Add(Button("详情 / 评论", () => { details(item.Bvid); return Task.CompletedTask; }));
-        if (!item.IsLive) actions.Children.Add(Button("稍后再看", async () =>
+        if (enableFilter)
         {
-            long aid = item.Aid;
-            if (aid <= 0) { var d = await api.GetVideoAsync(item.Bvid); if (!d.ok || d.data is null) throw new InvalidOperationException(d.err); aid = d.data.Aid; }
-            var r = await api.AddWatchLaterAsync(aid); if (!r.ok) throw new InvalidOperationException(r.err); report("已添加稍后再看");
-        }));
-        if (item.OwnerMid > 0) actions.Children.Add(Button("UP 主空间", async () => { await ShowSpaceDialog(item.OwnerMid); }));
-        text.Children.Add(actions);
+            FilterService.Instance.Changed += ApplyFilterToWall;
+            scope.Body.DetachedFromVisualTree += (_, _) => FilterService.Instance.Changed -= ApplyFilterToWall;
+        }
 
-        var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
-        rowGrid.Children.Add(coverButton);
-        Grid.SetColumn(text, 1);
-        rowGrid.Children.Add(text);
-        return CardBorder(rowGrid, new Thickness(12));
-    }
-
-    private Control VideoPages(Func<int, Task<(bool ok, string? err, List<VideoItem>? items, bool more)>> load)
-    {
-        var scope = new PageScope(); int page = 1; bool busy = false;
-        var list = new StackPanel { Spacing = 12 }; var label = Text("正在加载…", 12.5);
-        Button? prev = null, next = null;
-        async Task Refresh()
+        async Task LoadNextAsync(bool reset)
         {
-            if (busy || !scope.Active) return; busy = true; prev!.IsEnabled = next!.IsEnabled = false; label.Text = "正在加载…";
+            if (busy || !scope.Active) return;
+            if (!reset && !hasMore) return;
+            busy = true;
+            loadMoreBtn.IsVisible = false;
+            if (reset)
+            {
+                scope.ResetCovers();
+                page = 0;
+                hasMore = true;
+                loadedItems.Clear();
+                dedup.Clear();
+                wall.Children.Clear();
+                spinner.IsActive = true;
+                statusLine.Text = "";
+            }
+            else
+            {
+                statusLine.Text = "正在加载更多…";
+            }
+
             try
             {
-                var r = await load(page); if (!scope.Active) return;
-                scope.ResetCovers();
-                list.Children.Clear();
-                if (!r.ok) throw new InvalidOperationException(r.err ?? "读取失败");
-                foreach (var item in r.items ?? new()) list.Children.Add(VideoRow(item, scope));
-                label.Text = $"第 {page} 页 · {r.items?.Count ?? 0} 条";
-                prev.IsEnabled = page > 1; next.IsEnabled = r.more;
+                int nextPage = page + 1;
+                var r = await load(nextPage);
+                if (!scope.Active) return;
+                if (!r.ok) throw new InvalidOperationException(r.err ?? "加载失败");
+                page = nextPage;
+                int added = 0;
+                foreach (var item in r.items ?? new())
+                {
+                    var key = !string.IsNullOrEmpty(item.Bvid) ? item.Bvid : $"live:{item.RoomId}:{item.Title}";
+                    if (!dedup.Add(key)) continue;
+                    loadedItems.Add(item);
+                    var card = new VideoCardControl(item, cardActions, scope.Cancel.Token);
+                    if (enableFilter) card.IsVisible = FilterService.Instance.Allows(item);
+                    wall.Children.Add(card);
+                    added++;
+                }
+                hasMore = r.more && added > 0;
+                loadMoreBtn.IsVisible = hasMore;
+                statusLine.Text = loadedItems.Count == 0
+                    ? "暂无内容"
+                    : (hasMore ? $"已加载 {loadedItems.Count} 条 · 向下滚动自动加载" : $"共 {loadedItems.Count} 条 · 已经到底啦");
             }
-            catch (Exception ex) { if (scope.Active) { label.Text = ex.Message; prev!.IsEnabled = page > 1; } }
-            finally { busy = false; }
+            catch (Exception ex)
+            {
+                if (scope.Active) statusLine.Text = "加载失败：" + ex.Message;
+            }
+            finally
+            {
+                spinner.IsActive = false;
+                busy = false;
+            }
         }
-        prev = Button("上一页", async () => { if (!busy && page > 1) { page--; await Refresh(); } });
-        next = Button("下一页", async () => { if (!busy) { page++; await Refresh(); } });
-        var nav = new WrapPanel(); nav.Children.Add(prev); nav.Children.Add(next); nav.Children.Add(Button("刷新", Refresh));
-        scope.Body.Children.Add(nav); scope.Body.Children.Add(label); scope.Body.Children.Add(list); _ = Refresh(); return scope.Body;
+
+        loadMoreBtn.Click += async (_, _) => await LoadNextAsync(false);
+
+        var scroller = new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var inner = new StackPanel { Spacing = 14, Margin = new Thickness(0, 0, 8, 60) };
+        inner.Children.Add(wall);
+        inner.Children.Add(spinner);
+        inner.Children.Add(loadMoreBtn);
+        inner.Children.Add(statusLine);
+        scroller.Content = inner;
+        scroller.ScrollChanged += (_, _) =>
+        {
+            if (busy || !hasMore || scroller.Extent.Height <= 0) return;
+            if (scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y < 420)
+                _ = LoadNextAsync(false);
+        };
+        scroller.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+
+        _ = LoadNextAsync(true);
+        return scroller;
     }
 
+    /// <summary>Dedicated single-partition feed matching upstream RegionPage (opened from BrandLogo partition flyout).</summary>
+    public Control BuildSingleRegionView(PartitionItem item) => VideoWallPage(async pn =>
+    {
+        var r = await api.GetRegionFeedAsync(item.Tid, pn);
+        return (r.ok, r.err, r.items, (r.items?.Count ?? 0) > 0);
+    }, enableFilter: true);
+
+    // ---- REGION PAGE (30 official colored SVG icons from PartitionCatalog + CardWall) ----
     private Control Regions()
     {
-        var root = new StackPanel { Spacing = 14 }; var menu = new WrapPanel(); var display = new ContentControl();
-        var regions = new (string name, int tid)[] { ("动画", 1005), ("游戏", 1008), ("鬼畜", 1007), ("音乐", 1003), ("舞蹈", 1004), ("影视", 1001), ("娱乐", 1002), ("知识", 1010), ("科技数码", 1012), ("资讯", 1009), ("美食", 1020), ("小剧场", 1021), ("汽车", 1013), ("时尚美妆", 1014), ("体育运动", 1018), ("动物", 1024), ("vlog", 1029), ("绘画", 1006), ("人工智能", 1011), ("家装房产", 1015), ("户外潮流", 1016), ("健身", 1017), ("手工", 1019), ("旅游出行", 1022), ("三农", 1023), ("亲子", 1025), ("健康", 1026), ("情感", 1027), ("生活兴趣", 1030), ("生活经验", 1031) };
-        foreach (var (name, tid) in regions) menu.Children.Add(Button(name, () => { display.Content = VideoPages(async pn => { var r = await api.GetRegionFeedAsync(tid, pn); return (r.ok, r.err, r.items, r.items?.Count > 0); }); return Task.CompletedTask; }));
-        root.Children.Add(Text("分区使用上游当前 v2 tid 配置", 12)); root.Children.Add(menu); root.Children.Add(display); return root;
-    }
+        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 12 };
+        var menuWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
+        var display = new ContentControl();
+        var buttons = new List<(int Tid, Button Btn)>();
 
-    private Control Dynamics()
-    {
-        var scope = new PageScope(); var list = new StackPanel { Spacing = 12 }; var info = Text("正在加载动态…", 12.5);
-        string? offset = null; var offsets = new Stack<string?>(); bool busy = false;
-        Button? older = null, back = null;
-        async Task Refresh()
+        void SelectPartition(PartitionItem item)
         {
-            if (busy) return; busy = true;
-            try
+            foreach (var (tid, btn) in buttons)
             {
-                var r = await api.GetDynamicFeedAsync(offset); if (!scope.Active) return; if (!r.ok) throw new InvalidOperationException(r.err);
-                scope.ResetCovers();
-                list.Children.Clear();
-                var unread = new HashSet<long>();
-                if (offset is null) { foreach (var group in (r.items ?? new()).Where(v => v.OwnerMid > 0).GroupBy(v => v.OwnerMid)) { var newest = group.First(); latestDynamicByUp[group.Key] = newest.Bvid; if (DynamicSeenStore.Observe(MyMid, group.Key, newest.Bvid)) unread.Add(group.Key); } DynamicSeenStore.Flush(); }
-                int unreadCount = unread.Count;
-                foreach (var v in r.items ?? new()) { if (unread.Remove(v.OwnerMid)) { var mark = Button("● " + v.Author + " 有新投稿 · 查看空间并标记已阅", () => ShowSpaceDialog(v.OwnerMid)); mark.Click += (_, _) => mark.Content = "已查看 · " + v.Author; list.Children.Add(mark); } list.Children.Add(VideoRow(v, scope)); }
-                info.Text = $"{r.items?.Count ?? 0} 条动态" + (unreadCount > 0 ? $" · {unreadCount} 位 UP 有新投稿（本地标记）" : "");
-                older!.Tag = r.nextOffset; older.IsEnabled = r.hasMore && !string.IsNullOrEmpty(r.nextOffset); back!.IsEnabled = offsets.Count > 0;
+                bool active = tid == item.Tid;
+                btn.Classes.Set("accent-btn", active);
+                if (!active) btn.Classes.Add("glass-chip");
+                else btn.Classes.Remove("glass-chip");
             }
-            catch (Exception ex) { if (scope.Active) info.Text = ex.Message; }
-            finally { busy = false; }
+            display.Content = VideoWallPage(async pn =>
+            {
+                var r = await api.GetRegionFeedAsync(item.Tid, pn);
+                return (r.ok, r.err, r.items, (r.items?.Count ?? 0) > 0);
+            }, enableFilter: true);
         }
-        older = Button("更早动态", async () => { if (busy) return; offsets.Push(offset); offset = older!.Tag as string; await Refresh(); });
-        back = Button("返回较新", async () => { if (busy || offsets.Count == 0) return; offset = offsets.Pop(); await Refresh(); });
-        var bar = new WrapPanel(); bar.Children.Add(Button("刷新最新", async () => { if (busy) return; offset = null; offsets.Clear(); await Refresh(); })); bar.Children.Add(back); bar.Children.Add(older);
-        scope.Body.Children.Add(bar); scope.Body.Children.Add(info); scope.Body.Children.Add(list); _ = Refresh(); return scope.Body;
+
+        PartitionItem? first = null;
+        foreach (var item in PartitionCatalog.All)
+        {
+            first ??= item;
+            var p = item;
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new Image { Source = p.Icon, Width = 18, Height = 18, Stretch = Stretch.Uniform });
+            row.Children.Add(new TextBlock { Text = p.Name, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var btn = new Button { Content = row, Padding = new Thickness(10, 6) };
+            btn.Classes.Add("glass-chip");
+            btn.Click += (_, _) => SelectPartition(p);
+            buttons.Add((p.Tid, btn));
+            menuWrap.Children.Add(btn);
+        }
+
+        var headerCard = CardBorder(menuWrap, new Thickness(12));
+        root.Children.Add(headerCard);
+        Grid.SetRow(display, 1);
+        root.Children.Add(display);
+
+        if (first is not null) SelectPartition(first);
+        return root;
     }
 
+    private Control Dynamics() => BuildRichDynamicsPage();
+
+    // ---- FOLLOWINGS PAGE (2-col avatar cards + unfollow + inline space) ----
     private Control Followings()
     {
-        var scope = new PageScope(); var list = new StackPanel { Spacing = 12 }; var info = Text("正在加载关注…", 12.5); int page = 1; bool busy = false;
-        async Task Refresh()
+        var scope = new PageScope();
+        var wall = new CardWallPanel { MinCardWidth = 300, ColumnGap = 14, RowGap = 12 };
+        var spinner = new LoadingRing(28) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 20) };
+        var info = Text("", 12.5);
+        info.HorizontalAlignment = HorizontalAlignment.Center;
+        int page = 0;
+        bool busy = false;
+        bool hasMore = true;
+
+        async Task LoadMore(bool reset)
         {
-            if (busy) return; busy = true;
+            if (busy || !scope.Active || (!reset && !hasMore)) return;
+            busy = true;
+            if (reset) { page = 0; hasMore = true; wall.Children.Clear(); spinner.IsActive = true; }
             try
             {
-                var r = await api.GetFollowingsAsync(MyMid, page); if (!scope.Active) return; if (!r.ok) throw new InvalidOperationException(r.err);
-                list.Children.Clear();
-                foreach (var user in r.list ?? new())
+                int nextPage = page + 1;
+                var r = await api.GetFollowingsAsync(MyMid, nextPage);
+                if (!scope.Active) return;
+                if (!r.ok) throw new InvalidOperationException(r.err);
+                page = nextPage;
+                var list = r.list ?? new();
+                foreach (var user in list)
                 {
-                    var body = new StackPanel { Spacing = 6 }; body.Children.Add(Text(user.Name, 16, true)); body.Children.Add(Text(user.Sign, 12));
-                    body.Children.Add(Button("打开空间与投稿", () => ShowSpaceDialog(user.Mid)));
-                    list.Children.Add(CardBorder(body));
+                    var u = user;
+                    var avImg = new Image { Width = 48, Height = 48, Stretch = Stretch.UniformToFill };
+                    var avBorder = new Border { Width = 48, Height = 48, CornerRadius = new CornerRadius(24), ClipToBounds = true, Child = avImg };
+                    avBorder[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                    _ = LoadCoverAsync(u.Face, avImg, scope, 96);
+
+                    var textCol = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+                    textCol.Children.Add(Text(u.Name, 14.5, true));
+                    var sign = Text(string.IsNullOrWhiteSpace(u.Sign) ? "这个人很懒，什么都没写" : u.Sign, 12);
+                    sign.MaxLines = 1; sign.TextTrimming = TextTrimming.CharacterEllipsis;
+                    textCol.Children.Add(sign);
+
+                    var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                    var openBtn = new Button { Content = "空间", Padding = new Thickness(10, 5) };
+                    openBtn.Classes.Add("accent-btn");
+                    openBtn.Click += async (_, _) => await ShowSpaceDialog(u.Mid);
+                    var unfollowBtn = new Button { Content = "取关", Padding = new Thickness(10, 5) };
+                    Border? cardRef = null;
+                    unfollowBtn.Click += async (_, _) =>
+                    {
+                        unfollowBtn.IsEnabled = false;
+                        var res = await api.FollowUpAsync(u.Mid, false);
+                        if (res.ok)
+                        {
+                            if (cardRef is not null) wall.Children.Remove(cardRef);
+                            report($"已取消关注 {u.Name}");
+                        }
+                        else { unfollowBtn.IsEnabled = true; report(res.err ?? "取消关注失败"); }
+                    };
+                    btns.Children.Add(openBtn);
+                    btns.Children.Add(unfollowBtn);
+
+                    var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 12 };
+                    grid.Children.Add(avBorder);
+                    Grid.SetColumn(textCol, 1); grid.Children.Add(textCol);
+                    Grid.SetColumn(btns, 2); grid.Children.Add(btns);
+                    cardRef = CardBorder(grid, new Thickness(12));
+                    wall.Children.Add(cardRef);
                 }
-                info.Text = $"第 {page} 页 · {r.list?.Count ?? 0} 位 UP 主";
+                hasMore = list.Count >= 30;
+                info.Text = hasMore ? $"已加载 {wall.Children.Count} 位关注 UP · 向下滑动加载更多" : $"共 {wall.Children.Count} 位关注 UP";
             }
             catch (Exception ex) { if (scope.Active) info.Text = ex.Message; }
-            finally { busy = false; }
+            finally { spinner.IsActive = false; busy = false; }
         }
-        var bar = new WrapPanel(); bar.Children.Add(Button("上一页", async () => { if (busy || page <= 1) return; page--; await Refresh(); })); bar.Children.Add(Button("下一页", async () => { if (busy) return; page++; await Refresh(); })); bar.Children.Add(Button("刷新", Refresh));
-        scope.Body.Children.Add(bar); scope.Body.Children.Add(info); scope.Body.Children.Add(list); _ = Refresh(); return scope.Body;
+
+        var scroller = new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var inner = new StackPanel { Spacing = 14, Margin = new Thickness(0, 0, 8, 50) };
+        inner.Children.Add(wall);
+        inner.Children.Add(spinner);
+        inner.Children.Add(info);
+        scroller.Content = inner;
+        scroller.ScrollChanged += (_, _) =>
+        {
+            if (busy || !hasMore || scroller.Extent.Height <= 0) return;
+            if (scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y < 360)
+                _ = LoadMore(false);
+        };
+        scroller.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+        _ = LoadMore(true);
+        return scroller;
     }
 
-    public async Task ShowSpaceDialog(long mid)
+    // ---- INLINE UP SPACE VIEW ----
+    public Task ShowSpaceDialog(long mid)
     {
-        var window = (Application.Current?.ApplicationLifetime as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime)?.MainWindow;
-        if (window is null) return;
         if (latestDynamicByUp.TryGetValue(mid, out var newest)) DynamicSeenStore.MarkSeen(MyMid, mid, newest);
-        var dialog = new Window { Title = "UP 主空间", Width = 800, Height = 680, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        var root = new StackPanel { Spacing = 14, Margin = new Thickness(20) }; var details = Text("正在加载资料…", 14, true); root.Children.Add(details);
-        var actions = new WrapPanel();
-        actions.Children.Add(Button("关注 UP 主", async () => { var r = await api.FollowUpAsync(mid, true); if (!r.ok) throw new InvalidOperationException(r.err); report("关注成功"); }, accent: true));
-        actions.Children.Add(Button("查看个人页面", () => { OpenUrl($"https://space.bilibili.com/{mid}"); return Task.CompletedTask; })); root.Children.Add(actions);
-        root.Children.Add(VideoPages(async pn => { var r = await api.GetSpaceVideosAsync(mid, pn); return (r.ok, r.err, r.items, r.items?.Count >= 30); }));
-        dialog.Content = MacTheme.WrapDialog(dialog, new ScrollViewer { Content = root }); var shown = dialog.ShowDialog(window);
-        try { var r = await api.GetSpaceInfoAsync(mid); if (r.ok && r.data is { } u) details.Text = $"{u.Name} · Lv{u.Level}\n{u.Sign}\n粉丝 {u.Follower} · 关注 {u.Following} · 投稿 {u.VideoCount}"; else details.Text = r.err; } catch (Exception ex) { details.Text = ex.Message; }
-        await shown;
+        var view = BuildUserSpaceView(mid);
+        if (openEmbedded is not null)
+        {
+            openEmbedded("UP 主空间", view);
+            return Task.CompletedTask;
+        }
+        // Fallback modal only when called without MainWindow embedded host
+        var window = MainOwner;
+        if (window is null) return Task.CompletedTask;
+        var dialog = new Window { Title = "UP 主空间", Width = 920, Height = 700, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        dialog.Content = MacTheme.WrapDialog(dialog, view, "UP 主空间");
+        return dialog.ShowDialog(window);
     }
 
+    public Control BuildUserSpaceView(long mid)
+    {
+        var scope = new PageScope();
+        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 14 };
+        root.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+
+        var avImg = new Image { Width = 72, Height = 72, Stretch = Stretch.UniformToFill };
+        var avBorder = new Border
+        {
+            Width = 72, Height = 72, CornerRadius = new CornerRadius(36), ClipToBounds = true,
+            Cursor = new Cursor(StandardCursorType.Hand),
+            Child = avImg
+        };
+        avBorder[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+
+        string? avatarUrl = null;
+        string upDisplayName = $"UP {mid}";
+        var nameBlock = Text("正在加载资料…", 20, true);
+        var lvBadge = new Border
+        {
+            Background = Brush.Parse("#FF6699"), CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(6, 1.5), VerticalAlignment = VerticalAlignment.Center, IsVisible = false,
+            Child = new TextBlock { Text = "LV0", Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeight.Bold }
+        };
+        var signBlock = Text("", 12.5);
+        var statsBlock = Text("", 13);
+
+        var followBtn = new Button { Content = "+ 关注", Padding = new Thickness(16, 7), IsVisible = SessionManager.Instance.HasLogin && mid != MyMid };
+        followBtn.Classes.Add("accent-btn");
+        bool isFollowed = false;
+        void UpdateFollowBtn()
+        {
+            followBtn.Content = isFollowed ? "已关注" : "+ 关注";
+            followBtn.Classes.Set("accent-btn", !isFollowed);
+        }
+        followBtn.Click += async (_, _) =>
+        {
+            followBtn.IsEnabled = false;
+            try
+            {
+                bool next = !isFollowed;
+                var r = await api.FollowUpAsync(mid, next);
+                if (!r.ok) { report(r.err ?? "操作失败"); return; }
+                isFollowed = next;
+                UpdateFollowBtn();
+                report(isFollowed ? $"已关注 {upDisplayName}" : $"已取消关注 {upDisplayName}");
+            }
+            finally { followBtn.IsEnabled = true; }
+        };
+
+        var webBtn = new Button { Content = "网页主页", Padding = new Thickness(12, 7) };
+        webBtn.Click += (_, _) => OpenUrl($"https://space.bilibili.com/{mid}");
+
+        var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        nameRow.Children.Add(nameBlock);
+        nameRow.Children.Add(lvBadge);
+
+        var infoStack = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        infoStack.Children.Add(nameRow);
+        infoStack.Children.Add(signBlock);
+        infoStack.Children.Add(statsBlock);
+
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        rightBtns.Children.Add(followBtn);
+        rightBtns.Children.Add(webBtn);
+
+        var headerGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 16 };
+        headerGrid.Children.Add(avBorder);
+        Grid.SetColumn(infoStack, 1); headerGrid.Children.Add(infoStack);
+        Grid.SetColumn(rightBtns, 2); headerGrid.Children.Add(rightBtns);
+
+        root.Children.Add(CardBorder(headerGrid, new Thickness(18, 14)));
+
+        var videosWall = VideoWallPage(async pn =>
+        {
+            var r = await api.GetSpaceVideosAsync(mid, pn);
+            return (r.ok, r.err, r.items, (r.items?.Count ?? 0) >= 20);
+        });
+        Grid.SetRow(videosWall, 1);
+        root.Children.Add(videosWall);
+
+        _ = Task.Run(async () =>
+        {
+            var infoTask = api.GetSpaceInfoAsync(mid);
+            var relTask = SessionManager.Instance.HasLogin && mid != MyMid
+                ? api.GetRelationAsync(mid)
+                : Task.FromResult((ok: false, err: (string?)null, value: false));
+            await Task.WhenAll(infoTask, relTask);
+            var r = infoTask.Result;
+            var rel = relTask.Result;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!scope.Active) return;
+                if (rel.ok) { isFollowed = rel.value; UpdateFollowBtn(); }
+                if (r.ok && r.data is { } u)
+                {
+                    upDisplayName = u.Name;
+                    avatarUrl = u.Face;
+                    nameBlock.Text = u.Name;
+                    if (u.Level > 0) { ((TextBlock)lvBadge.Child!).Text = "LV" + u.Level; lvBadge.IsVisible = true; }
+                    signBlock.Text = string.IsNullOrWhiteSpace(u.Sign) ? "暂无个人签名" : u.Sign;
+                    statsBlock.Text = $"{FormatCount(u.Follower)} 粉丝  ·  {FormatCount(u.Following)} 关注  ·  {FormatCount(u.VideoCount)} 投稿";
+                    _ = LoadCoverAsync(u.Face, avImg, scope, 160);
+                    if (!string.IsNullOrWhiteSpace(avatarUrl))
+                    {
+                        var viewItem = new MenuItem { Header = "查看头像大图" };
+                        viewItem.Click += (_, _) => ImagePreviewWindow.Show(MainOwner, avatarUrl, u.Name + " 的头像");
+                        var saveItem = new MenuItem { Header = "保存头像到本地" };
+                        saveItem.Click += async (_, _) => { if (saveCover is not null) await saveCover(avatarUrl, u.Name + "_avatar"); };
+                        avBorder.ContextMenu = new ContextMenu { ItemsSource = new[] { viewItem, saveItem } };
+                        avBorder.PointerPressed += (_, e) => { if (e.GetCurrentPoint(avBorder).Properties.IsLeftButtonPressed) ImagePreviewWindow.Show(MainOwner, avatarUrl, u.Name + " 的头像"); };
+                    }
+                }
+                else
+                {
+                    nameBlock.Text = r.err ?? "读取空间资料失败";
+                }
+            });
+        });
+
+        return root;
+    }
+
+    // ---- REBUILT MINE PAGE (Avatar, LV badge, XP progress bar, 3-col stats, quick tiles, fav folder cover wall) ----
     private Control Mine()
     {
-        var scope = new PageScope(); var details = Text("正在加载账户资料…", 15, true); scope.Body.Children.Add(CardBorder(details));
-        var actions = new WrapPanel();
-        actions.Children.Add(Button("我的投稿", () => ShowSpaceDialog(MyMid), accent: true));
-        actions.Children.Add(Button("在浏览器打开账户主页", () => { OpenUrl($"https://space.bilibili.com/{MyMid}"); return Task.CompletedTask; }));
-        scope.Body.Children.Add(actions);
-        async Task Load()
+        if (!SessionManager.Instance.HasLogin)
         {
+            var iconPath = new Avalonia.Controls.Shapes.Path
+            {
+                Data = Geometry.Parse("M12 11A4 4 0 1 0 12 3A4 4 0 0 0 12 11ZM4 20C4 16.2 7.6 14 12 14C16.4 14 20 16.2 20 20"),
+                StrokeThickness = 1.8, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round,
+                Width = 34, Height = 34, Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            };
+            iconPath[!Avalonia.Controls.Shapes.Shape.StrokeProperty] = new DynamicResourceExtension("AccentBrush");
+            var avatarCircle = new Border
+            {
+                Width = 72, Height = 72, CornerRadius = new CornerRadius(36),
+                HorizontalAlignment = HorizontalAlignment.Center, Child = iconPath
+            };
+            avatarCircle[!Border.BackgroundProperty] = new DynamicResourceExtension("SelectedBackground");
+            var hint = Text("登录后查看你的收藏、历史与硬币经验", 14);
+            hint.HorizontalAlignment = HorizontalAlignment.Center;
+            var loginBtn = new Button { Content = "去登录", Padding = new Thickness(28, 9), HorizontalAlignment = HorizontalAlignment.Center };
+            loginBtn.Classes.Add("accent-btn");
+            loginBtn.Click += async (_, _) => { if (openAccount is not null) await openAccount(); };
+            var empty = new StackPanel
+            {
+                Spacing = 16,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 60, 0, 0)
+            };
+            empty.Children.Add(avatarCircle);
+            empty.Children.Add(hint);
+            empty.Children.Add(loginBtn);
+            return empty;
+        }
+
+        var scope = new PageScope();
+        var root = new StackPanel { Spacing = 18, Margin = new Thickness(0, 0, 8, 50) };
+
+        var avImg = new Image { Width = 68, Height = 68, Stretch = Stretch.UniformToFill };
+        var avBorder = new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), ClipToBounds = true, Child = avImg };
+        avBorder[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+
+        var nameLbl = Text("正在加载账户资料…", 20, true);
+        var lvBadge = new Border
+        {
+            Background = Brush.Parse("#FF6699"), CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(6, 1.5), VerticalAlignment = VerticalAlignment.Center, IsVisible = false,
+            Child = new TextBlock { Text = "LV0", Foreground = Brushes.White, FontSize = 11, FontWeight = FontWeight.Bold }
+        };
+        var subInfo = Text("", 12.5);
+        var xpBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = 0, Height = 6, Width = 180, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(3) };
+        var xpText = Text("", 11.5);
+
+        var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        nameRow.Children.Add(nameLbl); nameRow.Children.Add(lvBadge);
+
+        var xpRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        xpRow.Children.Add(xpBar); xpRow.Children.Add(xpText);
+
+        var leftInfo = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        leftInfo.Children.Add(nameRow);
+        leftInfo.Children.Add(subInfo);
+        leftInfo.Children.Add(xpRow);
+
+        var statDyn = Text("-", 18, true);
+        var statFol = Text("-", 18, true);
+        var statFan = Text("-", 18, true);
+        static StackPanel StatBox(TextBlock num, string caption)
+        {
+            num.HorizontalAlignment = HorizontalAlignment.Center;
+            var cap = Text(caption, 12); cap.HorizontalAlignment = HorizontalAlignment.Center;
+            var s = new StackPanel { Spacing = 2, MinWidth = 72, VerticalAlignment = VerticalAlignment.Center };
+            s.Children.Add(num); s.Children.Add(cap);
+            return s;
+        }
+        var statsPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 18, VerticalAlignment = VerticalAlignment.Center };
+        var dynBox = StatBox(statDyn, "动态");
+        dynBox.Cursor = new Cursor(StandardCursorType.Hand);
+        dynBox.PointerPressed += async (_, _) => { if (navigateSection is not null) await navigateSection("动态", null, null); };
+        var folBox = StatBox(statFol, "关注");
+        folBox.Cursor = new Cursor(StandardCursorType.Hand);
+        folBox.PointerPressed += async (_, _) => { if (navigateSection is not null) await navigateSection("关注", null, null); };
+        statsPanel.Children.Add(dynBox);
+        statsPanel.Children.Add(folBox);
+        statsPanel.Children.Add(StatBox(statFan, "粉丝"));
+
+        var actionCol = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var myVideosBtn = new Button { Content = "我的投稿" };
+        myVideosBtn.Classes.Add("accent-btn");
+        myVideosBtn.Click += async (_, _) => await ShowSpaceDialog(MyMid);
+        var accountBtn = new Button { Content = "账号管理" };
+        accountBtn.Click += async (_, _) => { if (openAccount is not null) await openAccount(); };
+        var webBtn = new Button { Content = "网页空间" };
+        webBtn.Click += (_, _) => OpenUrl($"https://space.bilibili.com/{MyMid}");
+        actionCol.Children.Add(myVideosBtn);
+        actionCol.Children.Add(accountBtn);
+        actionCol.Children.Add(webBtn);
+
+        var profileGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), ColumnSpacing = 18 };
+        profileGrid.Children.Add(avBorder);
+        Grid.SetColumn(leftInfo, 1); profileGrid.Children.Add(leftInfo);
+        Grid.SetColumn(statsPanel, 2); profileGrid.Children.Add(statsPanel);
+        Grid.SetColumn(actionCol, 3); profileGrid.Children.Add(actionCol);
+        root.Children.Add(CardBorder(profileGrid, new Thickness(20, 18)));
+
+        // 4 Quick-entry tiles
+        var tilesGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,*,*"), ColumnSpacing = 12 };
+        void AddTile(int col, string title, string sub, string targetSection)
+        {
+            var inner = new StackPanel { Spacing = 4 };
+            inner.Children.Add(Text(title, 15, true));
+            inner.Children.Add(Text(sub, 12));
+            var b = new Button
+            {
+                Content = inner,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(16, 14),
+                CornerRadius = new CornerRadius(12)
+            };
+            b.Click += async (_, _) => { if (navigateSection is not null) await navigateSection(targetSection, null, null); };
+            Grid.SetColumn(b, col);
+            tilesGrid.Children.Add(b);
+        }
+        AddTile(0, "观看历史", "视频与直播观看记录", "历史");
+        AddTile(1, "我的收藏", "全部收藏夹与一键连播", "收藏");
+        AddTile(2, "稍后再看", "待看列表与批量管理", "稍后再看");
+        AddTile(3, "下载与离线", "离线任务与 MP4 导出", "下载");
+        root.Children.Add(tilesGrid);
+
+        // Favorite folder cover wall
+        var favHeader = Text("我的收藏夹", 17, true);
+        var favWall = new CardWallPanel { MinCardWidth = 195, ColumnGap = 14, RowGap = 14 };
+        var spinner = new LoadingRing(26) { HorizontalAlignment = HorizontalAlignment.Center };
+        root.Children.Add(favHeader);
+        root.Children.Add(spinner);
+        root.Children.Add(favWall);
+
+        async Task LoadAll()
+        {
+            spinner.IsActive = true;
             try
             {
-                var r = await api.GetUserStateAsync(); var stats = await api.GetUserNavStatAsync(); if (!scope.Active) return;
-                if (!r.ok || r.data is null) throw new InvalidOperationException(r.err);
-                var u = r.data; details.Text = $"{u.Name} · UID {u.Mid} · Lv{u.Level}\n经验 {u.ExperienceCurrent}/{u.ExperienceNext}\n硬币 {u.Coins.ToString("0.##", CultureInfo.InvariantCulture)}\n关注 {stats.following} · 粉丝 {stats.follower} · 动态 {stats.dynamicCount}";
+                var uTask = api.GetUserStateAsync();
+                var stTask = api.GetUserNavStatAsync();
+                var favTask = api.GetFavFoldersAsync();
+                await Task.WhenAll(uTask, stTask, favTask);
+                if (!scope.Active) return;
+
+                if (uTask.Result.ok && uTask.Result.data is { } u)
+                {
+                    nameLbl.Text = u.Name;
+                    ((TextBlock)lvBadge.Child!).Text = "LV" + u.Level;
+                    lvBadge.IsVisible = true;
+                    subInfo.Text = $"UID {u.Mid}  ·  硬币 {u.Coins.ToString("0.##", CultureInfo.InvariantCulture)}";
+                    double ratio = u.ExperienceNext > 0 ? Math.Clamp(u.ExperienceCurrent * 100.0 / u.ExperienceNext, 0, 100) : 100;
+                    xpBar.Value = ratio;
+                    xpText.Text = u.ExperienceNext > 0 ? $"{u.ExperienceCurrent} / {u.ExperienceNext}" : "满级";
+                    _ = LoadCoverAsync(u.Face, avImg, scope, 140);
+                }
+                var st = stTask.Result;
+                statDyn.Text = FormatCount(st.dynamicCount);
+                statFol.Text = FormatCount(st.following);
+                statFan.Text = FormatCount(st.follower);
+
+                favWall.Children.Clear();
+                if (favTask.Result.ok && favTask.Result.folders is { Count: > 0 } folders)
+                {
+                    foreach (var folder in folders)
+                    {
+                        var f = folder;
+                        var cov = new Image { Height = 108, Stretch = Stretch.UniformToFill };
+                        var covGrid = new Grid { Height = 108, ClipToBounds = true };
+                        covGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                        covGrid.Children.Add(cov);
+                        if (!string.IsNullOrWhiteSpace(f.Cover)) _ = LoadCoverAsync(f.Cover, cov, scope, 320);
+
+                        var countBadge = new Border
+                        {
+                            Background = Brush.Parse("#B812151E"), CornerRadius = new CornerRadius(5),
+                            Padding = new Thickness(6, 2), Margin = new Thickness(7),
+                            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+                            Child = new TextBlock { Text = $"{f.MediaCount} 个视频", Foreground = Brushes.White, FontSize = 11 }
+                        };
+                        covGrid.Children.Add(countBadge);
+
+                        var cardBody = new StackPanel();
+                        cardBody.Children.Add(new Border { CornerRadius = new CornerRadius(9), ClipToBounds = true, Child = covGrid });
+                        var fTitle = Text(f.Title, 13.5, true);
+                        fTitle.MaxLines = 1; fTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+                        fTitle.Margin = new Thickness(2, 7, 2, 0);
+                        cardBody.Children.Add(fTitle);
+                        cardBody.Children.Add(Text(f.PrivacyText + "收藏夹", 11.5));
+
+                        var cardBtn = new Button
+                        {
+                            Content = cardBody,
+                            HorizontalAlignment = HorizontalAlignment.Stretch,
+                            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                            Padding = new Thickness(0)
+                        };
+                        cardBtn.Classes.Add("video-card");
+                        cardBtn.Click += async (_, _) =>
+                        {
+                            if (navigateSection is not null) await navigateSection("收藏", f.Id, f.Title);
+                        };
+                        favWall.Children.Add(cardBtn);
+                    }
+                }
             }
-            catch (Exception ex) { if (scope.Active) details.Text = ex.Message; }
+            catch (Exception ex) { if (scope.Active) nameLbl.Text = ex.Message; }
+            finally { spinner.IsActive = false; }
         }
-        _ = Load(); return scope.Body;
+
+        _ = LoadAll();
+        var scroller = new ScrollViewer { Content = root, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        scroller.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+        return scroller;
     }
 
+    // ---- REBUILT MESSAGES PAGE (2-column split: left avatar session list + right chat bubbles with inline images) ----
     private Control Messages()
     {
-        var scope = new PageScope(); var list = new StackPanel { Spacing = 8 }; var content = new ContentControl(); var info = Text("正在加载会话…", 12.5);
-        async Task Load()
+        var scope = new PageScope();
+        var root = new Grid { ColumnDefinitions = new ColumnDefinitions("268,*"), ColumnSpacing = 14 };
+        root.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+
+        var sessionStack = new StackPanel { Spacing = 6 };
+        var sessionScroll = new ScrollViewer { Content = sessionStack, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var sessionCount = Text("私信会话", 14, true);
+        var refreshBtn = new Button { Content = "刷新", Padding = new Thickness(10, 4), FontSize = 12 };
+        var leftHeader = new DockPanel { Margin = new Thickness(4, 2, 4, 8) };
+        DockPanel.SetDock(refreshBtn, Dock.Right);
+        leftHeader.Children.Add(refreshBtn);
+        leftHeader.Children.Add(sessionCount);
+
+        var leftGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*") };
+        leftGrid.Children.Add(leftHeader);
+        Grid.SetRow(sessionScroll, 1); leftGrid.Children.Add(sessionScroll);
+        root.Children.Add(CardBorder(leftGrid, new Thickness(10)));
+
+        var chatHost = new ContentControl
         {
+            Content = CardBorder(new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Spacing = 8,
+                Children = { Text("选择一个会话开始聊天", 16, true), Text("左侧点击联系人即可查看消息历史与发送私信", 12.5) }
+            })
+        };
+        Grid.SetColumn(chatHost, 1);
+        root.Children.Add(chatHost);
+
+        long selectedTalker = 0;
+        var sessionButtons = new Dictionary<long, Button>();
+
+        async Task LoadSessions()
+        {
+            refreshBtn.IsEnabled = false;
             try
             {
-                var r = await api.GetMsgSessionsAsync(); if (!scope.Active) return; if (!r.ok) throw new InvalidOperationException(r.err); list.Children.Clear();
-                foreach (var s in r.sessions ?? new()) list.Children.Add(Button($"{s.DisplayName} · 未读 {s.UnreadCount}\n{s.Preview}", () => { content.Content = Conversation(s); return Task.CompletedTask; })); info.Text = $"{r.sessions?.Count ?? 0} 个会话";
+                var r = await api.GetMsgSessionsAsync();
+                if (!scope.Active) return;
+                if (!r.ok) { report(r.err ?? "读取会话失败"); return; }
+                sessionStack.Children.Clear();
+                sessionButtons.Clear();
+                var sessions = r.sessions ?? new();
+                sessionCount.Text = $"私信会话 ({sessions.Count})";
+
+                foreach (var item in sessions)
+                {
+                    var s = item;
+                    var avImg = new Image { Width = 38, Height = 38, Stretch = Stretch.UniformToFill };
+                    var avBox = new Border { Width = 38, Height = 38, CornerRadius = new CornerRadius(19), ClipToBounds = true, Child = avImg };
+                    avBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                    _ = LoadCoverAsync(s.Face, avImg, scope, 80);
+
+                    var nameLbl = Text(s.DisplayName, 13.5, true);
+                    nameLbl.MaxLines = 1; nameLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+                    var prevLbl = Text(string.IsNullOrWhiteSpace(s.Preview) ? "暂无消息" : s.Preview, 11.5);
+                    prevLbl.MaxLines = 1; prevLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+
+                    var topRow = new DockPanel();
+                    if (s.UnreadCount > 0)
+                    {
+                        var badge = new Border
+                        {
+                            Background = MacTheme.BrushOf("AccentBrush"), CornerRadius = new CornerRadius(9),
+                            Padding = new Thickness(6, 1), VerticalAlignment = VerticalAlignment.Center,
+                            Child = new TextBlock { Text = s.UnreadCount > 99 ? "99+" : s.UnreadCount.ToString(), Foreground = Brushes.White, FontSize = 10.5, FontWeight = FontWeight.Bold }
+                        };
+                        DockPanel.SetDock(badge, Dock.Right);
+                        topRow.Children.Add(badge);
+                    }
+                    topRow.Children.Add(nameLbl);
+
+                    var textCol = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+                    textCol.Children.Add(topRow);
+                    textCol.Children.Add(prevLbl);
+
+                    var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 10 };
+                    rowGrid.Children.Add(avBox);
+                    Grid.SetColumn(textCol, 1); rowGrid.Children.Add(textCol);
+
+                    var btn = new Button
+                    {
+                        Content = rowGrid,
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                        Padding = new Thickness(9, 8),
+                        CornerRadius = new CornerRadius(10),
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0)
+                    };
+                    btn.Click += (_, _) =>
+                    {
+                        selectedTalker = s.TalkerId;
+                        foreach (var (tid, b) in sessionButtons)
+                            b.Background = tid == selectedTalker ? MacTheme.BrushOf("GlassActiveBackground") : Brushes.Transparent;
+                        chatHost.Content = BuildChatPane(s, scope);
+                    };
+                    sessionButtons[s.TalkerId] = btn;
+                    sessionStack.Children.Add(btn);
+                }
             }
-            catch (Exception ex) { if (scope.Active) info.Text = ex.Message; }
+            finally { refreshBtn.IsEnabled = true; }
         }
-        scope.Body.Children.Add(Button("刷新会话", Load)); scope.Body.Children.Add(info); scope.Body.Children.Add(list); scope.Body.Children.Add(content); _ = Load(); return scope.Body;
+
+        refreshBtn.Click += async (_, _) => await LoadSessions();
+        _ = LoadSessions();
+        return root;
     }
 
-    private Control Conversation(MsgSession session)
+    private Control BuildChatPane(MsgSession session, PageScope parentScope)
     {
-        var scope = new PageScope(); var list = new StackPanel { Spacing = 8 }; var info = Text(session.DisplayName, 18, true); long oldest = 0; bool busy = false;
-        var entry = new TextBox { Watermark = "输入私信，点击发送后才提交", AcceptsReturn = true, MinHeight = 70, MaxLength = 2000 };
-        async Task Load()
+        var msgList = new StackPanel { Spacing = 10, Margin = new Thickness(12, 10) };
+        var msgScroll = new ScrollViewer { Content = msgList, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var title = Text(session.DisplayName, 16, true);
+        var status = Text("正在加载消息…", 11.5);
+        long oldest = 0;
+        bool busy = false;
+        bool hasMore = false;
+
+        Control BuildBubble(MsgItem m)
         {
-            if (busy) return; busy = true;
+            var stack = new StackPanel { Spacing = 4, MaxWidth = 460 };
+            var time = Text(m.TimeText, 10.5);
+            time.HorizontalAlignment = m.IsMine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            stack.Children.Add(time);
+
+            Control body;
+            if (m.IsImage && !string.IsNullOrWhiteSpace(m.ImageUrl))
+            {
+                var img = new Image { MaxWidth = 260, MaxHeight = 220, Stretch = Stretch.Uniform };
+                var imgBox = new Border { CornerRadius = new CornerRadius(10), ClipToBounds = true, Cursor = new Cursor(StandardCursorType.Hand), Child = img };
+                imgBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                imgBox.PointerPressed += (_, _) => ImagePreviewWindow.Show(MainOwner, m.ImageUrl, "私信图片");
+                _ = LoadCoverAsync(m.ImageUrl, img, parentScope, 420);
+                body = imgBox;
+            }
+            else
+            {
+                var txt = new SelectableTextBlock
+                {
+                    Text = m.Text,
+                    FontSize = 13.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = m.IsMine ? MacTheme.BrushOf("TextOnAccentBrush") : MacTheme.BrushOf("HeadingBrush")
+                };
+                var bubble = new Border
+                {
+                    Padding = new Thickness(12, 8),
+                    CornerRadius = m.IsMine ? new CornerRadius(14, 14, 4, 14) : new CornerRadius(14, 14, 14, 4),
+                    Background = m.IsMine ? MacTheme.BrushOf("AccentBrush") : MacTheme.BrushOf("ControlBackground"),
+                    BorderThickness = new Thickness(m.IsMine ? 0 : 1),
+                    Child = txt
+                };
+                if (!m.IsMine) bubble[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+                body = bubble;
+            }
+            stack.Children.Add(body);
+            stack.HorizontalAlignment = m.IsMine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            return stack;
+        }
+
+        async Task LoadMore(bool initial)
+        {
+            if (busy || !parentScope.Active) return;
+            busy = true;
             try
             {
-                var r = await api.GetMsgHistoryAsync(session.TalkerId, 30, oldest); if (!scope.Active) return; if (!r.ok) throw new InvalidOperationException(r.err);
-                var batch = r.items ?? new();
-                foreach (var m in batch.OrderByDescending(m => m.Seqno))
+                var r = await api.GetMsgHistoryAsync(session.TalkerId, 30, oldest);
+                if (!parentScope.Active) return;
+                if (!r.ok) { status.Text = r.err ?? "读取消息失败"; return; }
+                var batch = (r.items ?? new()).OrderByDescending(x => x.Seqno).ToList();
+                foreach (var m in batch) msgList.Children.Insert(0, BuildBubble(m));
+                if (batch.Count > 0) oldest = batch.Min(x => x.Seqno);
+                hasMore = r.hasMore;
+                status.Text = hasMore ? "顶部点击可加载更早消息" : "已显示全部历史消息";
+                if (initial)
                 {
-                    var row = new StackPanel { Spacing = 4 }; row.Children.Add(Text($"{(m.IsMine ? "我" : session.DisplayName)} · {m.TimeText}", 11));
-                    row.Children.Add(Text(m.IsImage ? "[图片消息]" : m.Text, 13.5, true));
-                    if (m.IsImage) row.Children.Add(Button("打开图片", () => { OpenUrl(m.ImageUrl); return Task.CompletedTask; }));
-                    list.Children.Insert(0, CardBorder(row, new Thickness(12)));
+                    if (session.UnreadCount > 0 && session.MaxSeqno > 0)
+                        _ = api.MarkMsgReadAsync(session.TalkerId, session.MaxSeqno);
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() => msgScroll.ScrollToEnd());
                 }
-                if (batch.Count > 0) oldest = batch.Min(m => m.Seqno); info.Text = session.DisplayName + (r.hasMore ? " · 可加载更早消息" : " · 已到最早");
             }
-            catch (Exception ex) { if (scope.Active) info.Text = ex.Message; }
             finally { busy = false; }
         }
-        var actions = new WrapPanel(); actions.Children.Add(Button("更早消息", Load)); actions.Children.Add(Button("标记已读", async () => { await api.MarkMsgReadAsync(session.TalkerId, session.MaxSeqno); report("已提交标记已读"); }));
-        actions.Children.Add(Button("发送私信", async () => { var text = entry.Text?.Trim(); if (string.IsNullOrEmpty(text)) return; var r = await api.SendMsgAsync(session.TalkerId, text); if (!r.ok) throw new InvalidOperationException(r.err); entry.Text = ""; oldest = 0; list.Children.Clear(); await Load(); }, accent: true));
-        scope.Body.Children.Add(info); scope.Body.Children.Add(actions); scope.Body.Children.Add(entry); scope.Body.Children.Add(list); _ = Load(); return scope.Body;
+
+        var olderBtn = new Button { Content = "加载更早", Padding = new Thickness(10, 4), FontSize = 12 };
+        olderBtn.Click += async (_, _) => await LoadMore(false);
+        var spaceBtn = new Button { Content = "对方空间", Padding = new Thickness(10, 4), FontSize = 12 };
+        spaceBtn.Click += async (_, _) => await ShowSpaceDialog(session.TalkerId);
+
+        var headerRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        headerRight.Children.Add(olderBtn);
+        headerRight.Children.Add(spaceBtn);
+        var headerLeft = new StackPanel { Spacing = 2 };
+        headerLeft.Children.Add(title); headerLeft.Children.Add(status);
+        var header = new DockPanel { Margin = new Thickness(14, 10) };
+        DockPanel.SetDock(headerRight, Dock.Right);
+        header.Children.Add(headerRight);
+        header.Children.Add(headerLeft);
+        var headerBorder = new Border { BorderThickness = new Thickness(0, 0, 0, 1), Child = header };
+        headerBorder[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+        var input = new TextBox { Watermark = "输入私信，Enter 发送（Shift+Enter 换行）", AcceptsReturn = true, MaxHeight = 90, MaxLength = 2000, TextWrapping = TextWrapping.Wrap };
+        var sendBtn = new Button { Content = "发送", Padding = new Thickness(16, 8), VerticalAlignment = VerticalAlignment.Bottom };
+        sendBtn.Classes.Add("accent-btn");
+
+        async Task SendNow()
+        {
+            var text = input.Text?.Trim();
+            if (string.IsNullOrEmpty(text)) return;
+            sendBtn.IsEnabled = false;
+            try
+            {
+                var r = await api.SendMsgAsync(session.TalkerId, text);
+                if (!r.ok) { report(r.err ?? "发送失败"); return; }
+                input.Text = "";
+                msgList.Children.Add(BuildBubble(new MsgItem { IsMine = true, Text = text, TimeText = DateTime.Now.ToString("HH:mm") }));
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => msgScroll.ScrollToEnd());
+            }
+            finally { sendBtn.IsEnabled = true; }
+        }
+
+        sendBtn.Click += async (_, _) => await SendNow();
+        input.KeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            {
+                e.Handled = true;
+                await SendNow();
+            }
+        };
+
+        var composer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10, Margin = new Thickness(12, 10) };
+        composer.Children.Add(input);
+        Grid.SetColumn(sendBtn, 1); composer.Children.Add(sendBtn);
+        var composerBorder = new Border { BorderThickness = new Thickness(0, 1, 0, 0), Child = composer };
+        composerBorder[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+        var pane = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto") };
+        pane.Children.Add(headerBorder);
+        Grid.SetRow(msgScroll, 1); pane.Children.Add(msgScroll);
+        Grid.SetRow(composerBorder, 2); pane.Children.Add(composerBorder);
+
+        _ = LoadMore(true);
+        return CardBorder(pane, new Thickness(0));
     }
 
-    private Control BangumiRow(BangumiItem item, StackPanel list, PageScope? scope)
-    {
-        var image = new Image { Stretch = Stretch.UniformToFill, Width = 96, Height = 128 };
-        var coverGrid = new Grid { Width = 96, Height = 128, ClipToBounds = true };
-        coverGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
-        coverGrid.Children.Add(image);
-        _ = LoadCoverAsync(item.Cover, image, scope, 240);
-
-        var row = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) };
-        row.Children.Add(Text(item.Title, 16, true));
-        row.Children.Add(Text($"{item.SeasonTypeText} · {item.CardSubText} · {item.Badge}", 12));
-        row.Children.Add(Button("详情与选集", async () => { var d = await api.GetBangumiDetailAsync(item.SeasonId); if (!d.ok || d.data is null) throw new InvalidOperationException(d.err); ShowBangumiDetails(list, d.data); }, accent: true));
-
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
-        grid.Children.Add(new Border { Child = coverGrid, CornerRadius = new CornerRadius(8), ClipToBounds = true });
-        Grid.SetColumn(row, 1);
-        grid.Children.Add(row);
-        return CardBorder(grid, new Thickness(12));
-    }
-
+    // ---- REBUILT BANGUMI PAGE (3:4 Poster Wall + Infinite Scroll + Inline Detail Page with Poster & Episode Grid) ----
     private Control Bangumi()
     {
-        var scope = new PageScope(); var list = new StackPanel { Spacing = 12 }; var info = Text("正在加载番剧…", 12.5); int page = 1; bool mine = false; bool busy = false;
-        async Task Load()
+        var scope = new PageScope();
+        var root = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 12 };
+        root.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+
+        var wall = new CardWallPanel { MinCardWidth = 172, ColumnGap = 16, RowGap = 18 };
+        var spinner = new LoadingRing(28) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 20) };
+        var info = Text("", 12.5);
+        info.HorizontalAlignment = HorizontalAlignment.Center;
+
+        bool mine = false;
+        int page = 0;
+        bool busy = false;
+        bool hasMore = true;
+
+        var recBtn = new Button { Content = "番剧推荐", Padding = new Thickness(14, 6) };
+        var mineBtn = new Button { Content = "我的追番", Padding = new Thickness(14, 6) };
+        void SyncModeButtons()
         {
-            if (busy) return; busy = true;
+            recBtn.Classes.Set("accent-btn", !mine);
+            mineBtn.Classes.Set("accent-btn", mine);
+        }
+
+        async Task OpenBangumiAsync(BangumiItem item)
+        {
+            report("正在加载番剧详情…");
+            var d = await api.GetBangumiDetailAsync(item.SeasonId);
+            if (!d.ok || d.data is null) { report(d.err ?? "读取番剧详情失败"); return; }
+            var detailView = BuildBangumiDetailView(d.data);
+            if (openEmbedded is not null) openEmbedded(d.data.Title, detailView);
+            else if (MainOwner is { } w)
+            {
+                var win = new Window { Title = d.data.Title, Width = 860, Height = 660, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+                win.Content = MacTheme.WrapDialog(win, detailView, d.data.Title);
+                await win.ShowDialog(w);
+            }
+        }
+
+        async Task LoadMore(bool reset)
+        {
+            if (busy || !scope.Active || (!reset && !hasMore)) return;
+            if (mine && !SessionManager.Instance.HasLogin) { info.Text = "请先登录后查看我的追番"; wall.Children.Clear(); return; }
+            busy = true;
+            if (reset) { scope.ResetCovers(); page = 0; hasMore = true; wall.Children.Clear(); spinner.IsActive = true; info.Text = ""; }
             try
             {
+                int nextPage = page + 1;
                 List<BangumiItem>? items; string? error; bool ok;
-                if (mine) { var r = await api.GetMyBangumiAsync(MyMid, page); (ok, error, items) = (r.ok, r.err, r.items); }
-                else { var r = await api.GetBangumiRecommendAsync(page); (ok, error, items) = (r.ok, r.err, r.items); }
-                if (!scope.Active) return; if (!ok) throw new InvalidOperationException(error);
-                scope.ResetCovers();
-                list.Children.Clear();
-                foreach (var item in items ?? new()) list.Children.Add(BangumiRow(item, list, scope));
-                info.Text = (mine ? "我的追番" : "番剧推荐") + $" · 第 {page} 页";
+                if (mine) { var r = await api.GetMyBangumiAsync(MyMid, nextPage); (ok, error, items) = (r.ok, r.err, r.items); }
+                else { var r = await api.GetBangumiRecommendAsync(nextPage); (ok, error, items) = (r.ok, r.err, r.items); }
+                if (!scope.Active) return;
+                if (!ok) throw new InvalidOperationException(error ?? "读取番剧失败");
+                page = nextPage;
+                var list = items ?? new();
+                foreach (var item in list)
+                    wall.Children.Add(new BangumiCardControl(item, OpenBangumiAsync, saveCover, scope.Cancel.Token));
+                hasMore = list.Count >= 12;
+                info.Text = wall.Children.Count == 0 ? "暂无番剧" : (hasMore ? $"已加载 {wall.Children.Count} 部 · 向下滑动加载更多" : $"共 {wall.Children.Count} 部");
             }
             catch (Exception ex) { if (scope.Active) info.Text = ex.Message; }
-            finally { busy = false; }
+            finally { spinner.IsActive = false; busy = false; }
         }
-        var bar = new WrapPanel(); bar.Children.Add(Button("番剧推荐", async () => { if (busy) return; mine = false; page = 1; await Load(); })); bar.Children.Add(Button("我的追番", async () => { if (busy) return; mine = true; page = 1; await Load(); }));
-        bar.Children.Add(Button("上一页", async () => { if (busy || page <= 1) return; page--; await Load(); })); bar.Children.Add(Button("下一页", async () => { if (busy) return; page++; await Load(); }));
-        scope.Body.Children.Add(bar); scope.Body.Children.Add(info); scope.Body.Children.Add(list); _ = Load(); return scope.Body;
+
+        recBtn.Click += async (_, _) => { mine = false; SyncModeButtons(); await LoadMore(true); };
+        mineBtn.Click += async (_, _) => { mine = true; SyncModeButtons(); await LoadMore(true); };
+        SyncModeButtons();
+
+        var topBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        topBar.Children.Add(recBtn);
+        topBar.Children.Add(mineBtn);
+        root.Children.Add(topBar);
+
+        var inner = new StackPanel { Spacing = 14, Margin = new Thickness(0, 0, 8, 50) };
+        inner.Children.Add(wall); inner.Children.Add(spinner); inner.Children.Add(info);
+        var scroller = new ScrollViewer { Content = inner, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        scroller.ScrollChanged += (_, _) =>
+        {
+            if (busy || !hasMore || scroller.Extent.Height <= 0) return;
+            if (scroller.Extent.Height - scroller.Viewport.Height - scroller.Offset.Y < 380)
+                _ = LoadMore(false);
+        };
+        Grid.SetRow(scroller, 1);
+        root.Children.Add(scroller);
+
+        _ = LoadMore(true);
+        return root;
     }
 
     public Control CreateBangumiResults(List<BangumiItem> items)
     {
-        var scope = new PageScope();
-        var list = new StackPanel { Spacing = 12 };
-        foreach (var item in items) list.Children.Add(BangumiRow(item, list, scope));
-        if (items.Count == 0) list.Children.Add(Text("没有匹配的番剧"));
-        scope.Body.Children.Add(list);
-        return scope.Body;
+        var wall = new CardWallPanel { MinCardWidth = 172, ColumnGap = 16, RowGap = 18 };
+        foreach (var item in items)
+        {
+            wall.Children.Add(new BangumiCardControl(item, async b =>
+            {
+                report("正在加载番剧详情…");
+                var d = await api.GetBangumiDetailAsync(b.SeasonId);
+                if (!d.ok || d.data is null) { report(d.err ?? "读取番剧详情失败"); return; }
+                var view = BuildBangumiDetailView(d.data);
+                if (openEmbedded is not null) openEmbedded(d.data.Title, view);
+            }, saveCover));
+        }
+        if (items.Count == 0) return Text("没有匹配的番剧", 15);
+        return wall;
     }
 
-    private void ShowBangumiDetails(StackPanel list, BangumiDetail detail)
+    public Control BuildBangumiDetailView(BangumiDetail detail)
     {
-        list.Children.Clear(); list.Children.Add(Text(detail.Title, 21, true)); list.Children.Add(Text($"{detail.ScoreText} · {detail.Area} · {detail.Renewal}\n{detail.Evaluate}"));
-        foreach (var episode in detail.Episodes)
+        var root = new StackPanel { Spacing = 18, Margin = new Thickness(0, 0, 10, 40) };
+
+        var posterImg = new Image { Width = 172, Height = 230, Stretch = Stretch.UniformToFill };
+        var posterBox = new Border { Width = 172, Height = 230, CornerRadius = new CornerRadius(12), ClipToBounds = true, Child = posterImg };
+        posterBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+        _ = CoverLoader.LoadAsync(detail.Cover, posterImg, 360);
+
+        var infoStack = new StackPanel { Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        infoStack.Children.Add(Text(detail.Title, 22, true));
+        infoStack.Children.Add(Text(string.Join("  ·  ", new[] { detail.ScoreText, detail.Area, detail.Renewal }.Where(x => !string.IsNullOrWhiteSpace(x))), 13));
+        var eval = Text(detail.Evaluate, 13);
+        eval.MaxLines = 5; eval.TextTrimming = TextTrimming.CharacterEllipsis;
+        infoStack.Children.Add(eval);
+
+        var latest = detail.Episodes.LastOrDefault(e => e.IsAired && !string.IsNullOrWhiteSpace(e.Bvid));
+        if (latest is not null)
         {
-            var e = episode;
-            list.Children.Add(Button(e.DisplayTitle + " · " + e.Duration + (e.IsAired ? "" : " · 未播出"), async () => { if (!e.IsAired || string.IsNullOrWhiteSpace(e.Bvid)) throw new InvalidOperationException("该集尚未播出或没有可用稿件"); await play(new VideoItem { Bvid = e.Bvid, Title = e.DisplayTitle, Cover = e.Cover }); }));
+            var playLatest = new Button { Content = $"▶ 播放最新：{latest.DisplayTitle}", Padding = new Thickness(16, 8), HorizontalAlignment = HorizontalAlignment.Left };
+            playLatest.Classes.Add("accent-btn");
+            playLatest.Click += async (_, _) => await play(new VideoItem { Bvid = latest.Bvid, Title = $"{detail.Title} · {latest.DisplayTitle}", Cover = latest.Cover });
+            infoStack.Children.Add(playLatest);
         }
+
+        var headerGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 20 };
+        headerGrid.Children.Add(posterBox);
+        Grid.SetColumn(infoStack, 1); headerGrid.Children.Add(infoStack);
+        root.Children.Add(CardBorder(headerGrid, new Thickness(18)));
+
+        root.Children.Add(Text($"选集（共 {detail.Episodes.Count} 集）", 16, true));
+        var epWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 10, LineSpacing = 10 };
+        foreach (var ep in detail.Episodes)
+        {
+            var e = ep;
+            var btn = new Button
+            {
+                Content = e.DisplayTitle + (e.IsAired ? "" : " · 未播"),
+                MinWidth = 110,
+                Padding = new Thickness(12, 8),
+                IsEnabled = e.IsAired && !string.IsNullOrWhiteSpace(e.Bvid)
+            };
+            ToolTip.SetTip(btn, $"{e.DisplayTitle} ({e.Duration})");
+            btn.Click += async (_, _) => await play(new VideoItem { Bvid = e.Bvid, Title = $"{detail.Title} · {e.DisplayTitle}", Cover = e.Cover });
+            epWrap.Children.Add(btn);
+        }
+        root.Children.Add(epWrap);
+
+        return new ScrollViewer { Content = root, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
     }
 
     private static void OpenUrl(string value)
