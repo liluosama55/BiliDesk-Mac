@@ -24,6 +24,7 @@ struct Descriptor: Decodable {
     var qualityQn: Int?
     var qualityOptions: [QualityOption]?
     var backupUrls: [String]?
+    var audioBackupUrls: [String]?
     var cacheDirectory: String?
     var progressiveUrl: String?
     var chromeHideSeconds: Double?
@@ -2923,11 +2924,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
     // Stage DASH streams before composition: remote MP4 composition support varies by OS/CDN.
     // A single local composition provides one clock for controls, seeking, buffering and rate.
-    func stage(_ source: URL, name: String, headers: [String: String], directory: URL) async throws -> URL {
+    func stage(_ source: URL, name: String, headers: [String: String], directory: URL, backups: [URL] = []) async throws -> URL {
         if source.isFileURL { return source }
-        var request = URLRequest(url: source)
-        request.timeoutInterval = 300
-        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let candidates = ([source] + backups).reduce(into: [URL]()) { acc, u in
+            if !acc.contains(u) { acc.append(u) }
+        }
         let delegate = DownloadProgress { [weak self] received, expected in
             Task { @MainActor in
                 guard let self, !self.finished else { return }
@@ -2937,17 +2938,35 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
         }
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 180
+        config.timeoutIntervalForRequest = candidates.count > 1 ? 20 : 180
         config.timeoutIntervalForResource = 1200
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (download, response) = try await session.download(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw PlayerError(message: "媒体下载失败 HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+        var lastError: Error = PlayerError(message: "媒体下载失败 HTTP 0")
+        for candidate in candidates {
+            var request = URLRequest(url: candidate)
+            request.timeoutInterval = 300
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            // Bilibili / Akamai / cosov edge nodes reject full-file requests without a Range header (HTTP 403 / 567).
+            if request.value(forHTTPHeaderField: "Range") == nil {
+                request.setValue("bytes=0-", forHTTPHeaderField: "Range")
+            }
+            do {
+                let (download, response) = try await session.download(for: request)
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    let destination = directory.appendingPathComponent(name)
+                    try? FileManager.default.removeItem(at: destination)
+                    try FileManager.default.moveItem(at: download, to: destination)
+                    return destination
+                }
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                try? FileManager.default.removeItem(at: download)
+                lastError = PlayerError(message: "媒体下载失败 HTTP \(code)")
+            } catch {
+                lastError = error
+            }
         }
-        let destination = directory.appendingPathComponent(name)
-        try FileManager.default.moveItem(at: download, to: destination)
-        return destination
+        throw lastError
     }
 
     func prepare(_ descriptor: Descriptor, relativeTo base: URL) async throws -> AVAsset {
@@ -2982,10 +3001,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if let cached = VideoCache.existing(descriptor) { return AVURLAsset(url:cached) }
         let videoURL = try url(descriptor.videoUrl, relativeTo: base)
         let requestHeaders = headers(descriptor)
+        let videoBackups = (descriptor.backupUrls ?? []).compactMap { try? url($0, relativeTo: base) }
+        let audioBackups = (descriptor.audioBackupUrls ?? []).compactMap { try? url($0, relativeTo: base) }
         guard let audio = descriptor.audioUrl, !audio.isEmpty else {
             if VideoCache.location(descriptor) != nil {
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("BiliDeskPlayer-\(UUID().uuidString)",isDirectory:true); try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true); tempDirectory = directory
-                let staged = try await stage(videoURL,name:"video.mp4",headers:requestHeaders,directory:directory); let asset = AVURLAsset(url:staged)
+                let staged = try await stage(videoURL,name:"video.mp4",headers:requestHeaders,directory:directory,backups:videoBackups); let asset = AVURLAsset(url:staged)
                 if let cached = await VideoCache.store(asset,descriptor:descriptor) { return AVURLAsset(url:cached) }; return asset
             }
             return AVURLAsset(url: videoURL, options: ["AVURLAssetHTTPHeaderFieldsKey": requestHeaders])
@@ -2995,8 +3016,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         tempDirectory = directory
         status.stringValue = "正在准备独立音视频流（首次播放需下载完成）…"
-        async let videoFile = stage(videoURL, name: "video.mp4", headers: requestHeaders, directory: directory)
-        async let audioFile = stage(audioURL, name: "audio.m4a", headers: requestHeaders, directory: directory)
+        async let videoFile = stage(videoURL, name: "video.mp4", headers: requestHeaders, directory: directory, backups: videoBackups)
+        async let audioFile = stage(audioURL, name: "audio.m4a", headers: requestHeaders, directory: directory, backups: audioBackups)
         let (v, a) = try await (videoFile, audioFile)
         let videoAsset = AVURLAsset(url: v)
         let audioAsset = AVURLAsset(url: a)
@@ -3088,7 +3109,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         } else if let item = player.currentItem, item.status == .readyToPlay, item.presentationSize.width > 0 {
             hasFrame = true; if firstFrameSeconds == nil { firstFrameSeconds = Date().timeIntervalSince(startedAt) }
         }
-        if !hasFrame && !preloading && !streamingAssets.isEmpty && Date().timeIntervalSince(startedAt) > 20 { fail("流式首帧等待超时"); return }
+        if !hasFrame && !preloading && !streamingAssets.isEmpty && Date().timeIntervalSince(startedAt) > 35 { fail("流式首帧等待超时"); return }
         if hasFrame, let item = player.currentItem {
             let buffered = item.loadedTimeRanges.map { CMTimeRangeGetEnd($0.timeRangeValue).seconds - time.seconds }.max() ?? 0
             if selfTest || buffered >= 30 || item.duration.seconds - time.seconds <= 1 { startBackgroundCache() }
@@ -3143,8 +3164,16 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             load(retry,preload:true); return
         }
         if !selfTest, VideoCache.hit, var fresh = descriptor { VideoCache.invalidate(fresh); fresh.cacheDirectory = nil; load(fresh); return }
-        if !muxedHDR, !selfTest, var next = descriptor, let replacement = next.backupUrls?.first {
-            next.backupUrls = Array((next.backupUrls ?? []).dropFirst().prefix(3)); next.videoUrl = replacement; next.progressiveUrl = nil
+        if !muxedHDR, !selfTest, var next = descriptor, (next.backupUrls?.isEmpty == false || next.audioBackupUrls?.isEmpty == false) {
+            if let replacement = next.backupUrls?.first {
+                next.backupUrls = Array((next.backupUrls ?? []).dropFirst().prefix(3))
+                next.videoUrl = replacement
+            }
+            if let audioReplacement = next.audioBackupUrls?.first {
+                next.audioBackupUrls = Array((next.audioBackupUrls ?? []).dropFirst().prefix(3))
+                next.audioUrl = audioReplacement
+            }
+            next.progressiveUrl = nil
             let position = player.currentTime().seconds; if position.isFinite && position >= 3 { next.resumeSeconds = Int64(position) }
             load(next); return
         }

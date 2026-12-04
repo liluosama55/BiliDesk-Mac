@@ -172,15 +172,22 @@ public sealed partial class FeaturePages
     private static Task LoadCoverAsync(string? url, Image target, PageScope? scope, int decodeWidth = 420)
         => CoverLoader.LoadAsync(url, target, decodeWidth, scope?.Cancel.Token ?? CancellationToken.None);
 
-    private Control LoginRequired() => CardBorder(new StackPanel
+    private Control LoginRequired()
     {
-        Spacing = 8,
-        Children =
+        var loginBtn = new Button { Content = "立即登录", Padding = new Thickness(24, 8), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        loginBtn.Classes.Add("accent-btn");
+        loginBtn.Click += async (_, _) => { if (openAccount is not null) await openAccount(); };
+        return CardBorder(new StackPanel
         {
-            Text("需要登录账号", 18, true),
-            Text("请先点击左侧头像扫码登录或网页登录，再刷新此页面。", 13.5)
-        }
-    }, new Thickness(22));
+            Spacing = 10,
+            Children =
+            {
+                Text("需要登录账号", 18, true),
+                Text("请先扫码登录或使用官方网页登录哔哩哔哩账号。", 13.5),
+                loginBtn
+            }
+        }, new Thickness(22));
+    }
 
     public Control Create(string section) => section switch
     {
@@ -207,7 +214,7 @@ public sealed partial class FeaturePages
         "动态" => SessionManager.Instance.HasLogin ? Dynamics() : LoginRequired(),
         "关注" => SessionManager.Instance.HasLogin ? Followings() : LoginRequired(),
         "消息" => SessionManager.Instance.HasLogin ? Messages() : LoginRequired(),
-        "我的" => SessionManager.Instance.HasLogin ? Mine() : LoginRequired(),
+        "我的" => Mine(),
         "番剧" => Bangumi(),
         _ => Text("页面不存在")
     };

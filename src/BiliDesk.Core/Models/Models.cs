@@ -456,6 +456,7 @@ public class DashStreams
 
     public long AudioBandwidth { get; set; }
     public string AudioCodecs { get; set; } = "";
+    public List<string> AudioBackupUrls { get; set; } = new();
 
     /// <summary>按码率估算的文件总大小(字节)。用来决定"这么大的片子不值得为它占本地缓存"</summary>
     public long EstimatedBytes =>

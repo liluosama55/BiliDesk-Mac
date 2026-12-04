@@ -49,7 +49,10 @@ public class ApiClient : IDisposable
         AutomaticDecompression = DecompressionMethods.All,
         AllowAutoRedirect = true,
         UseCookies = false,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        ConnectTimeout = TimeSpan.FromSeconds(8),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(3),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+        EnableMultipleHttp2Connections = true
     }) { }
 
     // Injectable transport keeps search contract tests offline and deterministic.
@@ -102,8 +105,9 @@ public class ApiClient : IDisposable
             // Referer 逐请求设置: 部分接口(如空间)校验 Referer 域名
             req.Headers.TryAddWithoutValidation("Referer", referer ?? "https://www.bilibili.com/");
 
-            using var resp = await _http.SendAsync(req);
-            text = await resp.Content.ReadAsStringAsync();
+            using var reqCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var resp = await _http.SendAsync(req, reqCts.Token);
+            text = await resp.Content.ReadAsStringAsync(reqCts.Token);
             int code;
             string? msg;
             JsonElement? data;
@@ -169,9 +173,16 @@ public class ApiClient : IDisposable
 
             return (code, msg, data);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            return (-1, "网络请求失败: " + ex.Message, null);
+            if (allowRetry)
+            {
+                await Task.Delay(350);
+                return await GetJsonAsync(url, ps, sign: sign, allowRetry: false,
+                    referer: referer, fingerprint: fingerprint, payloadKey: payloadKey,
+                    riskRetries: riskRetries);
+            }
+            return (-1, ex is TaskCanceledException ? "网络请求超时，请稍后重试" : "网络请求失败: " + ex.Message, null);
         }
         catch (JsonException)
         {
@@ -2060,6 +2071,7 @@ public class ApiClient : IDisposable
                     }
                 }
 
+                List<string> audioBackups = new();
                 if (dash.TryGetProperty("audio", out var audios) && audios.ValueKind == JsonValueKind.Array)
                 {
                     // 选码率最高的音轨(码率高的那条通常带更好的编码参数), 线路同样避开 mcdn。
@@ -2085,6 +2097,7 @@ public class ApiClient : IDisposable
                         bestBw = bw;
                         // 音轨复用视频那次测速的结果, 不单独测速(见 SelectSecondaryUrl 的说明)
                         audioUrl = CdnService.Instance.SelectSecondaryUrl(acands[0], acands);
+                        audioBackups = acands.Where(c => !string.Equals(c, audioUrl, StringComparison.Ordinal)).Distinct(StringComparer.Ordinal).ToList();
                         chosenAudio = a;
                     }
                 }
@@ -2108,7 +2121,8 @@ public class ApiClient : IDisposable
                             VideoWidth = GetInt(v, "width"),
                             VideoHeight = GetInt(v, "height"),
                             AudioBandwidth = GetLong(au, "bandwidth"),
-                            AudioCodecs = GetStr(au, "codecs")
+                            AudioCodecs = GetStr(au, "codecs"),
+                            AudioBackupUrls = audioBackups
                         };
                     }
                     return (true, null, videoUrl, backups, dur, qualities, chosenQn, audioUrl, remux);
@@ -5144,9 +5158,11 @@ public class ApiClient : IDisposable
                     foreach (var m in arr.EnumerateArray())
                     {
                         if (m.ValueKind != JsonValueKind.Object) continue;
-                        // 失效视频的 title 为 "已失效视频", bvid 为空 —— 跳过, 否则点开是空窗
+                        // 失效视频可能是 bvid 为空、attr != 0（如 9）或标题为“已失效视频” —— 跳过以免连播失败
                         var bvid = GetStr(m, "bvid");
-                        if (string.IsNullOrEmpty(bvid)) continue;
+                        var rawTitle = GetStr(m, "title").StripHtml();
+                        var attr = GetIntSafe(m, "attr");
+                        if (string.IsNullOrEmpty(bvid) || attr != 0 || rawTitle == "已失效视频") continue;
                         // 播放量藏在 cnt_info.play 里(upper 也可能为空, 用 upper.name 兜底)
                         var author = GetStr(m, "upper");
                         if (author.Length == 0) author = GetUpperName(m);

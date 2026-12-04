@@ -2,9 +2,9 @@
 
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 
-**v1.1.0 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.1.1 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.0-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.1-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -15,6 +15,13 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.1.1 修复更新
+
+- **修复未登录时无法触发登录的问题**：
+  - 「我的」页面未登录时直接展示带「去登录」按钮的引导界面，不再被提前拦截。
+  - 「动态 / 关注 / 消息」未登录提示卡片新增「立即登录」按钮，并修正过时的“点击左侧头像”文案。
+  - 扫码或网页登录/退出账号后自动清空页面缓存并刷新当前需要登录的页面。
 
 ## v1.1.0 更新亮点
 
@@ -35,7 +42,7 @@
 ## 安装与开始使用
 
 1. 退出旧版主窗口和独立播放器。
-2. 从源码构建或打开 `BiliDesk-Mac-1.1.0-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
+2. 从源码构建或打开 `BiliDesk-Mac-1.1.1-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
 3. 在访达启动应用。首次启动遇到开发者提示，可在“系统设置 → 隐私与安全性”选择“仍要打开”，保持系统整体防护开启。
 4. 首页浏览热门，输入关键词、BV 号、视频链接或 B 站短链搜索。搜索类型支持视频、直播、番剧与观看历史。
 5. 左下角扫码登录，或选择“官方网页登录 / 补全会话”；网页密码和验证码由 B 站官方页面处理。

@@ -1987,20 +1987,20 @@ public sealed class MainWindow : Window
             cachedUserAvatar = null;
             cachedFavFolders.Clear();
             featurePageCache.Clear();
-            if (section == "我的") _ = LoadPageAsync(forceRefresh: true);
+            if (section is "我的" or "动态" or "关注" or "消息" or "历史" or "收藏" or "稍后再看") _ = LoadPageAsync(forceRefresh: true);
             return;
         }
         var user = await api.GetUserStateAsync();
         if (user.ok && user.data?.IsLogin == true)
         {
             cachedUser = user.data;
-            featurePageCache.Remove("我的");
+            featurePageCache.Clear();
             if (!string.IsNullOrWhiteSpace(user.data.Face))
             {
                 var bmp = await CoverLoader.LoadBitmapAsync(user.data.Face, decodeWidth: 96);
                 if (!closed && bmp is not null) cachedUserAvatar = bmp;
             }
-            if (section == "我的") _ = LoadPageAsync(forceRefresh: true);
+            if (section is "我的" or "动态" or "关注" or "消息" or "历史" or "收藏" or "稍后再看") _ = LoadPageAsync(forceRefresh: true);
         }
     }
 

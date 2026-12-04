@@ -21,8 +21,29 @@ public sealed class ProgressiveStreamServer : IDisposable
     private static bool UseMuxedHdr(PlaybackDescriptor d) => d.qualityQn == 125;
     private readonly Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks;
     private readonly Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues;
-    private sealed record Source(PlaybackDescriptor Descriptor, Lazy<Task<(Mp4Index Video, Mp4Index Audio)>> Index,
-        Lazy<Task<List<SubtitleTrackInfo>>> Subtitles, Lazy<Task<byte[]>> MuxInit);
+    private sealed class Source {
+        public PlaybackDescriptor Descriptor { get; }
+        public Lazy<Task<List<SubtitleTrackInfo>>> Subtitles { get; }
+        public Lazy<Task<byte[]>> MuxInit { get; }
+        public volatile string? PreferredVideoUrl;
+        public volatile string? PreferredAudioUrl;
+        private readonly object indexLock = new();
+        private Task<(Mp4Index Video, Mp4Index Audio)>? indexTask;
+        private readonly Func<Source, Task<(Mp4Index Video, Mp4Index Audio)>> indexFactory;
+        public Source(PlaybackDescriptor descriptor, Func<Source, Task<(Mp4Index Video, Mp4Index Audio)>> indexFactory,
+            Lazy<Task<List<SubtitleTrackInfo>>> subtitles, Func<Source, Task<byte[]>> muxInitFactory) {
+            Descriptor = descriptor; this.indexFactory = indexFactory; Subtitles = subtitles;
+            MuxInit = new Lazy<Task<byte[]>>(() => muxInitFactory(this));
+        }
+        public Task<(Mp4Index Video, Mp4Index Audio)> GetIndexAsync() {
+            lock (indexLock) {
+                if (indexTask is null || indexTask.IsFaulted || indexTask.IsCanceled) {
+                    indexTask = indexFactory(this);
+                }
+                return indexTask;
+            }
+        }
+    }
     public ProgressiveStreamServer(
         Func<string, long, CancellationToken, Task<List<SubtitleTrackInfo>>>? subtitleTracks = null,
         Func<string, CancellationToken, Task<List<SubtitleCue>>>? subtitleCues = null) {
@@ -39,13 +60,12 @@ public sealed class ProgressiveStreamServer : IDisposable
         if (!Uri.TryCreate(d.videoUrl,UriKind.Absolute,out var v) || v.Scheme is not ("http" or "https") || !Uri.TryCreate(d.audioUrl,UriKind.Absolute,out var a) || a.Scheme is not ("http" or "https")) return null;
         if (sources.Count >= 16) sources.Clear();
         string id = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
-        var index = new Lazy<Task<(Mp4Index Video,Mp4Index Audio)>>(async () => {
-            var video = ReadIndex(d,false); var audio = ReadIndex(d,true);
-            await Task.WhenAll(video,audio); return (await video,await audio);
-        });
         sources[id] = new(
             d,
-            index,
+            async s => {
+                var video = ReadIndex(s, false); var audio = ReadIndex(s, true);
+                await Task.WhenAll(video, audio); return (await video, await audio);
+            },
             new Lazy<Task<List<SubtitleTrackInfo>>>(async () => {
                 if (subtitleTracks is null || string.IsNullOrWhiteSpace(d.bvid) || d.cid <= 0) return new();
                 try {
@@ -53,13 +73,13 @@ public sealed class ProgressiveStreamServer : IDisposable
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(2500));
                     return (await subtitleTracks(d.bvid, d.cid, timeout.Token)).Take(8).ToList();
                 } catch { return new(); }
-            }), new Lazy<Task<byte[]>>(async () => {
-                var tracks = await index.Value;
+            }), async s => {
+                var tracks = await s.GetIndexAsync();
                 var video = ReadExactRange(d, false, 0, tracks.Video.InitLength, stop.Token);
                 var audio = ReadExactRange(d, true, 0, tracks.Audio.InitLength, stop.Token);
                 await Task.WhenAll(video, audio);
                 return FragmentedMp4Muxer.Initialization(await video, await audio);
-            }));
+            });
         return (root + id + (UseMuxedHdr(d) ? "/muxed.m3u8" : "/master.m3u8"), root + id + "/video.mp4", root + id + "/audio.mp4");
     }
     public string? Add(PlaybackDescriptor d) => AddWithDirect(d)?.MasterUrl;
@@ -70,29 +90,52 @@ public sealed class ProgressiveStreamServer : IDisposable
         var r = new HttpRequestMessage(HttpMethod.Get,audio ? d.audioUrl : d.videoUrl);
         r.Headers.TryAddWithoutValidation("Referer",d.referer); r.Headers.TryAddWithoutValidation("User-Agent",d.userAgent); return r;
     }
-    private async Task<Mp4Index> ReadIndex(PlaybackDescriptor d,bool audio) {
-        // Fast path: 64 KiB covers most videos; long 4K/HDR documentaries (40+ min) can have larger moov+sidx up to 512 KiB.
-        foreach (int probeSize in new[] { 65536, 524288 }) {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            using var req = Request(d,audio); req.Headers.Range = new RangeHeaderValue(0, probeSize - 1);
-            using var res = await client.SendAsync(req,HttpCompletionOption.ResponseHeadersRead,timeout.Token); res.EnsureSuccessStatusCode();
-            await using var stream = await res.Content.ReadAsStreamAsync(timeout.Token);
-            var bytes = new byte[probeSize]; int count = 0;
-            while (count < bytes.Length) { int n = await stream.ReadAsync(bytes.AsMemory(count),timeout.Token); if (n==0) break; count+=n; }
-            try { return Mp4Index.Parse(bytes.AsSpan(0,count)); }
-            catch (InvalidDataException) when (probeSize < 524288 && count == probeSize) { /* Retry with larger probe window. */ }
+    private static List<string> CandidateUrls(PlaybackDescriptor d, bool audio, string? preferred = null) {
+        var list = new List<string>();
+        if (!string.IsNullOrEmpty(preferred)) list.Add(preferred);
+        var primary = audio ? d.audioUrl : d.videoUrl;
+        if (!string.IsNullOrEmpty(primary)) list.Add(primary);
+        var backups = audio ? d.audioBackupUrls : d.backupUrls;
+        if (backups is { Count: > 0 }) list.AddRange(backups.Where(u => !string.IsNullOrEmpty(u)).Take(3));
+        return list.Distinct(StringComparer.Ordinal).ToList();
+    }
+    private async Task<Mp4Index> ReadIndex(Source source, bool audio) {
+        var d = source.Descriptor;
+        var urls = CandidateUrls(d, audio, audio ? source.PreferredAudioUrl : source.PreferredVideoUrl);
+        Exception? last = null;
+        foreach (var url in urls) {
+            var target = audio ? d with { audioUrl = url } : d with { videoUrl = url };
+            try {
+                // Fast path: 64 KiB covers most videos; long 4K/HDR documentaries (40+ min) can have larger moov+sidx up to 512 KiB.
+                foreach (int probeSize in new[] { 65536, 524288 }) {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(urls.Count > 1 ? 5 : 10));
+                    using var req = Request(target, audio); req.Headers.Range = new RangeHeaderValue(0, probeSize - 1);
+                    using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token); res.EnsureSuccessStatusCode();
+                    await using var stream = await res.Content.ReadAsStreamAsync(timeout.Token);
+                    var bytes = new byte[probeSize]; int count = 0;
+                    while (count < bytes.Length) { int n = await stream.ReadAsync(bytes.AsMemory(count), timeout.Token); if (n == 0) break; count += n; }
+                    try {
+                        var parsed = Mp4Index.Parse(bytes.AsSpan(0, count));
+                        if (audio) source.PreferredAudioUrl = url; else source.PreferredVideoUrl = url;
+                        return parsed;
+                    }
+                    catch (InvalidDataException) when (probeSize < 524288 && count == probeSize) { /* Retry with larger probe window. */ }
+                }
+            } catch (Exception ex) when (!stop.Token.IsCancellationRequested && ex is (HttpRequestException or IOException or OperationCanceledException or InvalidDataException)) {
+                last = ex;
+            }
         }
-        throw new InvalidDataException("No supported MP4 segment index in first 512 KiB");
+        throw last ?? new InvalidDataException("No supported MP4 segment index in first 512 KiB");
     }
     private static async Task<byte[]> ReadExactRange(PlaybackDescriptor d, bool audio, long start, long length, CancellationToken token) {
         if (length is <= 0 or > MaxFragmentBytes) throw new InvalidDataException("MP4 range exceeds fragment limit");
         long end = checked(start + length - 1);
-        // A failed video CDN range may be retried against the same representation's backup CDN.
-        var urls = (audio ? Array.Empty<string>() : (d.backupUrls ?? new()).Take(2)).Prepend(audio ? d.audioUrl! : d.videoUrl);
+        // A failed CDN range may be retried against the same representation's backup CDN.
+        var urls = CandidateUrls(d, audio);
         Exception? last = null;
         foreach (var url in urls) {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(8));
+            timeout.CancelAfter(TimeSpan.FromSeconds(urls.Count > 1 ? 6 : 10));
             try {
                 using var req = Request(audio ? d with { audioUrl = url } : d with { videoUrl = url }, audio);
                 req.Headers.Range = new RangeHeaderValue(start, end);
@@ -128,7 +171,7 @@ public sealed class ProgressiveStreamServer : IDisposable
     }
 
     private async Task ServeMux(HttpListenerContext c, Source source, string name) {
-        var index = await source.Index.Value;
+        var index = await source.GetIndexAsync();
         if (name == "muxed.m3u8" || name == "muxed-init.mp4") {
             bool playlist = name == "muxed.m3u8";
             var bytes = playlist ? Encoding.UTF8.GetBytes(MuxPlaylist(index.Video, index.Audio)) : await source.MuxInit.Value;
@@ -170,12 +213,11 @@ public sealed class ProgressiveStreamServer : IDisposable
                 if (!string.IsNullOrEmpty(rawRange)) {
                     if (!RangeHeaderValue.TryParse(rawRange, out range) || range.Ranges.Count != 1) { c.Response.StatusCode = 416; return; }
                 }
-                var urls = (isAudio ? Array.Empty<string>() : (source.Descriptor.backupUrls ?? new()).Take(2))
-                    .Prepend(isAudio ? source.Descriptor.audioUrl! : source.Descriptor.videoUrl);
+                var urls = CandidateUrls(source.Descriptor, isAudio, isAudio ? source.PreferredAudioUrl : source.PreferredVideoUrl);
                 HttpResponseMessage? upstream = null;
                 foreach (var url in urls) {
                     using var headTimeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-                    headTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                    headTimeout.CancelAfter(TimeSpan.FromSeconds(urls.Count > 1 ? 5 : 12));
                     try {
                         using var req = Request(isAudio ? source.Descriptor with { audioUrl = url } : source.Descriptor with { videoUrl = url }, isAudio);
                         if (isHead) req.Method = HttpMethod.Head;
@@ -183,6 +225,7 @@ public sealed class ProgressiveStreamServer : IDisposable
                         var candidate = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headTimeout.Token);
                         if (candidate.StatusCode is HttpStatusCode.PartialContent or HttpStatusCode.OK) {
                             upstream = candidate;
+                            if (isAudio) source.PreferredAudioUrl = url; else source.PreferredVideoUrl = url;
                             break;
                         }
                         candidate.Dispose();
@@ -236,7 +279,7 @@ public sealed class ProgressiveStreamServer : IDisposable
             }
             if (parts[1].StartsWith("sub_", StringComparison.Ordinal) && parts[1].EndsWith(".m3u8", StringComparison.Ordinal)) {
                 if (!int.TryParse(parts[1][4..^5], out int idx)) { c.Response.StatusCode = 404; return; }
-                var indexesSub = await source.Index.Value;
+                var indexesSub = await source.GetIndexAsync();
                 var subs = await source.Subtitles.Value;
                 if (idx < 0 || idx >= subs.Count) { c.Response.StatusCode = 404; return; }
                 double total = Math.Max(1, indexesSub.Video.Segments.Sum(s => s.Seconds));
@@ -246,7 +289,7 @@ public sealed class ProgressiveStreamServer : IDisposable
                 c.Response.ContentType = "application/vnd.apple.mpegurl"; c.Response.ContentLength64 = subBytes.Length;
                 await c.Response.OutputStream.WriteAsync(subBytes, stop.Token); return;
             }
-            var indexes = await source.Index.Value;
+            var indexes = await source.GetIndexAsync();
             string text;
             if (parts[1] == "master.m3u8") {
                 var subs = await source.Subtitles.Value;
