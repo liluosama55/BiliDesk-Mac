@@ -49,6 +49,21 @@ struct LiveEmoticonsResponse: Decodable {
     var error: String? = nil
     var packages: [LiveEmoticonPackage]? = nil
 }
+struct LiveSuperChatItem: Decodable, Equatable {
+    var id: Int64
+    var userName: String
+    var userFace: String
+    var message: String
+    var price: Int
+    var startTime: Int64
+    var endTime: Int64
+    var duration: Int
+    var bgColor: String
+    var bgBottomColor: String
+    var medalName: String? = nil
+    var medalLevel: Int? = nil
+    var medalColor: UInt32? = nil
+}
 struct LiveDanmakuItem: Decodable {
     var id: Int64
     var text: String
@@ -64,6 +79,9 @@ struct LiveDanmakuItem: Decodable {
     var stickerWidth: Int? = nil
     var stickerHeight: Int? = nil
     var emotes: [String: LiveEmoteInfo]? = nil
+    var userFace: String? = nil
+    var scBgColor: String? = nil
+    var scBgBottomColor: String? = nil
 }
 struct LiveRoomSnapshot: Decodable {
     var roomId: Int64
@@ -81,6 +99,7 @@ struct LiveDanmakuBatch: Decodable {
     var items: [LiveDanmakuItem]
     var options: DanmakuOptions
     var room: LiveRoomSnapshot? = nil
+    var superChats: [LiveSuperChatItem]? = nil
 }
 
 /// Rasterize each caption once and animate it on the CoreAnimation GPU render server

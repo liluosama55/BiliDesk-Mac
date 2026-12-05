@@ -2220,6 +2220,18 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
     private let statusLabel = NSTextField(labelWithString: "连接中…")
     private let clearBtn = NSButton(title: "清空", target: nil, action: nil)
 
+    // ---- Pinned Super Chat (SC / 醒目留言) Bar & Expandable Detail Card ----
+    private let scSectionStack = NSStackView()
+    private let scScrollView = NSScrollView()
+    private let scPillStack = NSStackView()
+    private let scDetailCard = NSView()
+    private var scSectionZeroHeight: NSLayoutConstraint?
+    private var activeSuperChats: [LiveSuperChatItem] = []
+    private var selectedSuperChatId: Int64?
+    private var scPillTimeLabels: [Int64: NSTextField] = [:]
+    private weak var scDetailTimeLabel: NSTextField?
+    private var scCountdownTimer: Timer?
+
     private let scrollView = NSScrollView()
     private let docView = FlippedView()
     private let stack = NSStackView()
@@ -2257,6 +2269,7 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
     deinit {
         avatarTask?.cancel()
         uptimeTimer?.invalidate()
+        scCountdownTimer?.invalidate()
     }
 
     private func setupUI() {
@@ -2345,6 +2358,35 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
         sectionBar.addSubview(liveDot)
         sectionBar.addSubview(statusLabel)
         sectionBar.addSubview(clearBtn)
+
+        // ---- Pinned Super Chat (SC) Bar ----
+        scSectionStack.orientation = .vertical
+        scSectionStack.alignment = .leading
+        scSectionStack.spacing = 6
+        scSectionStack.isHidden = true
+        scSectionStack.translatesAutoresizingMaskIntoConstraints = false
+
+        scScrollView.drawsBackground = false
+        scScrollView.hasHorizontalScroller = false
+        scScrollView.hasVerticalScroller = false
+        scScrollView.borderType = .noBorder
+        scScrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        scPillStack.orientation = .horizontal
+        scPillStack.alignment = .centerY
+        scPillStack.spacing = 6
+        scPillStack.edgeInsets = NSEdgeInsets(top: 2, left: 10, bottom: 2, right: 10)
+        scPillStack.translatesAutoresizingMaskIntoConstraints = false
+        scScrollView.documentView = scPillStack
+
+        scDetailCard.wantsLayer = true
+        scDetailCard.layer?.cornerRadius = 10
+        scDetailCard.layer?.masksToBounds = true
+        scDetailCard.isHidden = true
+        scDetailCard.translatesAutoresizingMaskIntoConstraints = false
+
+        scSectionStack.addArrangedSubview(scScrollView)
+        scSectionStack.addArrangedSubview(scDetailCard)
 
         // ---- Real-Time Chat Scroll List ----
         scrollView.drawsBackground = false
@@ -2460,6 +2502,7 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
         addSubview(headerBox)
         addSubview(headerDivider)
         addSubview(sectionBar)
+        addSubview(scSectionStack)
         addSubview(scrollView)
         addSubview(emptyHint)
         addSubview(jumpBottomBtn)
@@ -2519,7 +2562,21 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
             clearBtn.trailingAnchor.constraint(equalTo: sectionBar.trailingAnchor),
             clearBtn.centerYAnchor.constraint(equalTo: sectionBar.centerYAnchor),
 
-            scrollView.topAnchor.constraint(equalTo: sectionBar.bottomAnchor, constant: 4),
+            scSectionStack.topAnchor.constraint(equalTo: sectionBar.bottomAnchor, constant: 4),
+            scSectionStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scSectionStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            scScrollView.widthAnchor.constraint(equalTo: scSectionStack.widthAnchor),
+            scScrollView.heightAnchor.constraint(equalToConstant: 34),
+            scPillStack.topAnchor.constraint(equalTo: scScrollView.contentView.topAnchor),
+            scPillStack.bottomAnchor.constraint(equalTo: scScrollView.contentView.bottomAnchor),
+            scPillStack.leadingAnchor.constraint(equalTo: scScrollView.contentView.leadingAnchor),
+            scPillStack.heightAnchor.constraint(equalTo: scScrollView.contentView.heightAnchor),
+
+            scDetailCard.leadingAnchor.constraint(equalTo: scSectionStack.leadingAnchor, constant: 10),
+            scDetailCard.trailingAnchor.constraint(equalTo: scSectionStack.trailingAnchor, constant: -10),
+
+            scrollView.topAnchor.constraint(equalTo: scSectionStack.bottomAnchor, constant: 2),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
@@ -2567,6 +2624,9 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
             sendBtn.widthAnchor.constraint(equalToConstant: 52),
             sendBtn.heightAnchor.constraint(equalToConstant: 30)
         ])
+        let zeroH = scSectionStack.heightAnchor.constraint(equalToConstant: 0)
+        zeroH.isActive = true
+        scSectionZeroHeight = zeroH
     }
 
     func reset(fallbackTitle: String) {
@@ -2576,6 +2636,11 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
         avatarView.image = nil
         emoticonPackages = nil
         emoticonPopover?.performClose(nil)
+        activeSuperChats = []
+        selectedSuperChatId = nil
+        scCountdownTimer?.invalidate()
+        scCountdownTimer = nil
+        rebuildSuperChatUI()
         anchorNameLabel.stringValue = fallbackTitle.isEmpty ? "直播间" : fallbackTitle
         areaPill.isHidden = true
         metaLabel.stringValue = "正在获取直播间信息…"
@@ -2609,6 +2674,302 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
     func updateStatus(connected: Bool, status: String) {
         liveDot.layer?.backgroundColor = (connected ? NSColor.systemGreen : NSColor.systemOrange).cgColor
         statusLabel.stringValue = connected ? "实时" : status
+    }
+
+    // MARK: - Super Chat (SC / 醒目留言)
+
+    func updateSuperChats(_ items: [LiveSuperChatItem]) {
+        let now = Int64(Date().timeIntervalSince1970)
+        let valid = items.filter { $0.endTime > now }
+        if valid == activeSuperChats { return }
+        activeSuperChats = valid
+        if let sel = selectedSuperChatId, !valid.contains(where: { $0.id == sel }) {
+            selectedSuperChatId = nil
+        }
+        rebuildSuperChatUI()
+        updateSuperChatTimerState()
+    }
+
+    private func updateSuperChatTimerState() {
+        if activeSuperChats.isEmpty {
+            scCountdownTimer?.invalidate()
+            scCountdownTimer = nil
+        } else if scCountdownTimer == nil {
+            scCountdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tickSuperChatCountdowns() }
+            }
+        }
+    }
+
+    private func tickSuperChatCountdowns() {
+        let now = Int64(Date().timeIntervalSince1970)
+        let beforeCount = activeSuperChats.count
+        activeSuperChats.removeAll { $0.endTime <= now }
+        if activeSuperChats.count != beforeCount {
+            if let sel = selectedSuperChatId, !activeSuperChats.contains(where: { $0.id == sel }) {
+                selectedSuperChatId = nil
+            }
+            rebuildSuperChatUI()
+            updateSuperChatTimerState()
+            return
+        }
+        for sc in activeSuperChats {
+            let rem = max(0, Int(sc.endTime - now))
+            let formatted = formatScCountdown(rem)
+            scPillTimeLabels[sc.id]?.stringValue = formatted
+            if sc.id == selectedSuperChatId {
+                scDetailTimeLabel?.stringValue = "剩余 \(formatted)"
+            }
+        }
+    }
+
+    private func formatScCountdown(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    private func parseHexColor(_ hex: String) -> NSColor? {
+        let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard clean.count == 6, let val = UInt32(clean, radix: 16) else { return nil }
+        return NSColor(
+            calibratedRed: CGFloat((val >> 16) & 255) / 255.0,
+            green: CGFloat((val >> 8) & 255) / 255.0,
+            blue: CGFloat(val & 255) / 255.0,
+            alpha: 1.0)
+    }
+
+    private func scTierAccentColor(price: Int, bgBottomHex: String?) -> NSColor {
+        if let hex = bgBottomHex, !hex.isEmpty, let parsed = parseHexColor(hex) {
+            return parsed
+        }
+        switch price {
+        case ..<50:   return NSColor(calibratedRed: 0.165, green: 0.376, blue: 0.698, alpha: 1) // #2A60B2
+        case ..<100:  return NSColor(calibratedRed: 0.259, green: 0.490, blue: 0.620, alpha: 1) // #427D9E
+        case ..<500:  return NSColor(calibratedRed: 0.886, green: 0.710, blue: 0.169, alpha: 1) // #E2B52B
+        case ..<1000: return NSColor(calibratedRed: 0.878, green: 0.580, blue: 0.263, alpha: 1) // #E09443
+        case ..<2000: return NSColor(calibratedRed: 0.898, green: 0.302, blue: 0.302, alpha: 1) // #E54D4D
+        default:      return NSColor(calibratedRed: 0.671, green: 0.102, blue: 0.196, alpha: 1) // #AB1A32
+        }
+    }
+
+    private func rebuildSuperChatUI() {
+        for v in scPillStack.arrangedSubviews {
+            scPillStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        scPillTimeLabels.removeAll()
+
+        guard !activeSuperChats.isEmpty else {
+            scDetailCard.isHidden = true
+            scSectionStack.isHidden = true
+            scSectionZeroHeight?.isActive = true
+            return
+        }
+
+        scSectionZeroHeight?.isActive = false
+        scSectionStack.isHidden = false
+        let now = Int64(Date().timeIntervalSince1970)
+
+        for sc in activeSuperChats {
+            let accent = scTierAccentColor(price: sc.price, bgBottomHex: sc.bgBottomColor)
+            let isSelected = (sc.id == selectedSuperChatId)
+
+            let pill = NSButton(title: "", target: self, action: #selector(scPillClicked(_:)))
+            pill.isBordered = false
+            pill.tag = Int(truncatingIfNeeded: sc.id)
+            pill.identifier = NSUserInterfaceItemIdentifier("sc-\(sc.id)")
+            pill.wantsLayer = true
+            pill.layer?.cornerRadius = 14
+            pill.layer?.backgroundColor = accent.withAlphaComponent(isSelected ? 0.96 : 0.82).cgColor
+            pill.layer?.borderWidth = isSelected ? 1.5 : 0.75
+            pill.layer?.borderColor = (isSelected ? NSColor.white : NSColor.white.withAlphaComponent(0.28)).cgColor
+            pill.toolTip = "\(sc.userName) ¥\(sc.price)：\(sc.message)"
+            pill.translatesAutoresizingMaskIntoConstraints = false
+
+            let avatar = NSImageView()
+            avatar.wantsLayer = true
+            avatar.layer?.cornerRadius = 9
+            avatar.layer?.masksToBounds = true
+            avatar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            avatar.imageScaling = .scaleProportionallyUpOrDown
+            avatar.translatesAutoresizingMaskIntoConstraints = false
+            if !sc.userFace.isEmpty {
+                if let cached = emoteImageCache[sc.userFace] {
+                    avatar.image = cached
+                } else {
+                    let faceUrl = sc.userFace
+                    Task { [weak self, weak avatar] in
+                        guard let self, let avatar else { return }
+                        if let img = await self.loadCachedEmote(faceUrl) { avatar.image = img }
+                    }
+                }
+            }
+
+            let priceLabel = NSTextField(labelWithString: "¥\(sc.price)")
+            priceLabel.font = .systemFont(ofSize: 11.5, weight: .bold)
+            priceLabel.textColor = .white
+            priceLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            let rem = max(0, Int(sc.endTime - now))
+            let timeLabel = NSTextField(labelWithString: formatScCountdown(rem))
+            timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+            timeLabel.textColor = NSColor.white.withAlphaComponent(0.88)
+            timeLabel.translatesAutoresizingMaskIntoConstraints = false
+            scPillTimeLabels[sc.id] = timeLabel
+
+            let inner = NSStackView(views: [avatar, priceLabel, timeLabel])
+            inner.orientation = .horizontal
+            inner.alignment = .centerY
+            inner.spacing = 4
+            inner.translatesAutoresizingMaskIntoConstraints = false
+            pill.addSubview(inner)
+
+            NSLayoutConstraint.activate([
+                pill.heightAnchor.constraint(equalToConstant: 28),
+                avatar.widthAnchor.constraint(equalToConstant: 18),
+                avatar.heightAnchor.constraint(equalToConstant: 18),
+                inner.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 5),
+                inner.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -8),
+                inner.centerYAnchor.constraint(equalTo: pill.centerYAnchor)
+            ])
+            scPillStack.addArrangedSubview(pill)
+        }
+
+        rebuildSuperChatDetailCard()
+    }
+
+    private func rebuildSuperChatDetailCard() {
+        for sub in scDetailCard.subviews { sub.removeFromSuperview() }
+        scDetailTimeLabel = nil
+
+        guard let selId = selectedSuperChatId,
+              let sc = activeSuperChats.first(where: { $0.id == selId }) else {
+            scDetailCard.isHidden = true
+            return
+        }
+
+        let accent = scTierAccentColor(price: sc.price, bgBottomHex: sc.bgBottomColor)
+        let headerTint = accent.blended(withFraction: 0.35, of: .black) ?? accent
+        scDetailCard.isHidden = false
+        scDetailCard.layer?.backgroundColor = accent.withAlphaComponent(0.94).cgColor
+        scDetailCard.layer?.borderWidth = 1
+        scDetailCard.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+
+        let topBar = NSView()
+        topBar.wantsLayer = true
+        topBar.layer?.backgroundColor = headerTint.withAlphaComponent(0.88).cgColor
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let avatar = NSImageView()
+        avatar.wantsLayer = true
+        avatar.layer?.cornerRadius = 13
+        avatar.layer?.masksToBounds = true
+        avatar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        avatar.imageScaling = .scaleProportionallyUpOrDown
+        avatar.translatesAutoresizingMaskIntoConstraints = false
+        if !sc.userFace.isEmpty {
+            if let cached = emoteImageCache[sc.userFace] {
+                avatar.image = cached
+            } else {
+                let faceUrl = sc.userFace
+                Task { [weak self, weak avatar] in
+                    guard let self, let avatar else { return }
+                    if let img = await self.loadCachedEmote(faceUrl) { avatar.image = img }
+                }
+            }
+        }
+
+        let nameLabel = NSTextField(labelWithString: sc.userName.isEmpty ? "观众" : sc.userName)
+        nameLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        nameLabel.textColor = .white
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let rem = max(0, Int(sc.endTime - now))
+        let subLabel = NSTextField(labelWithString: "¥\(sc.price)  ·  ")
+        subLabel.font = .systemFont(ofSize: 11, weight: .bold)
+        subLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.93, blue: 0.65, alpha: 1)
+        subLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let timeLabel = NSTextField(labelWithString: "剩余 \(formatScCountdown(rem))")
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        timeLabel.textColor = NSColor.white.withAlphaComponent(0.84)
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
+        scDetailTimeLabel = timeLabel
+
+        let closeBtn = NSButton(title: "", target: self, action: #selector(closeSuperChatDetail))
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "收起醒目留言")
+        closeBtn.isBordered = false
+        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let metaRow = NSStackView(views: [subLabel, timeLabel])
+        metaRow.orientation = .horizontal
+        metaRow.alignment = .centerY
+        metaRow.spacing = 0
+        metaRow.translatesAutoresizingMaskIntoConstraints = false
+
+        topBar.addSubview(avatar)
+        topBar.addSubview(nameLabel)
+        topBar.addSubview(metaRow)
+        topBar.addSubview(closeBtn)
+
+        let bodyLabel = NSTextField(wrappingLabelWithString: sc.message)
+        bodyLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        bodyLabel.textColor = .white
+        bodyLabel.isSelectable = true
+        bodyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        scDetailCard.addSubview(topBar)
+        scDetailCard.addSubview(bodyLabel)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: scDetailCard.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: scDetailCard.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: scDetailCard.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 40),
+
+            avatar.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 8),
+            avatar.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            avatar.widthAnchor.constraint(equalToConstant: 26),
+            avatar.heightAnchor.constraint(equalToConstant: 26),
+
+            closeBtn.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -6),
+            closeBtn.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            closeBtn.widthAnchor.constraint(equalToConstant: 20),
+            closeBtn.heightAnchor.constraint(equalToConstant: 20),
+
+            nameLabel.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),
+            nameLabel.topAnchor.constraint(equalTo: topBar.topAnchor, constant: 5),
+
+            metaRow.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 8),
+            metaRow.trailingAnchor.constraint(lessThanOrEqualTo: closeBtn.leadingAnchor, constant: -4),
+            metaRow.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -5),
+
+            bodyLabel.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 7),
+            bodyLabel.leadingAnchor.constraint(equalTo: scDetailCard.leadingAnchor, constant: 10),
+            bodyLabel.trailingAnchor.constraint(equalTo: scDetailCard.trailingAnchor, constant: -10),
+            bodyLabel.bottomAnchor.constraint(equalTo: scDetailCard.bottomAnchor, constant: -8)
+        ])
+    }
+
+    @objc private func scPillClicked(_ sender: NSButton) {
+        if let rawId = sender.identifier?.rawValue, rawId.hasPrefix("sc-"),
+           let scId = Int64(rawId.dropFirst(3)) {
+            selectedSuperChatId = (selectedSuperChatId == scId) ? nil : scId
+            rebuildSuperChatUI()
+        }
+    }
+
+    @objc private func closeSuperChatDetail() {
+        selectedSuperChatId = nil
+        rebuildSuperChatUI()
     }
 
     func append(_ items: [LiveDanmakuItem]) {
@@ -2692,19 +3053,111 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
         return img
     }
 
+    private func buildSuperChatMessageRow(_ item: LiveDanmakuItem) -> NSView {
+        let price = item.superChatPrice ?? 0
+        let accent = scTierAccentColor(price: price, bgBottomHex: item.scBgBottomColor)
+        let headerTint = accent.blended(withFraction: 0.32, of: .black) ?? accent
+
+        let card = NSView()
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 9
+        card.layer?.masksToBounds = true
+        card.layer?.backgroundColor = accent.withAlphaComponent(0.90).cgColor
+        card.layer?.borderWidth = 0.8
+        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let topBar = NSView()
+        topBar.wantsLayer = true
+        topBar.layer?.backgroundColor = headerTint.withAlphaComponent(0.88).cgColor
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        if let face = item.userFace, !face.isEmpty {
+            let avatar = NSImageView()
+            avatar.wantsLayer = true
+            avatar.layer?.cornerRadius = 10
+            avatar.layer?.masksToBounds = true
+            avatar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.2).cgColor
+            avatar.imageScaling = .scaleProportionallyUpOrDown
+            avatar.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                avatar.widthAnchor.constraint(equalToConstant: 20),
+                avatar.heightAnchor.constraint(equalToConstant: 20)
+            ])
+            if let cached = emoteImageCache[face] {
+                avatar.image = cached
+            } else {
+                Task { [weak self, weak avatar] in
+                    guard let self, let avatar else { return }
+                    if let img = await self.loadCachedEmote(face) { avatar.image = img }
+                }
+            }
+            headerRow.addArrangedSubview(avatar)
+        }
+
+        let nameLabel = NSTextField(labelWithString: (item.userName?.isEmpty == false) ? item.userName! : "观众")
+        nameLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        nameLabel.textColor = .white
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headerRow.addArrangedSubview(nameLabel)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerRow.addArrangedSubview(spacer)
+
+        let priceBadge = NSTextField(labelWithString: price > 0 ? "SC ¥\(price)" : "SC")
+        priceBadge.font = .systemFont(ofSize: 11, weight: .bold)
+        priceBadge.textColor = NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.68, alpha: 1)
+        priceBadge.setContentHuggingPriority(.required, for: .horizontal)
+        headerRow.addArrangedSubview(priceBadge)
+
+        topBar.addSubview(headerRow)
+
+        let bodyLabel = NSTextField(wrappingLabelWithString: item.text)
+        bodyLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        bodyLabel.textColor = .white
+        bodyLabel.isSelectable = true
+        bodyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        card.addSubview(topBar)
+        card.addSubview(bodyLabel)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: card.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 30),
+
+            headerRow.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 8),
+            headerRow.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8),
+            headerRow.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+
+            bodyLabel.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 6),
+            bodyLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 9),
+            bodyLabel.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -9),
+            bodyLabel.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7)
+        ])
+        return card
+    }
+
     private func buildMessageRow(_ item: LiveDanmakuItem) -> NSView {
         let isSC = item.isSuperChat == true
+        if isSC {
+            return buildSuperChatMessageRow(item)
+        }
         let bubble = NSView()
         bubble.wantsLayer = true
         bubble.layer?.cornerRadius = 8
         bubble.layer?.borderWidth = 0.75
-        if isSC {
-            bubble.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 0.18).cgColor
-            bubble.layer?.borderColor = NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.25, alpha: 0.50).cgColor
-        } else {
-            bubble.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.065).cgColor
-            bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.075).cgColor
-        }
+        bubble.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.065).cgColor
+        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.075).cgColor
         bubble.translatesAutoresizingMaskIntoConstraints = false
 
         let para = NSMutableParagraphStyle()

@@ -4,12 +4,14 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using BiliDesk.Models;
 using BiliDesk.Services;
 using QRCoder;
@@ -171,6 +173,18 @@ public sealed class MainWindow : Window
         embeddedTitle.Text = title;
         embeddedBody.Content = view;
         embeddedHost.IsVisible = true;
+    }
+
+    private bool IsInteractiveControl(object? source)
+    {
+        for (var v = source as Visual; v is not null; v = v.GetVisualParent())
+        {
+            if (v is Button or TextBox or ToggleSwitch or Slider or ScrollBar or ComboBox or MenuBase or MenuItem or SelectingItemsControl or RichEmoteInputBox)
+                return true;
+            if (v == authorSearchInput || v == authorSearchDropdown || v == partitionPanel || v == filterPopover)
+                return true;
+        }
+        return false;
     }
 
     private void CloseEmbedded()
@@ -380,11 +394,25 @@ public sealed class MainWindow : Window
         };
         PointerPressed += (_, e) =>
         {
-            var props = e.GetCurrentPoint(this).Properties;
+            var pt = e.GetCurrentPoint(this);
+            var props = pt.Properties;
             if (props.IsXButton1Pressed || props.IsXButton2Pressed)
             {
                 if (partitionPanel?.IsVisible == true) { HidePartitionFlyout(); e.Handled = true; }
                 else if (embeddedHost.IsVisible) { CloseEmbedded(); e.Handled = true; }
+                return;
+            }
+            if (!e.Handled && props.IsLeftButtonPressed && pt.Position.Y <= 78 && !IsInteractiveControl(e.Source))
+            {
+                if (e.ClickCount == 2)
+                {
+                    WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                    e.Handled = true;
+                }
+                else
+                {
+                    BeginMoveDrag(e);
+                }
             }
         };
 

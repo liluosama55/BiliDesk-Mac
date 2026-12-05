@@ -19,6 +19,21 @@ public sealed record LiveEmoteInfo(
     int height = 0,
     bool isSticker = false);
 
+public sealed record LiveSuperChatItem(
+    long id,
+    string userName,
+    string userFace,
+    string message,
+    int price,
+    long startTime,
+    long endTime,
+    int duration,
+    string bgColor,
+    string bgBottomColor,
+    string? medalName = null,
+    int medalLevel = 0,
+    uint medalColor = 0);
+
 public sealed record LiveDanmakuItem(
     long id,
     string text,
@@ -33,7 +48,10 @@ public sealed record LiveDanmakuItem(
     string? stickerUrl = null,
     int stickerWidth = 0,
     int stickerHeight = 0,
-    Dictionary<string, LiveEmoteInfo>? emotes = null);
+    Dictionary<string, LiveEmoteInfo>? emotes = null,
+    string? userFace = null,
+    string? scBgColor = null,
+    string? scBgBottomColor = null);
 
 public sealed record LiveRoomSnapshot(
     long roomId,
@@ -50,7 +68,8 @@ public sealed record LiveDanmakuBatch(
     string status,
     List<LiveDanmakuItem> items,
     DanmakuOptions options,
-    LiveRoomSnapshot? room = null);
+    LiveRoomSnapshot? room = null,
+    List<LiveSuperChatItem>? superChats = null);
 
 /// <summary>
 /// Connects to Bilibili's live danmaku WebSocket (protover 3 / Brotli + Zlib)
@@ -71,6 +90,7 @@ public sealed class LiveDanmakuBridge : IDisposable
     private volatile bool connected;
     private volatile string statusMessage = "正在连接直播弹幕…";
     private LiveRoomSnapshot? roomSnapshot;
+    private readonly List<LiveSuperChatItem> activeSuperChats = new();
     private List<ApiClient.LiveEmoticonPackage>? cachedEmoticonPackages;
     private Dictionary<string, LiveEmoteInfo> fallbackInlineEmotes = new(StringComparer.Ordinal);
     private Dictionary<string, LiveEmoteInfo> fallbackStickersByUnique = new(StringComparer.OrdinalIgnoreCase);
@@ -157,8 +177,15 @@ public sealed class LiveDanmakuBridge : IDisposable
                 }
 
                 LiveRoomSnapshot? snap;
-                lock (gate) { snap = roomSnapshot; }
-                await WriteJsonAsync(res, new LiveDanmakuBatch(nextSeq, connected, statusMessage, items, CurrentOptions(), snap));
+                List<LiveSuperChatItem> scSnapshot;
+                long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                lock (gate)
+                {
+                    snap = roomSnapshot;
+                    activeSuperChats.RemoveAll(sc => sc.endTime <= nowUnix);
+                    scSnapshot = activeSuperChats.ToList();
+                }
+                await WriteJsonAsync(res, new LiveDanmakuBatch(nextSeq, connected, statusMessage, items, CurrentOptions(), snap, scSnapshot));
                 return;
             }
             if (req.HttpMethod == "GET" && req.Url?.AbsolutePath == "/live-danmaku/emoticons")
@@ -270,7 +297,10 @@ public sealed class LiveDanmakuBridge : IDisposable
         string? stickerUrl = null,
         int stickerWidth = 0,
         int stickerHeight = 0,
-        Dictionary<string, LiveEmoteInfo>? emotes = null)
+        Dictionary<string, LiveEmoteInfo>? emotes = null,
+        string? userFace = null,
+        string? scBgColor = null,
+        string? scBgBottomColor = null)
     {
         bool hasSticker = !string.IsNullOrWhiteSpace(stickerUrl);
         if (!hasSticker && string.IsNullOrWhiteSpace(text)) return;
@@ -303,7 +333,10 @@ public sealed class LiveDanmakuBridge : IDisposable
                 hasSticker ? stickerUrl : null,
                 stickerWidth,
                 stickerHeight,
-                emotes is { Count: > 0 } ? emotes : null);
+                emotes is { Count: > 0 } ? emotes : null,
+                string.IsNullOrWhiteSpace(userFace) ? null : userFace,
+                string.IsNullOrWhiteSpace(scBgColor) ? null : scBgColor,
+                string.IsNullOrWhiteSpace(scBgBottomColor) ? null : scBgBottomColor);
             buffer.Enqueue(item);
             while (buffer.Count > 300) buffer.Dequeue();
             var prev = signal;
@@ -351,6 +384,29 @@ public sealed class LiveDanmakuBridge : IDisposable
         {
             var (ok, _, pkgs) = await api.GetLiveEmoticonsAsync(targetRoomId);
             if (ok && pkgs is not null) CacheEmoticonPackages(pkgs);
+        }
+        catch { }
+    }
+
+    private async Task LoadInitialSuperChatsAsync(long targetRoomId)
+    {
+        try
+        {
+            var (ok, list) = await api.GetLiveSuperChatsAsync(targetRoomId);
+            if (!ok || list.Count == 0) return;
+            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            lock (gate)
+            {
+                foreach (var sc in list)
+                {
+                    if (sc.endTime <= nowUnix) continue;
+                    activeSuperChats.RemoveAll(existing => existing.id == sc.id);
+                    activeSuperChats.Add(sc);
+                }
+                activeSuperChats.Sort((a, b) => b.startTime.CompareTo(a.startTime));
+                while (activeSuperChats.Count > 50) activeSuperChats.RemoveAt(activeSuperChats.Count - 1);
+            }
+            NotifyStateChanged();
         }
         catch { }
     }
@@ -433,6 +489,7 @@ public sealed class LiveDanmakuBridge : IDisposable
                 Volatile.Write(ref realRoomId, info.RealRoomId);
                 _ = RefreshRoomMetaAsync(info.RealRoomId);
                 _ = PreloadEmoticonsAsync(info.RealRoomId);
+                _ = LoadInitialSuperChatsAsync(info.RealRoomId);
                 var host = info.Hosts[hostIndex % info.Hosts.Count];
                 hostIndex++;
                 var uri = new Uri($"wss://{host.Host}:{host.WssPort}/sub");
@@ -710,32 +767,49 @@ public sealed class LiveDanmakuBridge : IDisposable
                     stickerHeight: stickerHeight,
                     emotes: emotes);
             }
-            else if (cmd == "SUPER_CHAT_MESSAGE" && root.TryGetProperty("data", out var scData) && scData.ValueKind == JsonValueKind.Object)
+            else if ((cmd == "SUPER_CHAT_MESSAGE" || cmd == "SUPER_CHAT_MESSAGE_JPN") && root.TryGetProperty("data", out var scData) && scData.ValueKind == JsonValueKind.Object)
             {
-                if (scData.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.String)
+                long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var sc = ParseSuperChatElement(scData, nowUnix);
+                if (sc is not null)
                 {
-                    var text = msgEl.GetString()?.Trim();
-                    if (!string.IsNullOrWhiteSpace(text))
+                    lock (gate)
                     {
-                        string? userName = null;
-                        if (scData.TryGetProperty("user_info", out var ui) && ui.ValueKind == JsonValueKind.Object &&
-                            ui.TryGetProperty("uname", out var un) && un.ValueKind == JsonValueKind.String)
-                            userName = un.GetString();
-                        int price = scData.TryGetProperty("price", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetInt32() : 0;
-                        string? medalName = null;
-                        int medalLevel = 0;
-                        uint medalColor = 0;
-                        if (scData.TryGetProperty("medal_info", out var mi) && mi.ValueKind == JsonValueKind.Object)
-                        {
-                            if (mi.TryGetProperty("medal_name", out var mn) && mn.ValueKind == JsonValueKind.String) medalName = mn.GetString();
-                            if (mi.TryGetProperty("medal_level", out var ml) && ml.ValueKind == JsonValueKind.Number) medalLevel = ml.GetInt32();
-                            if (mi.TryGetProperty("medal_color", out var mc) && mc.ValueKind == JsonValueKind.String)
-                            {
-                                var hex = mc.GetString()?.TrimStart('#');
-                                if (!string.IsNullOrEmpty(hex)) uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out medalColor);
-                            }
-                        }
-                        Enqueue(text, 5, 0xFFD54Fu, userName, medalName, medalLevel, medalColor, isSuperChat: true, superChatPrice: price);
+                        activeSuperChats.RemoveAll(existing => existing.id == sc.id);
+                        activeSuperChats.Insert(0, sc);
+                        activeSuperChats.RemoveAll(existing => existing.endTime <= nowUnix);
+                        while (activeSuperChats.Count > 50) activeSuperChats.RemoveAt(activeSuperChats.Count - 1);
+                    }
+                    Enqueue(
+                        sc.message,
+                        5,
+                        0xFFD54Fu,
+                        sc.userName,
+                        sc.medalName,
+                        sc.medalLevel,
+                        sc.medalColor,
+                        isSuperChat: true,
+                        superChatPrice: sc.price,
+                        userFace: sc.userFace,
+                        scBgColor: sc.bgColor,
+                        scBgBottomColor: sc.bgBottomColor);
+                }
+            }
+            else if (cmd == "SUPER_CHAT_MESSAGE_DELETE" && root.TryGetProperty("data", out var delData) && delData.ValueKind == JsonValueKind.Object)
+            {
+                if (delData.TryGetProperty("ids", out var idsEl) && idsEl.ValueKind == JsonValueKind.Array)
+                {
+                    var removeSet = new HashSet<long>();
+                    foreach (var idEl in idsEl.EnumerateArray())
+                    {
+                        if (idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt64(out var idVal))
+                            removeSet.Add(idVal);
+                    }
+                    if (removeSet.Count > 0)
+                    {
+                        bool removed;
+                        lock (gate) { removed = activeSuperChats.RemoveAll(sc => removeSet.Contains(sc.id)) > 0; }
+                        if (removed) NotifyStateChanged();
                     }
                 }
             }
@@ -755,6 +829,71 @@ public sealed class LiveDanmakuBridge : IDisposable
             }
         }
         catch { /* ignore malformed command frames */ }
+    }
+
+    internal static LiveSuperChatItem? ParseSuperChatElement(JsonElement scData, long nowUnix)
+    {
+        if (!scData.TryGetProperty("message", out var msgEl) || msgEl.ValueKind != JsonValueKind.String)
+            return null;
+        var text = msgEl.GetString()?.Trim();
+        if (string.IsNullOrWhiteSpace(text)) return null;
+
+        long id = 0;
+        if (scData.TryGetProperty("id", out var idEl))
+        {
+            if (idEl.ValueKind == JsonValueKind.Number) idEl.TryGetInt64(out id);
+            else if (idEl.ValueKind == JsonValueKind.String) long.TryParse(idEl.GetString(), out id);
+        }
+        int price = scData.TryGetProperty("price", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetInt32() : 0;
+        int duration = scData.TryGetProperty("time", out var tm) && tm.ValueKind == JsonValueKind.Number ? tm.GetInt32() : 60;
+        if (duration <= 0) duration = 60;
+        long startTime = scData.TryGetProperty("start_time", out var st) && st.ValueKind == JsonValueKind.Number && st.TryGetInt64(out var stv) && stv > 0 ? stv : nowUnix;
+        long endTime = scData.TryGetProperty("end_time", out var et) && et.ValueKind == JsonValueKind.Number && et.TryGetInt64(out var etv) && etv > 0 ? etv : (startTime + duration);
+        if (id <= 0) id = (startTime << 16) ^ (uint)text.GetHashCode();
+
+        string userName = "";
+        string userFace = "";
+        if (scData.TryGetProperty("user_info", out var ui) && ui.ValueKind == JsonValueKind.Object)
+        {
+            if (ui.TryGetProperty("uname", out var un) && un.ValueKind == JsonValueKind.String)
+                userName = un.GetString() ?? "";
+            if (ui.TryGetProperty("face", out var fc) && fc.ValueKind == JsonValueKind.String)
+                userFace = NormalizeHttpsUrl(fc.GetString());
+        }
+
+        string? medalName = null;
+        int medalLevel = 0;
+        uint medalColor = 0;
+        if (scData.TryGetProperty("medal_info", out var mi) && mi.ValueKind == JsonValueKind.Object)
+        {
+            if (mi.TryGetProperty("medal_name", out var mn) && mn.ValueKind == JsonValueKind.String) medalName = mn.GetString();
+            if (mi.TryGetProperty("medal_level", out var ml) && ml.ValueKind == JsonValueKind.Number) medalLevel = ml.GetInt32();
+            if (mi.TryGetProperty("medal_color", out var mc) && mc.ValueKind == JsonValueKind.String)
+            {
+                var hex = mc.GetString()?.TrimStart('#');
+                if (!string.IsNullOrEmpty(hex)) uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out medalColor);
+            }
+        }
+
+        string bgColor = scData.TryGetProperty("background_color", out var bgEl) && bgEl.ValueKind == JsonValueKind.String
+            ? (bgEl.GetString() ?? "") : "";
+        string bgBottomColor = scData.TryGetProperty("background_bottom_color", out var bgbEl) && bgbEl.ValueKind == JsonValueKind.String
+            ? (bgbEl.GetString() ?? "") : "";
+
+        return new LiveSuperChatItem(
+            id,
+            userName,
+            userFace,
+            text,
+            price,
+            startTime,
+            endTime,
+            duration,
+            bgColor,
+            bgBottomColor,
+            medalName,
+            medalLevel,
+            medalColor & 0xFFFFFFu);
     }
 
     private static string NormalizeHttpsUrl(string? raw)

@@ -4585,6 +4585,39 @@ public class ApiClient : IDisposable
         }
     }
 
+    /// <summary>获取直播间当前生效中的醒目留言（Super Chat / SC）列表。</summary>
+    public async Task<(bool ok, List<LiveSuperChatItem> items)> GetLiveSuperChatsAsync(long roomId)
+    {
+        var result = new List<LiveSuperChatItem>();
+        try
+        {
+            if (roomId <= 0) return (false, result);
+            await EnsureBuvidAsync();
+            var (code, _, data) = await GetJsonAsync(
+                "https://api.live.bilibili.com/av/v1/SuperChat/getMessageList",
+                new Dictionary<string, string> { ["room_id"] = roomId.ToString() },
+                referer: $"https://live.bilibili.com/{roomId}");
+            if (code != 0 || data is null || data.Value.ValueKind != JsonValueKind.Object)
+                return (false, result);
+            if (!data.Value.TryGetProperty("list", out var listEl) || listEl.ValueKind != JsonValueKind.Array)
+                return (true, result);
+
+            long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var sc in listEl.EnumerateArray())
+            {
+                if (sc.ValueKind != JsonValueKind.Object) continue;
+                var parsed = LiveDanmakuBridge.ParseSuperChatElement(sc, nowUnix);
+                if (parsed is not null && parsed.endTime > nowUnix)
+                    result.Add(parsed);
+            }
+            return (true, result);
+        }
+        catch
+        {
+            return (false, result);
+        }
+    }
+
     /// <summary>获取关注主播中正在直播的列表（官方 GetWebList 接口）。</summary>
     public async Task<(bool ok, string? err, List<VideoItem>? items)> GetFollowingLiveAsync()
     {

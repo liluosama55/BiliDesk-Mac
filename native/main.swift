@@ -2536,6 +2536,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                         if let room = batch.room {
                             self.liveDanmakuPanel.updateRoom(room)
                         }
+                        if let superChats = batch.superChats {
+                            self.liveDanmakuPanel.updateSuperChats(superChats)
+                        }
                         if !batch.items.isEmpty {
                             self.liveDanmakuPanel.append(batch.items)
                             if self.danmakuOverlay.enabled {
