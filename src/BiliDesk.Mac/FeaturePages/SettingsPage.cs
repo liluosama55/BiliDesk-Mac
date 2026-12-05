@@ -222,10 +222,72 @@ public sealed class SettingsView : Grid
         var reduceMotion = new ToggleSwitch { IsChecked = s.MacReduceMotion, OnContent = "开", OffContent = "关" };
         reduceMotion.IsCheckedChanged += (_, _) => { s.MacReduceMotion = reduceMotion.IsChecked == true; s.Save(); MacTheme.Apply(); };
 
+        // Custom UI Font
+        var systemFontNames = FontManager.Current.SystemFonts
+            .Select(f => f.Name)
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+        const string defaultFontLabel = "跟随系统默认";
+        var fontOptions = new List<string> { defaultFontLabel };
+        fontOptions.AddRange(systemFontNames);
+        var currentFont = s.UiFontFamily?.Trim() ?? "";
+        if (!string.IsNullOrEmpty(currentFont) && !fontOptions.Contains(currentFont, StringComparer.OrdinalIgnoreCase))
+            fontOptions.Insert(1, currentFont);
+        int selectedFontIdx = string.IsNullOrEmpty(currentFont)
+            ? 0
+            : Math.Max(0, fontOptions.FindIndex(f => f.Equals(currentFont, StringComparison.OrdinalIgnoreCase)));
+
+        var fontCombo = new ComboBox { ItemsSource = fontOptions, SelectedIndex = selectedFontIdx, MinWidth = 190, MaxWidth = 240 };
+        var fontBox = new TextBox { Text = currentFont, Watermark = "输入字体名或留空恢复默认", Width = 175 };
+        bool syncingFontUi = false;
+
+        void ApplyFontChoice(string fontName, bool notify)
+        {
+            var trimmed = (fontName ?? "").Trim();
+            s.UiFontFamily = trimmed;
+            s.Save();
+            MacTheme.ApplyFont();
+            syncingFontUi = true;
+            try
+            {
+                fontBox.Text = trimmed;
+                int idx = string.IsNullOrEmpty(trimmed)
+                    ? 0
+                    : fontOptions.FindIndex(f => f.Equals(trimmed, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) fontCombo.SelectedIndex = idx;
+            }
+            finally { syncingFontUi = false; }
+            if (notify) _toast?.Invoke(string.IsNullOrEmpty(trimmed) ? "已恢复系统默认字体" : $"已切换字体：{trimmed}");
+        }
+
+        fontCombo.SelectionChanged += (_, _) =>
+        {
+            if (syncingFontUi || fontCombo.SelectedIndex < 0) return;
+            var picked = fontOptions[fontCombo.SelectedIndex];
+            ApplyFontChoice(picked == defaultFontLabel ? "" : picked, notify: true);
+        };
+        var applyFontBtn = new Button { Content = "应用" };
+        applyFontBtn.Click += (_, _) => ApplyFontChoice(fontBox.Text ?? "", notify: true);
+        var resetFontBtn = new Button { Content = "恢复默认" };
+        resetFontBtn.Click += (_, _) => ApplyFontChoice("", notify: true);
+
+        var fontRow = new StackPanel { Spacing = 8 };
+        var fontPickerLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        fontPickerLine.Children.Add(fontCombo);
+        fontPickerLine.Children.Add(resetFontBtn);
+        var fontCustomLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        fontCustomLine.Children.Add(fontBox);
+        fontCustomLine.Children.Add(applyFontBtn);
+        fontRow.Children.Add(fontPickerLine);
+        fontRow.Children.Add(fontCustomLine);
+
         root.Children.Add(SectionCard("外观与布局",
             SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
+            SettingRow("自定义字体", "选择系统已安装字体或手动输入字体名称，实时生效", fontRow),
             SettingRow("减少动画", "关闭应用页面与卡片过渡动画，保留系统窗口动画", reduceMotion),
             Label("主题强调色（支持预设、跟随系统或自定义 HEX）", 13.5, true),
             accentRow));
@@ -295,11 +357,15 @@ public sealed class SettingsView : Grid
         var cloudHistory = new ToggleSwitch { IsChecked = s.MacReportCloudHistory, OnContent = "开", OffContent = "关" };
         cloudHistory.IsCheckedChanged += (_, _) => { s.MacReportCloudHistory = cloudHistory.IsChecked == true; s.Save(); };
 
+        var autoOpenComments = new ToggleSwitch { IsChecked = s.AutoOpenCommentsOnPlay, OnContent = "开", OffContent = "关" };
+        autoOpenComments.IsCheckedChanged += (_, _) => { s.AutoOpenCommentsOnPlay = autoOpenComments.IsChecked == true; s.Save(); };
+
         root.Children.Add(SectionCard("视频播放",
             SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
             SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
             SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
             SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
+            SettingRow("打开视频时默认展开评论区", "开启后，每次进入视频播放器时自动打开右侧评论区", autoOpenComments),
             SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
 
         // CDN & Speed Test

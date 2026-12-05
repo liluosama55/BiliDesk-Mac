@@ -505,7 +505,45 @@ public sealed partial class FeaturePages
                     };
                     coverGrid.Children.Add(durBadge);
                 }
+                var wlIcon = new Avalonia.Controls.Shapes.Path
+                {
+                    Data = Geometry.Parse("M12 6V12L16 14M21 12A9 9 0 1 1 3 12A9 9 0 0 1 21 12Z"),
+                    Stroke = Brushes.White,
+                    StrokeThickness = 1.6,
+                    StrokeLineCap = PenLineCap.Round,
+                    StrokeJoin = PenLineJoin.Round,
+                    Width = 14,
+                    Height = 14,
+                    Stretch = Stretch.Uniform
+                };
+                var wlBtn = new Button
+                {
+                    Content = wlIcon,
+                    Width = 28,
+                    Height = 28,
+                    Padding = new Thickness(0),
+                    CornerRadius = new CornerRadius(7),
+                    BorderThickness = new Thickness(0),
+                    Background = Brush.Parse("#B812151E"),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(8),
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    Opacity = 0.0
+                };
+                ToolTip.SetTip(wlBtn, "加入稍后再看");
+                wlBtn.Click += async (_, e) =>
+                {
+                    e.Handled = true;
+                    wlBtn.IsEnabled = false;
+                    try { await AddToWatchLaterAsync(video); }
+                    finally { wlBtn.IsEnabled = true; }
+                };
+                coverGrid.Children.Add(wlBtn);
                 var coverWrap = new Border { CornerRadius = new CornerRadius(10), ClipToBounds = true, Child = coverGrid };
+                coverWrap.PointerEntered += (_, _) => wlBtn.Opacity = 1.0;
+                coverWrap.PointerExited += (_, _) => wlBtn.Opacity = 0.0;
                 var vBox = new StackPanel { Spacing = 6 };
                 vBox.Children.Add(coverWrap);
                 var vTitle = Text(video.Title, 13.5, true);
@@ -522,6 +560,99 @@ public sealed partial class FeaturePages
                 };
                 vBtn.Click += async (_, _) => await play(video);
                 cardStack.Children.Add(vBtn);
+            }
+
+            // Live room embed (matching Bilibili web horizontal live card)
+            if (post.Live is { } liveCard)
+            {
+                var liveCoverImg = new Image { Stretch = Stretch.UniformToFill };
+                double liveCoverW = compact ? 132 : 204;
+                double liveCoverH = compact ? 80 : 116;
+                var liveCoverGrid = new Grid { Width = liveCoverW, Height = liveCoverH };
+                liveCoverGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                liveCoverGrid.Children.Add(liveCoverImg);
+                if (!string.IsNullOrEmpty(liveCard.Cover)) _ = LoadCoverAsync(liveCard.Cover, liveCoverImg, scope);
+
+                var liveStateBadge = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Padding = new Thickness(6, 2),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(6),
+                    Child = new TextBlock
+                    {
+                        Text = liveCard.IsLive ? "直播中" : "已下播",
+                        FontSize = 10.5,
+                        FontWeight = FontWeight.SemiBold,
+                        Foreground = Brushes.White
+                    }
+                };
+                if (liveCard.IsLive)
+                    liveStateBadge[!Border.BackgroundProperty] = new DynamicResourceExtension("AccentBrush");
+                else
+                    liveStateBadge.Background = Brush.Parse("#B812151E");
+                liveCoverGrid.Children.Add(liveStateBadge);
+
+                var liveCoverWrap = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    ClipToBounds = true,
+                    Child = liveCoverGrid
+                };
+
+                var liveMetaGrid = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Margin = new Thickness(12, 8, 12, 8) };
+                var liveTitleTb = Text(string.IsNullOrWhiteSpace(liveCard.Title) ? $"{post.AuthorName} 的直播间" : liveCard.Title, 13.5, true);
+                liveTitleTb.MaxLines = 2;
+                liveTitleTb.TextTrimming = TextTrimming.CharacterEllipsis;
+                liveTitleTb.VerticalAlignment = VerticalAlignment.Top;
+                Grid.SetRow(liveTitleTb, 0);
+                liveMetaGrid.Children.Add(liveTitleTb);
+
+                var liveSubText = string.Join(" · ", new[] { liveCard.AreaName, liveCard.WatchedText }.Where(x => !string.IsNullOrWhiteSpace(x)));
+                if (string.IsNullOrWhiteSpace(liveSubText)) liveSubText = $"直播间 {liveCard.RoomId}";
+                var liveSubTb = Text(liveSubText, 11.5);
+                liveSubTb.MaxLines = 1;
+                liveSubTb.TextTrimming = TextTrimming.CharacterEllipsis;
+                Grid.SetRow(liveSubTb, 1);
+                liveMetaGrid.Children.Add(liveSubTb);
+
+                var liveRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
+                Grid.SetColumn(liveCoverWrap, 0);
+                liveRow.Children.Add(liveCoverWrap);
+                Grid.SetColumn(liveMetaGrid, 1);
+                liveRow.Children.Add(liveMetaGrid);
+
+                var liveBox = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    BorderThickness = new Thickness(1),
+                    ClipToBounds = true,
+                    Child = liveRow
+                };
+                liveBox[!Border.BackgroundProperty] = new DynamicResourceExtension("InputBackground");
+                liveBox[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+                var liveBtn = new Button
+                {
+                    Content = liveBox,
+                    Padding = new Thickness(0),
+                    BorderThickness = new Thickness(0),
+                    Background = Brushes.Transparent,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+                ToolTip.SetTip(liveBtn, "点击进入直播间");
+                liveBtn.Click += async (_, _) => await play(new VideoItem
+                {
+                    RoomId = liveCard.RoomId,
+                    Title = string.IsNullOrWhiteSpace(liveCard.Title) ? $"{post.AuthorName} 的直播" : liveCard.Title,
+                    Author = post.AuthorName,
+                    OwnerMid = post.AuthorMid,
+                    AuthorFace = post.AuthorFace,
+                    Cover = liveCard.Cover
+                });
+                cardStack.Children.Add(liveBtn);
             }
 
             // Pictures
@@ -573,6 +704,12 @@ public sealed partial class FeaturePages
                     var ovBtn = Button("▶ " + ov.Title, () => play(ov));
                     origStack.Children.Add(ovBtn);
                 }
+                if (orig.Live is { } ol)
+                {
+                    var olBtn = Button((ol.IsLive ? "● 直播中 · " : "直播间 · ") + (string.IsNullOrWhiteSpace(ol.Title) ? orig.AuthorName : ol.Title),
+                        () => play(new VideoItem { RoomId = ol.RoomId, Title = string.IsNullOrWhiteSpace(ol.Title) ? $"{orig.AuthorName} 的直播" : ol.Title, Author = orig.AuthorName, OwnerMid = orig.AuthorMid, Cover = ol.Cover }));
+                    origStack.Children.Add(olBtn);
+                }
                 var origBorder = new Border { CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 10), Child = origStack };
                 origBorder[!Border.BackgroundProperty] = new DynamicResourceExtension("InputBackground");
                 cardStack.Children.Add(origBorder);
@@ -605,25 +742,358 @@ public sealed partial class FeaturePages
                 return b;
             }
 
-            var shareBtn = MakeFooterAction("M4 12V19A1 1 0 0 0 5 20H19A1 1 0 0 0 20 19V12M16 6L12 2L8 6M12 2V15",
-                post.ForwardCount > 0 ? $"转发 {post.ForwardCount}" : "转发",
-                async () =>
+            // Inline expandable panels (Bilibili web style — no modal popups)
+            var inlineRepostPanel = new Border
+            {
+                IsVisible = false,
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 10),
+                Margin = new Thickness(0, 4, 0, 2)
+            };
+            inlineRepostPanel[!Border.BackgroundProperty] = new DynamicResourceExtension("InputBackground");
+
+            var inlineCommentPanel = new Border
+            {
+                IsVisible = false,
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 10),
+                Margin = new Thickness(0, 4, 0, 2)
+            };
+            inlineCommentPanel[!Border.BackgroundProperty] = new DynamicResourceExtension("InputBackground");
+
+            Button? shareBtn = null;
+            bool repostBuilt = false;
+            void BuildInlineRepostPanel()
+            {
+                if (repostBuilt) return;
+                repostBuilt = true;
+                var rpStack = new StackPanel { Spacing = 8 };
+                var rpInput = new TextBox
                 {
-                    if (!string.IsNullOrEmpty(post.JumpUrl) && TopLevel.GetTopLevel(rootGrid)?.Clipboard is { } cb)
+                    Watermark = "说点什么吧…（留空默认「转发动态」）",
+                    AcceptsReturn = true,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxLength = 1000,
+                    MinHeight = 56,
+                    MaxHeight = 110,
+                    FontSize = 12.5
+                };
+                rpStack.Children.Add(rpInput);
+
+                var rpStatus = Text("", 11.5);
+                rpStatus.IsVisible = false;
+                rpStack.Children.Add(rpStatus);
+
+                var rpActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+                if (!string.IsNullOrEmpty(post.JumpUrl))
+                {
+                    var copyBtn = new Button { Content = "复制链接", Padding = new Thickness(10, 4), FontSize = 12 };
+                    copyBtn.Click += async (_, _) =>
                     {
-                        await cb.SetTextAsync(post.JumpUrl);
-                        report("已复制动态链接");
+                        if (TopLevel.GetTopLevel(rootGrid)?.Clipboard is { } cb)
+                        {
+                            await cb.SetTextAsync(post.JumpUrl);
+                            report("已复制动态链接");
+                        }
+                    };
+                    rpActions.Children.Add(copyBtn);
+                }
+                var sendRepostBtn = new Button { Content = "转发", Padding = new Thickness(14, 4), FontSize = 12 };
+                sendRepostBtn.Classes.Add("accent-btn");
+                sendRepostBtn.Click += async (_, _) =>
+                {
+                    sendRepostBtn.IsEnabled = false;
+                    rpStatus.IsVisible = false;
+                    try
+                    {
+                        var res = await api.RepostDynamicAsync(post.Id, rpInput.Text);
+                        if (!res.ok)
+                        {
+                            rpStatus.Text = res.err ?? "转发失败";
+                            rpStatus.IsVisible = true;
+                            return;
+                        }
+                        post.ForwardCount++;
+                        if (shareBtn?.Content is StackPanel sp && sp.Children.LastOrDefault() is TextBlock tb)
+                            tb.Text = $"转发 {post.ForwardCount}";
+                        rpInput.Text = "";
+                        inlineRepostPanel.IsVisible = false;
+                        report("已转发到动态");
                     }
+                    finally
+                    {
+                        sendRepostBtn.IsEnabled = true;
+                    }
+                };
+                rpActions.Children.Add(sendRepostBtn);
+                rpStack.Children.Add(rpActions);
+                inlineRepostPanel.Child = rpStack;
+            }
+
+            shareBtn = MakeFooterAction("M4 12V19A1 1 0 0 0 5 20H19A1 1 0 0 0 20 19V12M16 6L12 2L8 6M12 2V15",
+                post.ForwardCount > 0 ? $"转发 {post.ForwardCount}" : "转发",
+                () =>
+                {
+                    BuildInlineRepostPanel();
+                    bool nextOpen = !inlineRepostPanel.IsVisible;
+                    inlineRepostPanel.IsVisible = nextOpen;
+                    if (nextOpen) inlineCommentPanel.IsVisible = false;
+                    return Task.CompletedTask;
                 });
             Grid.SetColumn(shareBtn, 0); footer.Children.Add(shareBtn);
 
-            var commentBtn = MakeFooterAction("M21 15A2 2 0 0 1 19 17H7L3 21V5A2 2 0 0 1 5 3H19A2 2 0 0 1 21 5Z",
-                post.CommentCount > 0 ? $"评论 {post.CommentCount}" : "评论",
-                () =>
+            Button? commentBtn = null;
+            bool commentBuilt = false;
+            Func<Task>? ensureCommentsLoaded = null;
+            void BuildInlineCommentPanel()
+            {
+                if (commentBuilt) return;
+                commentBuilt = true;
+                long cOid = post.CommentOid;
+                int cType = post.EffectiveCommentType;
+                int cMode = 3;
+                int cPage = 1;
+                bool cBusy = false;
+                bool cLoadedOnce = false;
+                long replyRoot = 0, replyParent = 0;
+                var seenRpids = new HashSet<long>();
+
+                var cmStack = new StackPanel { Spacing = 8 };
+                var topBar = new DockPanel { LastChildFill = true };
+                var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                var popOutBtn = new Button { Content = "独立窗口", Padding = new Thickness(8, 3), FontSize = 11.5 };
+                popOutBtn.Click += (_, _) =>
                 {
-                    if (post.Video is { } v && details is not null) details(v.Bvid);
+                    var owner = MainOwner ?? TopLevel.GetTopLevel(rootGrid) as Window;
+                    var win = new DynamicCommentsWindow(api, post, play, total =>
+                    {
+                        if (commentBtn?.Content is StackPanel sp && sp.Children.LastOrDefault() is TextBlock tb)
+                            tb.Text = total > 0 ? $"评论 {total}" : "评论";
+                    });
+                    if (owner is not null) win.Show(owner);
+                    else win.Show();
+                };
+                rightBtns.Children.Add(popOutBtn);
+                DockPanel.SetDock(rightBtns, Dock.Right);
+                topBar.Children.Add(rightBtns);
+
+                var sortTabs = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                var hotBtn = new Button { Content = "热门", Padding = new Thickness(8, 3), FontSize = 11.5 };
+                var newBtn = new Button { Content = "最新", Padding = new Thickness(8, 3), FontSize = 11.5 };
+                var cmStatus = Text("正在加载评论…", 11.5);
+                cmStatus.VerticalAlignment = VerticalAlignment.Center;
+                sortTabs.Children.Add(hotBtn);
+                sortTabs.Children.Add(newBtn);
+                sortTabs.Children.Add(cmStatus);
+                topBar.Children.Add(sortTabs);
+                cmStack.Children.Add(topBar);
+
+                var replyHintRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, IsVisible = false };
+                var replyHintTb = Text("", 11.5);
+                var cancelReplyBtn = new Button { Content = "取消回复", Padding = new Thickness(6, 2), FontSize = 11 };
+                replyHintRow.Children.Add(replyHintTb);
+                replyHintRow.Children.Add(cancelReplyBtn);
+                cmStack.Children.Add(replyHintRow);
+
+                var inputRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 6 };
+                var cmInput = new RichEmoteInputBox(api, scope.Cancel.Token) { Watermark = "发一条友善的评论…", MaxLength = 1000, FontSize = 12.5, MaxHeight = 96 };
+                var cmEmoteBtn = DynamicCommentsWindow.CreateEmotePickerButton(api, cmInput, scope.Cancel.Token, fontSize: 12);
+                var cmSendBtn = new Button { Content = "发布", Padding = new Thickness(12, 5), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+                cmSendBtn.Classes.Add("accent-btn");
+                cmEmoteBtn.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(cmInput, 0); inputRow.Children.Add(cmInput);
+                Grid.SetColumn(cmEmoteBtn, 1); inputRow.Children.Add(cmEmoteBtn);
+                Grid.SetColumn(cmSendBtn, 2); inputRow.Children.Add(cmSendBtn);
+                cmStack.Children.Add(inputRow);
+
+                var cmList = new StackPanel { Spacing = 8 };
+                cmStack.Children.Add(cmList);
+
+                var loadMoreBtn = new Button { Content = "加载更多评论", HorizontalAlignment = HorizontalAlignment.Center, Padding = new Thickness(12, 4), FontSize = 12, IsVisible = false };
+                cmStack.Children.Add(loadMoreBtn);
+
+                void ClearReplyTarget()
+                {
+                    replyRoot = replyParent = 0;
+                    replyHintRow.IsVisible = false;
+                    replyHintTb.Text = "";
+                }
+                cancelReplyBtn.Click += (_, _) => ClearReplyTarget();
+
+                Control MakeInlineCommentRow(CommentItem item, long rootRpid)
+                {
+                    var rowStack = new StackPanel { Spacing = 4 };
+                    var meta = $"{(item.IsPinned ? "[置顶] " : "")}{item.UserName} {item.LevelText}{(item.IsUp ? " [UP]" : "")} · {item.RcTime}";
+                    rowStack.Children.Add(Text(meta, 11.5));
+                    rowStack.Children.Add(DynamicCommentsWindow.BuildRichCommentBody(item, 12.5, MainOwner, scope.Cancel.Token));
+
+                    var actRow = new WrapPanel();
+                    var lkBtn = new Button { Content = (item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount, Padding = new Thickness(7, 2), FontSize = 11, Margin = new Thickness(0, 0, 6, 2) };
+                    lkBtn.Click += async (_, _) =>
+                    {
+                        lkBtn.IsEnabled = false;
+                        try
+                        {
+                            var r = await api.CommentLikeAsync(cOid, item.Rpid, !item.IsLiked, type: cType);
+                            if (!r.ok) { report(r.err ?? "点赞失败"); return; }
+                            item.IsLiked = !item.IsLiked;
+                            item.LikeCount = Math.Max(0, item.LikeCount + (item.IsLiked ? 1 : -1));
+                            lkBtn.Content = (item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount;
+                        }
+                        finally { lkBtn.IsEnabled = true; }
+                    };
+                    actRow.Children.Add(lkBtn);
+
+                    var rpBtn = new Button { Content = "回复", Padding = new Thickness(7, 2), FontSize = 11, Margin = new Thickness(0, 0, 6, 2) };
+                    rpBtn.Click += (_, _) =>
+                    {
+                        replyRoot = rootRpid;
+                        replyParent = item.Rpid;
+                        replyHintTb.Text = "回复 @" + item.UserName;
+                        replyHintRow.IsVisible = true;
+                        cmInput.FocusInput();
+                    };
+                    actRow.Children.Add(rpBtn);
+
+                    var subStack = new StackPanel { Spacing = 6, Margin = new Thickness(14, 4, 0, 0) };
+                    var subSeen = new HashSet<long>();
+                    if (item.Replies is { Count: > 0 })
+                    {
+                        foreach (var sr in item.Replies)
+                            if (subSeen.Add(sr.Rpid)) subStack.Children.Add(MakeInlineCommentRow(sr, rootRpid));
+                    }
+                    int subPage = 1;
+                    if (item.Rpid == rootRpid && item.ReplyCount > subSeen.Count)
+                    {
+                        var moreSubBtn = new Button { Content = $"展开回复 ({item.ReplyCount})", Padding = new Thickness(7, 2), FontSize = 11, Margin = new Thickness(0, 0, 6, 2) };
+                        moreSubBtn.Click += async (_, _) =>
+                        {
+                            moreSubBtn.IsEnabled = false;
+                            try
+                            {
+                                var r = await api.GetReplyRepliesAsync(cOid, rootRpid, subPage, type: cType);
+                                if (!r.ok) { report(r.err ?? "加载回复失败"); return; }
+                                subPage++;
+                                foreach (var sr in r.items)
+                                    if (subSeen.Add(sr.Rpid)) subStack.Children.Add(MakeInlineCommentRow(sr, rootRpid));
+                                if (r.items.Count == 0) moreSubBtn.IsVisible = false;
+                            }
+                            finally { moreSubBtn.IsEnabled = true; }
+                        };
+                        actRow.Children.Add(moreSubBtn);
+                    }
+
+                    var itemBorder = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(10, 8),
+                        Child = rowStack
+                    };
+                    itemBorder[!Border.BackgroundProperty] = new DynamicResourceExtension("CardBackground");
+
+                    if (item.CanDelete)
+                    {
+                        var delBtn = new Button { Content = "删除", Padding = new Thickness(7, 2), FontSize = 11, Margin = new Thickness(0, 0, 6, 2) };
+                        delBtn.Click += async (_, _) =>
+                        {
+                            delBtn.IsEnabled = false;
+                            try
+                            {
+                                var r = await api.DeleteCommentAsync(cOid, item.Rpid, type: cType);
+                                if (!r.ok) { report(r.err ?? "删除失败"); return; }
+                                itemBorder.IsVisible = false;
+                                report("评论已删除");
+                            }
+                            finally { delBtn.IsEnabled = true; }
+                        };
+                        actRow.Children.Add(delBtn);
+                    }
+
+                    rowStack.Children.Add(actRow);
+                    if (subStack.Children.Count > 0 || (item.Rpid == rootRpid && item.ReplyCount > 0))
+                        rowStack.Children.Add(subStack);
+                    return itemBorder;
+                }
+
+                async Task LoadInlineCommentsAsync(bool reset)
+                {
+                    if (cBusy || cOid <= 0) return;
+                    cBusy = true;
+                    cLoadedOnce = true;
+                    try
+                    {
+                        if (reset) { cPage = 1; seenRpids.Clear(); cmList.Children.Clear(); cmStatus.Text = "加载中…"; }
+                        var r = await api.GetCommentsAsync(cOid, 15, cMode, cPage, type: cType);
+                        if (!scope.Active) return;
+                        if (!r.ok) { cmStatus.Text = r.err ?? "评论加载失败"; return; }
+                        int added = 0;
+                        foreach (var item in r.items)
+                        {
+                            if (seenRpids.Add(item.Rpid))
+                            {
+                                cmList.Children.Add(MakeInlineCommentRow(item, item.Rpid));
+                                added++;
+                            }
+                        }
+                        if (r.total > 0)
+                        {
+                            post.CommentCount = r.total;
+                            if (commentBtn?.Content is StackPanel sp && sp.Children.LastOrDefault() is TextBlock tb)
+                                tb.Text = $"评论 {r.total}";
+                        }
+                        if (seenRpids.Count == 0)
+                            cmList.Children.Add(Text("暂无评论，快来抢沙发吧～", 12));
+                        cmStatus.Text = $"共 {r.total} 条";
+                        loadMoreBtn.IsVisible = added > 0 && seenRpids.Count < r.total;
+                        cPage++;
+                    }
+                    finally { cBusy = false; }
+                }
+
+                hotBtn.Click += async (_, _) => { cMode = 3; await LoadInlineCommentsAsync(true); };
+                newBtn.Click += async (_, _) => { cMode = 2; await LoadInlineCommentsAsync(true); };
+                loadMoreBtn.Click += async (_, _) => await LoadInlineCommentsAsync(false);
+                cmSendBtn.Click += async (_, _) =>
+                {
+                    var text = cmInput.GetSerializedText().Trim();
+                    if (string.IsNullOrEmpty(text)) return;
+                    cmSendBtn.IsEnabled = false;
+                    try
+                    {
+                        var r = await api.PostCommentAsync(cOid, text, replyRoot, replyParent, type: cType);
+                        if (!r.ok) { report(r.err ?? "评论发送失败"); return; }
+                        cmInput.Clear();
+                        ClearReplyTarget();
+                        report("评论已发送");
+                        await LoadInlineCommentsAsync(true);
+                    }
+                    finally { cmSendBtn.IsEnabled = true; }
+                };
+
+                ensureCommentsLoaded = async () =>
+                {
+                    if (!cLoadedOnce) await LoadInlineCommentsAsync(true);
+                };
+                inlineCommentPanel.Child = cmStack;
+            }
+
+            commentBtn = MakeFooterAction("M21 15A2 2 0 0 1 19 17H7L3 21V5A2 2 0 0 1 5 3H19A2 2 0 0 1 21 5Z",
+                post.CommentCount > 0 ? $"评论 {post.CommentCount}" : "评论",
+                async () =>
+                {
+                    if (post.CommentOid > 0)
+                    {
+                        BuildInlineCommentPanel();
+                        bool nextOpen = !inlineCommentPanel.IsVisible;
+                        inlineCommentPanel.IsVisible = nextOpen;
+                        if (nextOpen)
+                        {
+                            inlineRepostPanel.IsVisible = false;
+                            if (ensureCommentsLoaded is not null) await ensureCommentsLoaded();
+                        }
+                    }
+                    else if (post.Video is { } v && details is not null) details(v.Bvid);
                     else if (!string.IsNullOrEmpty(post.JumpUrl)) OpenUrl(post.JumpUrl);
-                    return Task.CompletedTask;
                 });
             Grid.SetColumn(commentBtn, 1); footer.Children.Add(commentBtn);
 
@@ -647,6 +1117,8 @@ public sealed partial class FeaturePages
             Grid.SetColumn(likeBtn, 2); footer.Children.Add(likeBtn);
 
             cardStack.Children.Add(footer);
+            cardStack.Children.Add(inlineRepostPanel);
+            cardStack.Children.Add(inlineCommentPanel);
 
             var card = new Border
             {

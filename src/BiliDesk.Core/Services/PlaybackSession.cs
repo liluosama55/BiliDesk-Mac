@@ -8,7 +8,7 @@ namespace BiliDesk.Services;
 
 public sealed record PlaybackQuality(int qn,string label);
 public sealed record PlaybackDescriptor(string title, string videoUrl, string? audioUrl, string referer, string userAgent,
-    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.5, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null);
+    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.5, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false);
 public sealed record NavigationItem(int index, string title, bool current, string cover = "", string author = "", string duration = "");
 public sealed record NavigationGroup(string kind, string title, List<NavigationItem> items, bool hasMore = false);
 public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel);
@@ -49,7 +49,7 @@ public sealed class PlaybackSession
             var r = await api.GetPlayUrlAsync(bvid,cid,qn);
             if (!r.ok || string.IsNullOrEmpty(r.url)) throw new InvalidOperationException(r.err ?? "读取播放地址失败");
             selected = qn;
-            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls);
+            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay);
         }
         return new PlaybackSession(
             async bvid => { var r = await api.GetVideoAsync(bvid); return r.ok && r.data is not null ? r.data : throw new InvalidOperationException(r.err ?? "读取视频失败"); },
@@ -593,6 +593,11 @@ public sealed class PlaybackBridge : IDisposable
                         pictures = sub.Pictures.ToArray()
                     }).ToArray()
                 };
+            }
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/emotes") {
+                if (api is null) throw new InvalidOperationException("未接入表情接口");
+                var em = await api.GetReplyEmotesAsync();
+                result = new { ok = em.ok, error = em.err, packages = em.packages };
             }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/interact") {
                 if (api is null) throw new InvalidOperationException("未接入互动接口");

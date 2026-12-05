@@ -32,8 +32,17 @@ struct Descriptor: Decodable {
     var liveDanmakuToken: String?
     var cover: String?
     var audioOnly: Bool?
+    var autoOpenComments: Bool?
 }
 struct QualityOption: Decodable { var qn: Int; var label: String }
+struct LivePlayInfoResponse: Decodable {
+    var ok: Bool
+    var error: String?
+    var url: String?
+    var actualQn: Int?
+    var qualities: [QualityOption]?
+    var lines: [String]?
+}
 struct SkipSegment: Decodable { var start: Double; var end: Double; var category: String; var label: String?; var color: String?; var uuid: String? }
 struct NavigationItem: Decodable { var index: Int; var title: String; var current: Bool; var cover: String?; var author: String?; var duration: String? }
 struct NavigationGroup: Decodable { var kind: String; var title: String; var items: [NavigationItem]; var hasMore: Bool }
@@ -323,6 +332,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     let commentsPanel = CommentsPanelView(frame: .zero)
     let liveDanmakuPanel = LiveDanmakuPanelView(frame: .zero)
     let episodesContainer = NSView()
+    var liveAllLines: [String] = []
+    var currentLiveLineIndex = 0
     var activeDrawerTab = 2
     var detailLoadedBvid: String?
     var commentsLoadedBvid: String?
@@ -379,7 +390,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         } catch { fail(error.localizedDescription) }
     }
 
-    func load(_ descriptor: Descriptor, preload: Bool = false) {
+    func load(_ descriptor: Descriptor, preload: Bool = false, preserveLiveDanmaku: Bool = false) {
         if selfTest { FileHandle.standardError.write(Data("load item: \(loadedItems + 1)\n".utf8)) }
         flushProgress(wait: true)
         generation += 1
@@ -398,6 +409,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         VideoCache.release()
         let initialPlayback = self.descriptor == nil
         self.descriptor = descriptor
+        if descriptor.liveDanmakuUrl != nil && !preserveLiveDanmaku {
+            var lines: [String] = []
+            if !descriptor.videoUrl.isEmpty { lines.append(descriptor.videoUrl) }
+            for b in descriptor.backupUrls ?? [] where !b.isEmpty && !lines.contains(b) {
+                lines.append(b)
+            }
+            liveAllLines = lines
+            currentLiveLineIndex = 0
+        }
         updateQualityMenu()
         if initialPlayback {
             player.volume = Float(min(100,max(0,descriptor.volume ?? 80))) / 100
@@ -415,6 +435,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         navigationLabel.stringValue = descriptor.navigationLabel ?? ""
         setStatus("正在载入…")
         updateButtons()
+        if initialPlayback && descriptor.autoOpenComments == true && descriptor.liveDanmakuUrl == nil && descriptor.bridgeUrl != nil && !selfTest {
+            openDrawer(tab: 1)
+        }
         sponsorTask?.cancel(); sponsorSegments = []; lastSkipEnd = -1; skipToastUntil = nil; handledSponsorUuids.removeAll(); lastSkippedSegment = nil; sponsorSkipBanner.isHidden = true; refreshSponsorMarkers()
         isAudioOnlyMode = descriptor.audioOnly == true
         updateListenOverlay()
@@ -431,16 +454,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 catch { /* Optional third-party lookup never affects playback. */ }
             }
         }
-        danmakuTask?.cancel(); danmakuOverlay.clear(); danmakuLoaded = false; danmakuScreenshotSaved = false
-        danmakuButton.isHidden = descriptor.danmakuAvailable != true
-        let dmOn = descriptor.danmakuEnabled != false
-        danmakuOverlay.enabled = descriptor.danmakuAvailable == true && dmOn
-        updateDanmakuButtonStyle()
-        if descriptor.liveDanmakuUrl != nil {
-            liveDanmakuPanel.reset(fallbackTitle: descriptor.title ?? "直播间")
-            reloadDanmaku()
-        } else if danmakuOverlay.enabled {
-            reloadDanmaku()
+        if !preserveLiveDanmaku {
+            danmakuTask?.cancel(); danmakuOverlay.clear(); danmakuLoaded = false; danmakuScreenshotSaved = false
+            danmakuButton.isHidden = descriptor.danmakuAvailable != true
+            let dmOn = descriptor.danmakuEnabled != false
+            danmakuOverlay.enabled = descriptor.danmakuAvailable == true && dmOn
+            updateDanmakuButtonStyle()
+            if descriptor.liveDanmakuUrl != nil {
+                liveDanmakuPanel.reset(fallbackTitle: descriptor.title ?? "直播间")
+                reloadDanmaku()
+            } else if danmakuOverlay.enabled {
+                reloadDanmaku()
+            }
         }
         subtitleListTask?.cancel(); subtitleCueTask?.cancel()
         subtitleOverlay.clear(); subtitleOverlay.enabled = false
@@ -1339,11 +1364,50 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
     func updateQualityMenu() {
         qualityMenu?.removeAllItems()
-        guard descriptor?.bridgeUrl != nil else {
+        let isLive = descriptor?.liveDanmakuUrl != nil
+        guard descriptor?.bridgeUrl != nil || isLive else {
             qualityButton.isHidden = true
             return
         }
         qualityButton.isHidden = false
+        if isLive {
+            var currentLabel = "画质"
+            let qList = descriptor?.qualityOptions ?? []
+            if !qList.isEmpty {
+                let hdr = NSMenuItem(title: "直播画质", action: nil, keyEquivalent: "")
+                hdr.isEnabled = false
+                qualityMenu?.addItem(hdr)
+                for quality in qList {
+                    let item = NSMenuItem(title: quality.label, action: #selector(changeLiveQuality(_:)), keyEquivalent: "")
+                    item.tag = quality.qn
+                    item.target = self
+                    let isCurrent = descriptor?.qualityQn == quality.qn
+                    item.state = isCurrent ? .on : .off
+                    if isCurrent { currentLabel = quality.label }
+                    qualityMenu?.addItem(item)
+                }
+            }
+            if !liveAllLines.isEmpty {
+                if !qList.isEmpty { qualityMenu?.addItem(.separator()) }
+                let lineHdr = NSMenuItem(title: "播放线路", action: nil, keyEquivalent: "")
+                lineHdr.isEnabled = false
+                qualityMenu?.addItem(lineHdr)
+                for (idx, _) in liveAllLines.enumerated() {
+                    let title = idx == 0 ? "主线路" : "备用线路 \(idx)"
+                    let item = NSMenuItem(title: title, action: #selector(changeLiveLine(_:)), keyEquivalent: "")
+                    item.tag = idx
+                    item.target = self
+                    item.state = (idx == currentLiveLineIndex) ? .on : .off
+                    qualityMenu?.addItem(item)
+                }
+                if liveAllLines.count > 1 {
+                    let lineShort = currentLiveLineIndex == 0 ? "主线" : "备\(currentLiveLineIndex)"
+                    currentLabel = "\(currentLabel)·\(lineShort)"
+                }
+            }
+            qualityButton.title = currentLabel
+            return
+        }
         var currentLabel = "画质"
         for quality in descriptor?.qualityOptions ?? [] where [16,32,64,74,80,112,116,120,125,126,127].contains(quality.qn) {
             let item = NSMenuItem(title:quality.label,action:#selector(changeQuality(_:)),keyEquivalent:""); item.tag = quality.qn; item.target = self
@@ -1889,6 +1953,61 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     @objc func changeQuality(_ sender: NSMenuItem) {
         guard let d = descriptor, let bvid = d.bvid, let cid = d.cid,player.currentTime().seconds.isFinite else { return }
         navigate(path:"quality",body:["bvid":bvid,"cid":cid,"qn":sender.tag,"position":max(0,Int64(player.currentTime().seconds))])
+    }
+
+    @objc func changeLiveQuality(_ sender: NSMenuItem) {
+        let targetQn = sender.tag
+        guard let cur = descriptor, let rawUrl = cur.liveDanmakuUrl, let base = URL(string: rawUrl),
+              base.scheme == "http", base.host == "127.0.0.1", let token = cur.liveDanmakuToken,
+              let url = URL(string: "live-danmaku/playinfo?qn=\(targetQn)", relativeTo: base) else { return }
+        showBriefToast("正在切换直播画质…")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 15
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                let (data, response) = try await URLSession.shared.data(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200...299).contains(code) else {
+                    self.showBriefToast("切换画质失败 (\(code))")
+                    return
+                }
+                let info = try JSONDecoder().decode(LivePlayInfoResponse.self, from: data)
+                guard info.ok, let nextUrl = info.url, !nextUrl.isEmpty else {
+                    self.showBriefToast(info.error ?? "切换画质失败")
+                    return
+                }
+                let lines = (info.lines?.isEmpty == false) ? info.lines! : [nextUrl]
+                self.liveAllLines = lines
+                self.currentLiveLineIndex = 0
+                var updated = cur
+                updated.videoUrl = lines[0]
+                updated.backupUrls = Array(lines.dropFirst())
+                updated.qualityQn = info.actualQn ?? targetQn
+                if let qs = info.qualities, !qs.isEmpty { updated.qualityOptions = qs }
+                self.load(updated, preserveLiveDanmaku: true)
+                let qLabel = updated.qualityOptions?.first(where: { $0.qn == updated.qualityQn })?.label ?? sender.title
+                self.showBriefToast("已切换画质：\(qLabel)")
+            } catch {
+                self.showBriefToast("切换画质失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    @objc func changeLiveLine(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard let cur = descriptor, idx >= 0, idx < liveAllLines.count else { return }
+        if idx == currentLiveLineIndex { return }
+        currentLiveLineIndex = idx
+        var updated = cur
+        updated.videoUrl = liveAllLines[idx]
+        var others = liveAllLines
+        others.remove(at: idx)
+        updated.backupUrls = others
+        load(updated, preserveLiveDanmaku: true)
+        showBriefToast(idx == 0 ? "已切换至主线路" : "已切换至备用线路 \(idx)")
     }
     @objc func rotatePicture() {
         rotatedVideo.quarterTurns = (rotatedVideo.quarterTurns + 1) % 4
@@ -2548,6 +2667,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             guard let self else { throw PlayerError(message: "播放器已关闭") }
             let (data, _) = try await self.bridgeRequest(path: "replies?root=\(root)&page=\(page)")
             return try JSONDecoder().decode(RepliesPagePayload.self, from: data)
+        }
+        commentsPanel.onLoadEmotes = { [weak self] in
+            guard let self else { return ReplyEmotesResponse(ok: false, error: "播放器已关闭", packages: []) }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "emotes")
+                return try JSONDecoder().decode(ReplyEmotesResponse.self, from: data)
+            } catch {
+                return ReplyEmotesResponse(ok: false, error: error.localizedDescription, packages: [])
+            }
         }
 
         // Episodes tab container

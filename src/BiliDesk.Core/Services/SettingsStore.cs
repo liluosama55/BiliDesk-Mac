@@ -59,8 +59,10 @@ public sealed class SettingsStore : AppSettings
         if (!Enum.IsDefined(typeof(AppTheme), ThemeMode)) ThemeMode = AppTheme.System;
         if (!Enum.IsDefined(typeof(CdnSelectMode), CdnMode)) CdnMode = CdnSelectMode.Auto;
         HiddenSidebarSections ??= new List<string>();
+        RecentReplyEmotes ??= new List<string>();
         DanmakuBlockKeywords ??= "";
         AccentColor ??= "";
+        UiFontFamily = (UiFontFamily ?? "").Trim();
         MacUpdateChannel = MacUpdateChannel == "preview" ? "preview" : "stable";
         if (string.IsNullOrWhiteSpace(MacUpdateRepository)) MacUpdateRepository = "ABING1111/BiliDesk";
     }

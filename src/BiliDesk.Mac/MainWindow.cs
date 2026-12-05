@@ -1871,10 +1871,20 @@ public sealed class MainWindow : Window
         try
         {
             NotifyToast("正在获取直播地址…");
-            var r = await api.GetLivePlayUrlAsync(roomId); if (!r.ok || string.IsNullOrEmpty(r.url)) throw new InvalidOperationException(r.err ?? "直播未开播");
+            var r = await api.GetLivePlayInfoAsync(roomId); if (!r.ok || r.info is null || string.IsNullOrEmpty(r.info.Url)) throw new InvalidOperationException(r.err ?? "直播未开播");
             string helper = Path.Combine(AppContext.BaseDirectory, "BiliDeskPlayer"); if (!File.Exists(helper)) helper = Path.GetFullPath("native/build/BiliDeskPlayer");
             var dir = Path.Combine(AppPaths.DataDir, "Playback"); Directory.CreateDirectory(dir); path = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".json");
-            var descriptor = new PlaybackDescriptor(title, r.url, null, "https://live.bilibili.com/", BiliDesk.Helpers.HttpDefaults.UserAgent, volume: Math.Clamp(SettingsStore.Instance.PlayerVolume, 0, 100), chromeHideSeconds: Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds, 0.5, 8.0));
+            var descriptor = new PlaybackDescriptor(
+                title,
+                r.info.Url,
+                null,
+                "https://live.bilibili.com/",
+                BiliDesk.Helpers.HttpDefaults.UserAgent,
+                volume: Math.Clamp(SettingsStore.Instance.PlayerVolume, 0, 100),
+                qualityQn: r.info.ActualQn,
+                qualityOptions: r.info.Qualities.Select(q => new PlaybackQuality(q.qn, q.label)).ToList(),
+                backupUrls: r.info.Lines.Skip(1).ToList(),
+                chromeHideSeconds: Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds, 0.5, 8.0));
             liveBridge = new LiveDanmakuBridge(api, roomId);
             descriptor = liveBridge.Attach(descriptor);
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write }; if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;

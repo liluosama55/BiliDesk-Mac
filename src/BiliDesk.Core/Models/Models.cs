@@ -1355,8 +1355,14 @@ public class AppSettings
     /// 范围见 Helpers/UiScale.MinPercent/MaxPercent。
     /// </summary>
     public int UiScalePercent { get; set; } = 100;
+    /// <summary>自定义界面字体名称（空串 = 跟随系统默认字体）</summary>
+    public string UiFontFamily { get; set; } = "";
+    /// <summary>打开视频播放器时默认展开右侧评论区抽屉</summary>
+    public bool AutoOpenCommentsOnPlay { get; set; }
     public bool MacReduceMotion { get; set; }
     public List<string> HiddenSidebarSections { get; set; } = new();
+    /// <summary>最近使用过的评论表情短代码列表（按最近使用倒序）</summary>
+    public List<string> RecentReplyEmotes { get; set; } = new();
     /// <summary>保留兼容旧版配置文件字段</summary>
     public bool MacCompactCapsuleNav { get; set; } = true;
     /// <summary>左侧悬浮胶囊栏独立缩放比例（75–140%）</summary>

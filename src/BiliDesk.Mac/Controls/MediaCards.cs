@@ -42,6 +42,7 @@ public sealed class VideoCardControl : Border
     private readonly TextBlock _authorBlock;
     private readonly Border _selectBubble;
     private readonly TextBlock _selectCheck;
+    private readonly Border? _watchLaterBtn;
     private readonly ScaleTransform _coverScale = new(1, 1);
 
     private bool _selectable;
@@ -208,6 +209,67 @@ public sealed class VideoCardControl : Border
         }
         coverGrid.Children.Add(_selectBubble);
 
+        if (!item.IsLive && actions.AddWatchLater is not null)
+        {
+            var wlIcon = new Avalonia.Controls.Shapes.Path
+            {
+                Data = Geometry.Parse("M12 6V12L16 14M21 12A9 9 0 1 1 3 12A9 9 0 0 1 21 12Z"),
+                Stroke = Brushes.White,
+                StrokeThickness = 1.65,
+                StrokeLineCap = PenLineCap.Round,
+                StrokeJoin = PenLineJoin.Round,
+                Width = 14,
+                Height = 14,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var wlBtn = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(7),
+                Background = Brush.Parse("#CC12151E"),
+                BorderBrush = Brush.Parse("#33FFFFFF"),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(8),
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Opacity = 0,
+                IsHitTestVisible = false,
+                Child = wlIcon
+            };
+            if (!SettingsStore.Instance.MacReduceMotion)
+            {
+                wlBtn.Transitions = new Transitions
+                {
+                    new DoubleTransition { Property = OpacityProperty, Duration = TimeSpan.FromMilliseconds(130) }
+                };
+            }
+            ToolTip.SetTip(wlBtn, "加入稍后再看");
+            wlBtn.PointerEntered += (_, _) => wlBtn.Background = MacTheme.BrushOf("AccentBrush");
+            wlBtn.PointerExited += (_, _) => wlBtn.Background = Brush.Parse("#CC12151E");
+            bool wlBusy = false;
+            wlBtn.PointerPressed += async (_, e) =>
+            {
+                if (!e.GetCurrentPoint(wlBtn).Properties.IsLeftButtonPressed) return;
+                e.Handled = true;
+                if (wlBusy) return;
+                wlBusy = true;
+                try
+                {
+                    await actions.AddWatchLater(item);
+                }
+                finally
+                {
+                    wlBusy = false;
+                }
+            };
+            _watchLaterBtn = wlBtn;
+            coverGrid.Children.Add(wlBtn);
+        }
+
         _coverFrame = new Border
         {
             CornerRadius = new CornerRadius(10),
@@ -285,7 +347,7 @@ public sealed class VideoCardControl : Border
 
         ToolTip.SetTip(this, cleanTitle);
 
-        // Hover: zoom cover + fade cover badges
+        // Hover: zoom cover + fade cover badges + show Watch Later quick button
         PointerEntered += (_, _) =>
         {
             if (!SettingsStore.Instance.MacReduceMotion)
@@ -294,12 +356,22 @@ public sealed class VideoCardControl : Border
                 _coverScale.ScaleY = 1.045;
                 _badgesOverlay.Opacity = 0;
             }
+            if (_watchLaterBtn is not null && !_selectable)
+            {
+                _watchLaterBtn.Opacity = 1;
+                _watchLaterBtn.IsHitTestVisible = true;
+            }
         };
         PointerExited += (_, _) =>
         {
             _coverScale.ScaleX = 1.0;
             _coverScale.ScaleY = 1.0;
             _badgesOverlay.Opacity = 1;
+            if (_watchLaterBtn is not null)
+            {
+                _watchLaterBtn.Opacity = 0;
+                _watchLaterBtn.IsHitTestVisible = false;
+            }
         };
 
         // Click card → toggle selection (in edit mode) OR play video

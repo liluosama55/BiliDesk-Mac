@@ -164,11 +164,51 @@ public static class MacTheme
         textBoxStyle.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, new DynamicResourceExtension("SubtleBorderBrush")));
         app.Styles.Add(textBoxStyle);
 
+        var inlineTb = new Style(x => x.OfType<TextBox>().Class("rich-inline-tb"));
+        inlineTb.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        inlineTb.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, Brushes.Transparent));
+        inlineTb.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        inlineTb.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(0)));
+        inlineTb.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(2, 3, 4, 3)));
+        inlineTb.Setters.Add(new Setter(Avalonia.Layout.Layoutable.MinHeightProperty, 0.0));
+        app.Styles.Add(inlineTb);
+
+        var inlineTbBorder = new Style(x => x.OfType<TextBox>().Class("rich-inline-tb").Template().OfType<Border>().Name("PART_BorderElement"));
+        inlineTbBorder.Setters.Add(new Setter(Border.BackgroundProperty, Brushes.Transparent));
+        inlineTbBorder.Setters.Add(new Setter(Border.BorderBrushProperty, Brushes.Transparent));
+        inlineTbBorder.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(0)));
+        app.Styles.Add(inlineTbBorder);
+
+        var inlineTbHoverBorder = new Style(x => x.OfType<TextBox>().Class("rich-inline-tb").Class(":pointerover").Template().OfType<Border>().Name("PART_BorderElement"));
+        inlineTbHoverBorder.Setters.Add(new Setter(Border.BackgroundProperty, Brushes.Transparent));
+        inlineTbHoverBorder.Setters.Add(new Setter(Border.BorderBrushProperty, Brushes.Transparent));
+        inlineTbHoverBorder.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(0)));
+        app.Styles.Add(inlineTbHoverBorder);
+
+        var inlineTbFocusBorder = new Style(x => x.OfType<TextBox>().Class("rich-inline-tb").Class(":focus").Template().OfType<Border>().Name("PART_BorderElement"));
+        inlineTbFocusBorder.Setters.Add(new Setter(Border.BackgroundProperty, Brushes.Transparent));
+        inlineTbFocusBorder.Setters.Add(new Setter(Border.BorderBrushProperty, Brushes.Transparent));
+        inlineTbFocusBorder.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(0)));
+        app.Styles.Add(inlineTbFocusBorder);
+
         var comboStyle = new Style(x => x.OfType<ComboBox>());
         comboStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(10)));
         comboStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("InputBackground")));
         comboStyle.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, new DynamicResourceExtension("SubtleBorderBrush")));
         app.Styles.Add(comboStyle);
+
+        var windowFontStyle = new Style(x => x.OfType<Window>());
+        windowFontStyle.Setters.Add(new Setter(Avalonia.Controls.Documents.TextElement.FontFamilyProperty, new DynamicResourceExtension("AppFontFamily")));
+        app.Styles.Add(windowFontStyle);
+
+        ApplyFont();
+    }
+
+    public static void ApplyFont()
+    {
+        if (Application.Current is not { } app) return;
+        var name = SettingsStore.Instance.UiFontFamily?.Trim() ?? "";
+        app.Resources["AppFontFamily"] = string.IsNullOrEmpty(name) ? FontFamily.Default : new FontFamily(name);
     }
 
     public static Control Wrap(Control content)
@@ -213,6 +253,7 @@ public static class MacTheme
             _ => ThemeVariant.Default
         };
         ApplyScale();
+        ApplyFont();
         UpdatePalette();
     }
 

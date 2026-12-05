@@ -37,7 +37,7 @@ public class ApiClient : IDisposable
     };
 
     private readonly HttpClient _http;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(long aid, int mode, int page), string> _commentOffsets = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(long oid, int type, int mode, int page), string> _commentOffsets = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(long aid, long cid), VideoShotInfo> _videoShotCache = new();
     private (string img, string sub)? _wbiKeys;
     private string? _buvid3;
@@ -1468,18 +1468,51 @@ public class ApiClient : IDisposable
     {
         try
         {
-            var csrf = SessionManager.Instance.Current.BiliJct ?? "";
-            if (string.IsNullOrEmpty(csrf)) return (false, "请先登录");
-            var body = new Dictionary<string, string>
+            if (string.IsNullOrWhiteSpace(dynamicId)) return (false, "动态 ID 缺失");
+            var (code, msg) = await PostJsonCodeAsync(
+                "https://api.bilibili.com/x/dynamic/feed/dyn/thumb",
+                new { dyn_id_str = dynamicId, up = like ? 1 : 2 },
+                referer: "https://t.bilibili.com/");
+            return code == 0 ? (true, null) : (false, FriendlyRiskMessage(msg ?? $"点赞操作失败 (code {code})"));
+        }
+        catch (Exception ex)
+        {
+            CoreDiagnostics.ReportError(ex);
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool ok, string? err)> RepostDynamicAsync(string dynamicId, string? comment = null)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(dynamicId)) return (false, "动态 ID 缺失");
+            var safeText = string.IsNullOrWhiteSpace(comment) ? "转发动态" : comment.Trim();
+            if (safeText.Length > 1000) safeText = safeText[..1000];
+            var payload = new
             {
-                ["dynamic_id_str"] = dynamicId,
-                ["up"] = like ? "1" : "2",
-                ["csrf"] = csrf
+                dyn_req = new
+                {
+                    content = new
+                    {
+                        contents = new[]
+                        {
+                            new { raw_text = safeText, type = 1, biz_id = "" }
+                        }
+                    },
+                    scene = 4,
+                    attach_card = (object?)null
+                },
+                web_repost_src = new
+                {
+                    dyn_id_str = dynamicId
+                }
             };
-            var (ok, err) = await PostFormAsync(
-                "https://api.bilibili.com/x/dynamic/feed/operate/like",
-                body, referer: "https://t.bilibili.com/");
-            return ok ? (true, null) : (false, err ?? "点赞操作失败");
+            var (code, msg) = await PostJsonCodeAsync(
+                "https://api.bilibili.com/x/dynamic/feed/create/dyn",
+                payload,
+                referer: "https://t.bilibili.com/");
+            return code == 0 ? (true, null) : (false, FriendlyRiskMessage(msg ?? $"转发动态失败 (code {code})"));
         }
         catch (Exception ex)
         {
@@ -1498,6 +1531,11 @@ public class ApiClient : IDisposable
                 Id = GetStr(e, "id_str"),
                 Type = GetStr(e, "type")
             };
+            if (e.TryGetProperty("basic", out var basic) && basic.ValueKind == JsonValueKind.Object)
+            {
+                post.CommentIdStr = GetStr(basic, "comment_id_str");
+                post.CommentType = GetInt(basic, "comment_type");
+            }
             if (!e.TryGetProperty("modules", out var mods) || mods.ValueKind != JsonValueKind.Object) return null;
 
             if (mods.TryGetProperty("module_author", out var au) && au.ValueKind == JsonValueKind.Object)
@@ -1587,6 +1625,81 @@ public class ApiClient : IDisposable
                                     if (url.Length > 0) post.Pictures.Add(url);
                                 }
                             }
+                        }
+                    }
+                    else if (mtype == "MAJOR_TYPE_LIVE_RCMD" && major.TryGetProperty("live_rcmd", out var liveRcmd) && liveRcmd.ValueKind == JsonValueKind.Object)
+                    {
+                        JsonElement? infoEl = null;
+                        JsonDocument? parsedContent = null;
+                        try
+                        {
+                            if (liveRcmd.TryGetProperty("live_play_info", out var directInfo) && directInfo.ValueKind == JsonValueKind.Object)
+                            {
+                                infoEl = directInfo;
+                            }
+                            else
+                            {
+                                var rawContent = GetStr(liveRcmd, "content");
+                                if (!string.IsNullOrWhiteSpace(rawContent))
+                                {
+                                    parsedContent = JsonDocument.Parse(rawContent);
+                                    if (parsedContent.RootElement.TryGetProperty("live_play_info", out var nestedInfo) && nestedInfo.ValueKind == JsonValueKind.Object)
+                                        infoEl = nestedInfo;
+                                    else if (parsedContent.RootElement.ValueKind == JsonValueKind.Object)
+                                        infoEl = parsedContent.RootElement;
+                                }
+                            }
+                            if (infoEl is { } li)
+                            {
+                                long roomId = GetLongLoose(li, "room_id");
+                                if (roomId > 0)
+                                {
+                                    string watched = "";
+                                    if (li.TryGetProperty("watched_show", out var ws) && ws.ValueKind == JsonValueKind.Object)
+                                        watched = GetStr(ws, "text_large");
+                                    if (string.IsNullOrWhiteSpace(watched))
+                                    {
+                                        long online = GetLongLoose(li, "online");
+                                        if (online > 0) watched = VideoItem.FormatCount(online) + "人气";
+                                    }
+                                    var link = UrlUtil.Normalize(GetStr(li, "link"));
+                                    if (string.IsNullOrEmpty(link)) link = $"https://live.bilibili.com/{roomId}";
+                                    post.Live = new DynamicLiveCard
+                                    {
+                                        RoomId = roomId,
+                                        Title = GetStr(li, "title"),
+                                        Cover = UrlUtil.Normalize(GetStr(li, "cover")),
+                                        AreaName = GetStr(li, "area_name"),
+                                        WatchedText = watched,
+                                        IsLive = GetInt(li, "live_status") == 1,
+                                        JumpUrl = link
+                                    };
+                                    if (string.IsNullOrEmpty(post.JumpUrl)) post.JumpUrl = link;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { parsedContent?.Dispose(); }
+                    }
+                    else if (mtype == "MAJOR_TYPE_LIVE" && major.TryGetProperty("live", out var liveObj) && liveObj.ValueKind == JsonValueKind.Object)
+                    {
+                        long roomId = GetLongLoose(liveObj, "id");
+                        if (roomId <= 0) roomId = GetLongLoose(liveObj, "room_id");
+                        if (roomId > 0)
+                        {
+                            var link = UrlUtil.Normalize(GetStr(liveObj, "jump_url"));
+                            if (string.IsNullOrEmpty(link)) link = $"https://live.bilibili.com/{roomId}";
+                            post.Live = new DynamicLiveCard
+                            {
+                                RoomId = roomId,
+                                Title = GetStr(liveObj, "title"),
+                                Cover = UrlUtil.Normalize(GetStr(liveObj, "cover")),
+                                AreaName = GetStr(liveObj, "desc_first"),
+                                WatchedText = GetStr(liveObj, "desc_second"),
+                                IsLive = GetInt(liveObj, "live_state") == 1,
+                                JumpUrl = link
+                            };
+                            if (string.IsNullOrEmpty(post.JumpUrl)) post.JumpUrl = link;
                         }
                     }
                 }
@@ -3261,6 +3374,40 @@ public class ApiClient : IDisposable
         catch (Exception ex) { return (-999, ex.Message); }
     }
 
+    /// <summary>POST JSON + URL query 自动加 csrf / Cookie / Referer / Origin / 错误码解析</summary>
+    private async Task<(int code, string? msg)> PostJsonCodeAsync(
+        string url, object payload, string? referer = null)
+    {
+        var csrf = SessionManager.Instance.Current.BiliJct;
+        if (string.IsNullOrEmpty(csrf)) return (-101, "请先登录");
+        try
+        {
+            await EnsureWriteReadyAsync();
+            var sep = url.Contains('?') ? "&" : "?";
+            var fullUrl = $"{url}{sep}csrf={Enc(csrf)}";
+            using var req = new HttpRequestMessage(HttpMethod.Post, fullUrl);
+            req.Headers.TryAddWithoutValidation("Cookie",
+                AppendFingerprint(SessionManager.Instance.BuildCookieHeader()));
+            if (!string.IsNullOrEmpty(referer))
+                req.Headers.TryAddWithoutValidation("Referer", referer);
+            req.Headers.TryAddWithoutValidation("Origin", OriginFor(referer));
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            using var resp = await _http.SendAsync(req);
+            var text = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(text);
+            var code = doc.RootElement.TryGetProperty("code", out var c) ? c.GetInt32() : -999;
+            if (code != 0)
+            {
+                var errMsg = "code " + code;
+                if (doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                    errMsg = m.GetString() ?? errMsg;
+                return (code, errMsg);
+            }
+            return (0, null);
+        }
+        catch (Exception ex) { return (-999, ex.Message); }
+    }
+
     /// <summary>
     /// 对**评论**点赞 / 取消点赞。
     ///
@@ -3272,8 +3419,8 @@ public class ApiClient : IDisposable
     ///   2026-09-27 修: 之前把踩也当成 action=2 发给这个接口, 服务端直接回
     ///   `12011 不合法的赞或踩`, 表现就是"点踩点了报错"。
     /// </summary>
-    public Task<(bool ok, string? err)> CommentLikeAsync(long aid, long rpid, bool like)
-        => CommentReactionAsync("https://api.bilibili.com/x/v2/reply/action", aid, rpid, like);
+    public Task<(bool ok, string? err)> CommentLikeAsync(long aid, long rpid, bool like, int type = 1)
+        => CommentReactionAsync("https://api.bilibili.com/x/v2/reply/action", aid, rpid, like, type);
 
     /// <summary>
     /// 对**评论**点踩 / 取消点踩。
@@ -3286,12 +3433,12 @@ public class ApiClient : IDisposable
     /// 也必须互斥, 否则会出现"两个都高亮但服务端只认后一个"的假象。
     /// 另外踩**没有计数**: 接口不下发 dislike 总数, 所以踩只有状态、没有数字。
     /// </summary>
-    public Task<(bool ok, string? err)> CommentDislikeAsync(long aid, long rpid, bool dislike)
-        => CommentReactionAsync("https://api.bilibili.com/x/v2/reply/hate", aid, rpid, dislike);
+    public Task<(bool ok, string? err)> CommentDislikeAsync(long aid, long rpid, bool dislike, int type = 1)
+        => CommentReactionAsync("https://api.bilibili.com/x/v2/reply/hate", aid, rpid, dislike, type);
 
     /// <summary>赞与踩的公共实现(两个接口的参数、返回值、错误码完全一致, 只有地址不同)</summary>
     private async Task<(bool ok, string? err)> CommentReactionAsync(
-        string url, long aid, long rpid, bool on)
+        string url, long aid, long rpid, bool on, int type = 1)
     {
         if (aid <= 0 || rpid <= 0) return (false, "参数不完整");
         var (code, msg) = await PostFormCodeAsync(
@@ -3299,11 +3446,11 @@ public class ApiClient : IDisposable
             new Dictionary<string, string>
             {
                 ["oid"] = aid.ToString(),
-                ["type"] = "1",
+                ["type"] = type.ToString(),
                 ["rpid"] = rpid.ToString(),
                 ["action"] = on ? "1" : "0"
             },
-            referer: "https://www.bilibili.com/");
+            referer: type == 1 ? "https://www.bilibili.com/" : "https://t.bilibili.com/");
         if (code == 0) return (true, null);
 
         // 这串错误码里有一半是"用户能看懂并且知道该怎么办"的, 直接说人话;
@@ -3411,9 +3558,9 @@ public class ApiClient : IDisposable
     /// <param name="parentRpid">被回复的那条 id; 传 0 表示"回复楼主"(自动用 rootRpid)</param>
     /// <param name="pictures">已上传的评论图片列表（最多 9 张）</param>
     public async Task<(bool ok, string? err)> PostCommentAsync(
-        long aid, string message, long rootRpid = 0, long parentRpid = 0, List<UploadedCommentImage>? pictures = null)
+        long aid, string message, long rootRpid = 0, long parentRpid = 0, List<UploadedCommentImage>? pictures = null, int type = 1)
     {
-        if (aid <= 0) return (false, "没拿到视频 aid, 暂时不能评论");
+        if (aid <= 0) return (false, "没拿到评论区 oid, 暂时不能评论");
         bool hasPics = pictures is { Count: > 0 };
         var safeMessage = (message ?? "").Trim();
         if (string.IsNullOrWhiteSpace(safeMessage))
@@ -3428,7 +3575,7 @@ public class ApiClient : IDisposable
         var form = new Dictionary<string, string>
         {
             ["oid"] = aid.ToString(),
-            ["type"] = "1",
+            ["type"] = type.ToString(),
             ["message"] = safeMessage,
             ["plat"] = "1",
             ["ordering"] = "heat"
@@ -3453,7 +3600,7 @@ public class ApiClient : IDisposable
 
         var (code, msg) = await PostFormCodeAsync(
             "https://api.bilibili.com/x/v2/reply/add", form,
-            referer: "https://www.bilibili.com/");
+            referer: type == 1 ? "https://www.bilibili.com/" : "https://t.bilibili.com/");
         if (code == 0) return (true, null);
 
         // 这几个码给用户看得懂的话, 其余原样透出服务端的 message
@@ -3653,7 +3800,7 @@ public class ApiClient : IDisposable
     ///     数字不对会让整个入口看着像坏的。
     /// </summary>
     public async Task<(bool ok, string? err, List<CommentItem> items, long total)> GetCommentsAsync(
-        long aid, int count = 20, int mode = 3, int page = 1)
+        long aid, int count = 20, int mode = 3, int page = 1, int type = 1)
     {
         var result = new List<CommentItem>();
         var total = 0L;
@@ -3662,18 +3809,19 @@ public class ApiClient : IDisposable
             var ps = new Dictionary<string, string>
             {
                 ["oid"] = aid.ToString(),
-                ["type"] = "1",
+                ["type"] = type.ToString(),
                 ["mode"] = mode.ToString(),
                 ["ps"] = Math.Clamp(count, 1, 30).ToString(),
                 ["pn"] = Math.Max(1, page).ToString(),
                 ["next"] = Math.Max(0, page - 1).ToString(),
                 ["web_location"] = "1315875",
                 ["plat"] = "1",
-                ["pagination_str"] = JsonSerializer.Serialize(new { offset = page > 1 && _commentOffsets.TryGetValue((aid, mode, page), out var offset) ? offset : "" })
+                ["pagination_str"] = JsonSerializer.Serialize(new { offset = page > 1 && _commentOffsets.TryGetValue((aid, type, mode, page), out var offset) ? offset : "" })
             };
             var (code, msg, data) = await GetJsonAsync(
                 "https://api.bilibili.com/x/v2/reply/wbi/main", ps, sign: true,
-                fingerprint: SessionManager.Instance.HasLogin, referer: $"https://www.bilibili.com/video/av{aid}");
+                fingerprint: SessionManager.Instance.HasLogin,
+                referer: type == 1 ? $"https://www.bilibili.com/video/av{aid}" : "https://t.bilibili.com/");
             if (code != 0 || data == null)
                 return (false, msg ?? $"获取评论失败 (code {code})", result, 0);
 
@@ -3682,7 +3830,7 @@ public class ApiClient : IDisposable
             {
                 total = GetLongSafe(cursor, "all_count");
                 if (cursor.TryGetProperty("pagination_reply",out var pagination) && pagination.ValueKind == JsonValueKind.Object) {
-                    var nextOffset = GetStr(pagination,"next_offset"); if (nextOffset.Length > 0) _commentOffsets[(aid,mode,Math.Max(1,page)+1)] = nextOffset;
+                    var nextOffset = GetStr(pagination,"next_offset"); if (nextOffset.Length > 0) _commentOffsets[(aid,type,mode,Math.Max(1,page)+1)] = nextOffset;
                 }
             }
 
@@ -3715,7 +3863,7 @@ public class ApiClient : IDisposable
             // 热门排序只剩置顶评论且 total > 1 时自动回退到时间排序
             if (mode == 3 && page == 1 && normalCount == 0 && total > result.Count)
             {
-                return await GetCommentsAsync(aid, count, mode: 2, page: 1);
+                return await GetCommentsAsync(aid, count, mode: 2, page: 1, type: type);
             }
         }
         catch (Exception ex)
@@ -3738,7 +3886,7 @@ public class ApiClient : IDisposable
     /// 首页接口 /x/v2/reply/main 只内联前 3 条回复, 要看全就只能走这个接口,
     /// 否则用户会觉得"别人回复的内容看不到"。
     /// </summary>
-    public async Task<(bool ok, string? err, List<CommentItem> items)> GetReplyRepliesAsync(long aid, long rootRpid, int pn = 1, int ps = 20)
+    public async Task<(bool ok, string? err, List<CommentItem> items)> GetReplyRepliesAsync(long aid, long rootRpid, int pn = 1, int ps = 20, int type = 1)
     {
         var result = new List<CommentItem>();
         try
@@ -3747,13 +3895,14 @@ public class ApiClient : IDisposable
             var ps2 = new Dictionary<string, string>
             {
                 ["oid"] = aid.ToString(),
-                ["type"] = "1",
+                ["type"] = type.ToString(),
                 ["root"] = rootRpid.ToString(),
                 ["ps"] = ps.ToString(),
                 ["pn"] = pn.ToString()
             };
             var (code, msg, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/v2/reply/reply", ps2);
+                "https://api.bilibili.com/x/v2/reply/reply", ps2,
+                referer: type == 1 ? $"https://www.bilibili.com/video/av{aid}" : "https://t.bilibili.com/");
             if (code != 0 || data == null)
                 return (false, msg ?? $"获取楼中楼失败 (code {code})", result);
 
@@ -4013,7 +4162,86 @@ public class ApiClient : IDisposable
     ///             └ url_info[]  → host + base_url 拼出完整地址
     /// 优先选 http_stream + flv: 延迟最低, LibVLC 也最稳; 拿不到再退回列表里第一个。
     /// </summary>
+    public sealed record ReplyEmoteItem(string text, string url, int size);
+    public sealed record ReplyEmotePackage(int id, string name, string coverUrl, List<ReplyEmoteItem> items);
+
+    private string _replyEmoteCacheUid = "";
+    private List<ReplyEmotePackage>? _replyEmoteCache;
+
+    /// <summary>获取评论区可用表情包列表（小黄脸、颜文字、已解锁表情包等）。</summary>
+    public async Task<(bool ok, string? err, List<ReplyEmotePackage> packages)> GetReplyEmotesAsync(bool forceRefresh = false)
+    {
+        var curUid = SessionManager.Instance.Current.BiliJct ?? "";
+        if (!forceRefresh && _replyEmoteCache is not null && _replyEmoteCacheUid == curUid)
+            return (true, null, _replyEmoteCache);
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/emote/user/panel/web",
+                new Dictionary<string, string> { ["business"] = "reply" },
+                referer: "https://www.bilibili.com/");
+            if (code != 0 || data is null)
+                return (false, msg ?? $"获取表情失败 (code {code})", new List<ReplyEmotePackage>());
+
+            var packages = new List<ReplyEmotePackage>();
+            if (data.Value.TryGetProperty("packages", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var pkg in arr.EnumerateArray())
+                {
+                    if (pkg.ValueKind != JsonValueKind.Object) continue;
+                    int pkgId = GetInt(pkg, "id");
+                    string pkgName = GetStr(pkg, "text");
+                    string coverUrl = UrlUtil.Normalize(GetStr(pkg, "url"));
+                    var items = new List<ReplyEmoteItem>();
+                    if (pkg.TryGetProperty("emote", out var ems) && ems.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var em in ems.EnumerateArray())
+                        {
+                            if (em.ValueKind != JsonValueKind.Object) continue;
+                            string text = GetStr(em, "text");
+                            if (string.IsNullOrWhiteSpace(text)) continue;
+                            string url = UrlUtil.Normalize(GetStr(em, "url"));
+                            int size = 1;
+                            if (em.TryGetProperty("meta", out var meta) && meta.ValueKind == JsonValueKind.Object)
+                                size = Math.Max(1, GetInt(meta, "size"));
+                            items.Add(new ReplyEmoteItem(text, url, size));
+                        }
+                    }
+                    if (items.Count > 0)
+                    {
+                        if (string.IsNullOrWhiteSpace(pkgName)) pkgName = $"表情 {packages.Count + 1}";
+                        packages.Add(new ReplyEmotePackage(pkgId, pkgName, coverUrl, items));
+                    }
+                }
+            }
+            _replyEmoteCacheUid = curUid;
+            _replyEmoteCache = packages;
+            return (true, null, packages);
+        }
+        catch (Exception ex)
+        {
+            CoreDiagnostics.ReportError(ex);
+            return (false, ex.Message, new List<ReplyEmotePackage>());
+        }
+    }
+
+    public sealed record LivePlayInfo(
+        string Url,
+        int ActualQn,
+        List<(int qn, string label)> Qualities,
+        List<string> Lines);
+
     public async Task<(bool ok, string? err, string? url)> GetLivePlayUrlAsync(long roomId)
+    {
+        var r = await GetLivePlayInfoAsync(roomId, 0);
+        return (r.ok, r.err, r.info?.Url);
+    }
+
+    /// <summary>
+    /// 获取直播间播放信息：主/备用线路列表 + 可用画质档位 + 当前实际画质。
+    /// </summary>
+    public async Task<(bool ok, string? err, LivePlayInfo? info)> GetLivePlayInfoAsync(long roomId, int qn = 0)
     {
         try
         {
@@ -4027,7 +4255,7 @@ public class ApiClient : IDisposable
                     ["room_id"] = roomId.ToString(),
                     ["no_playurl"] = "0",
                     ["mask"] = "1",
-                    ["qn"] = "0",              // 0 = 让服务端给默认清晰度(原画由登录态决定)
+                    ["qn"] = Math.Max(0, qn).ToString(),
                     ["platform"] = "web",
                     ["protocol"] = "0,1",
                     ["format"] = "0,1,2",
@@ -4038,13 +4266,12 @@ public class ApiClient : IDisposable
                 referer: $"https://live.bilibili.com/{roomId}");
             if (code != 0 || data == null) return (false, msg ?? $"请求失败 (code {code})", null);
 
-            // live_status: 0 未开播 / 1 直播中 / 2 轮播。没开播的话后面拿不到流, 直接说清楚。
             if (data.Value.TryGetProperty("live_status", out var ls) &&
                 ls.ValueKind == JsonValueKind.Number && ls.GetInt32() == 0)
                 return (false, "主播还没有开播", null);
 
-            var url = PickLiveUrl(data.Value);
-            return url == null ? (false, "没有取到可用的直播流地址", null) : (true, null, url);
+            var info = PickLivePlayInfo(data.Value);
+            return info == null ? (false, "没有取到可用的直播流地址", null) : (true, null, info);
         }
         catch (Exception ex)
         {
@@ -4052,8 +4279,8 @@ public class ApiClient : IDisposable
         }
     }
 
-    /// <summary>从 getRoomPlayInfo 的响应里挑一个播放地址</summary>
-    private static string? PickLiveUrl(JsonElement data)
+    /// <summary>从 getRoomPlayInfo 的响应里提取 HLS 播放线路（主/备用）与可选画质</summary>
+    private static LivePlayInfo? PickLivePlayInfo(JsonElement data)
     {
         if (!data.TryGetProperty("playurl_info", out var pi) || pi.ValueKind != JsonValueKind.Object)
             return null;
@@ -4062,7 +4289,23 @@ public class ApiClient : IDisposable
         if (!pu.TryGetProperty("stream", out var streams) || streams.ValueKind != JsonValueKind.Array)
             return null;
 
-        string? first = null; int bestRank = -1;
+        var qnDesc = new Dictionary<int, string>();
+        if (pu.TryGetProperty("g_qn_desc", out var qnArr) && qnArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var q in qnArr.EnumerateArray())
+            {
+                if (q.ValueKind != JsonValueKind.Object) continue;
+                int id = GetInt(q, "qn");
+                string desc = GetStr(q, "desc");
+                if (id > 0 && !string.IsNullOrWhiteSpace(desc)) qnDesc[id] = desc;
+            }
+        }
+
+        List<string>? bestLines = null;
+        int bestRank = -1;
+        int actualQn = 0;
+        var acceptQns = new List<int>();
+
         foreach (var st in streams.EnumerateArray())
         {
             var protocol = GetStr(st, "protocol_name");
@@ -4081,30 +4324,66 @@ public class ApiClient : IDisposable
                         infos.ValueKind != JsonValueKind.Array || infos.GetArrayLength() == 0)
                         continue;
 
-                    var host = GetStr(infos[0], "host");
-                    // base_url 自带一串 query(过期时间/签名), 但**必须去掉**:
-                    // 真正要保留的是 url_info[0].extra, 它才是配套的参数。直接拼 base_url 的
-                    // 原始 query 在多数 CDN 上也能用, 但遇到需要 extra 的节点会 403 —— 统一只取路径。
                     var path = GetStr(cd, "base_url");
                     var q = path.IndexOf('?');
                     if (q >= 0) path = path[..q];
-                    if (host.Length == 0 || path.Length == 0) continue;
-
-                    var extra = GetStr(infos[0], "extra");
-                    // extra 实测有不带 '?' 的(直接就是 "expires=..."), 直接拼会变成 ".flvexpires=...",
-                    // 整条 CDN 全部 403/404 —— 表现就是"视频播放出错, 请检查网络或尝试其他清晰度"。
-                    if (extra.Length > 0 && !extra.StartsWith('?')) extra = "?" + extra;
-                    var full = host + path + extra;
+                    if (path.Length == 0) continue;
 
                     // macOS AVKit consumes HLS, not the upstream VLC-preferred FLV stream.
                     if (protocol != "http_hls" && !path.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var lines = new List<string>();
+                    foreach (var info in infos.EnumerateArray())
+                    {
+                        var host = GetStr(info, "host");
+                        if (host.Length == 0) continue;
+                        var extra = GetStr(info, "extra");
+                        if (extra.Length > 0 && !extra.StartsWith('?')) extra = "?" + extra;
+                        var full = host + path + extra;
+                        if (!lines.Contains(full, StringComparer.Ordinal)) lines.Add(full);
+                    }
+                    if (lines.Count == 0) continue;
+
                     var codecName = GetStr(cd, "codec_name");
                     int rank = (codecName == "avc" ? 4 : 1) + (format == "ts" ? 1 : 0);
-                    if (rank > bestRank) { first = full; bestRank = rank; }
+                    if (rank > bestRank)
+                    {
+                        bestRank = rank;
+                        bestLines = lines;
+                        actualQn = GetInt(cd, "current_qn");
+                        acceptQns.Clear();
+                        if (cd.TryGetProperty("accept_qn", out var acc) && acc.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var a in acc.EnumerateArray())
+                                if (a.ValueKind == JsonValueKind.Number && a.TryGetInt32(out var qv) && qv > 0)
+                                    acceptQns.Add(qv);
+                        }
+                    }
                 }
             }
         }
-        return first;
+
+        if (bestLines is null || bestLines.Count == 0) return null;
+
+        static string DefaultLiveQnLabel(int qv) => qv switch
+        {
+            25000 => "杜比",
+            20000 => "4K",
+            10000 => "原画",
+            400 => "蓝光",
+            250 => "超清",
+            150 => "高清",
+            80 => "流畅",
+            _ => $"画质 {qv}"
+        };
+
+        var qualities = new List<(int qn, string label)>();
+        foreach (var qv in acceptQns.Distinct().OrderByDescending(x => x))
+            qualities.Add((qv, qnDesc.TryGetValue(qv, out var d) ? d : DefaultLiveQnLabel(qv)));
+        if (qualities.Count == 0 && actualQn > 0)
+            qualities.Add((actualQn, qnDesc.TryGetValue(actualQn, out var d) ? d : DefaultLiveQnLabel(actualQn)));
+
+        return new LivePlayInfo(bestLines[0], actualQn, qualities, bestLines);
     }
 
     public sealed record LiveDanmuHost(string Host, int WssPort, int WsPort);

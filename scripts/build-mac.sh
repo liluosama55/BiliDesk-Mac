@@ -6,7 +6,7 @@ ARCH="${ARCH:-arm64}"
 case "$ARCH" in arm64) RID=osx-arm64 ;; x86_64) RID=osx-x64 ;; *) echo "ARCH must be arm64 or x86_64" >&2; exit 1 ;; esac
 DOTNET="${DOTNET:-$ROOT/tooling/dotnet/dotnet}"
 if [[ ! -x "$DOTNET" ]]; then DOTNET="$(command -v dotnet)"; fi
-VERSION="1.1.1"
+VERSION="1.1.2"
 OUT="$ROOT/dist/$VERSION/$RID"
 APP="$OUT/BiliDesk Mac.app"
 PUBLISH="$ROOT/artifacts/publish/$RID"

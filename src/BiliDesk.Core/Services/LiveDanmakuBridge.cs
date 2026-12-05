@@ -178,6 +178,28 @@ public sealed class LiveDanmakuBridge : IDisposable
                 await WriteJsonAsync(res, new { ok = true, packages = pkgs });
                 return;
             }
+            if (req.HttpMethod == "GET" && req.Url?.AbsolutePath == "/live-danmaku/playinfo")
+            {
+                int qn = 0;
+                var rawQn = req.QueryString["qn"];
+                if (!string.IsNullOrEmpty(rawQn)) int.TryParse(rawQn, out qn);
+                var targetRoom = Volatile.Read(ref realRoomId);
+                var (ok, err, info) = await api.GetLivePlayInfoAsync(targetRoom, qn);
+                if (!ok || info is null)
+                {
+                    await WriteJsonAsync(res, new { ok = false, error = err ?? "获取直播画质/线路失败" });
+                    return;
+                }
+                await WriteJsonAsync(res, new
+                {
+                    ok = true,
+                    url = info.Url,
+                    actualQn = info.ActualQn,
+                    qualities = info.Qualities.Select(q => new { qn = q.qn, label = q.label }).ToArray(),
+                    lines = info.Lines.ToArray()
+                });
+                return;
+            }
             if (req.HttpMethod == "POST" && req.Url?.AbsolutePath == "/live-danmaku/send")
             {
                 using var reader = new StreamReader(req.InputStream, Encoding.UTF8);

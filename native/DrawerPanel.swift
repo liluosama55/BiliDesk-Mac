@@ -69,6 +69,25 @@ extension NSButton {
     }
 }
 
+struct ReplyEmoteItem: Decodable {
+    let text: String
+    let url: String
+    let size: Int
+}
+
+struct ReplyEmotePackage: Decodable {
+    let id: Int
+    let name: String
+    let coverUrl: String
+    let items: [ReplyEmoteItem]
+}
+
+struct ReplyEmotesResponse: Decodable {
+    let ok: Bool
+    let error: String?
+    let packages: [ReplyEmotePackage]?
+}
+
 struct UploadedCommentPicture: Decodable {
     var img_src: String
     var img_width: Int
@@ -882,8 +901,13 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private let attachedScroll = NSScrollView()
     private let attachedStack = NSStackView()
     private let inputField = NSTextField()
+    private let pickEmoteBtn = NSButton(title: "", target: nil, action: nil)
     private let pickImageBtn = NSButton(title: "", target: nil, action: nil)
     private let sendBtn = NSButton(title: "发送", target: nil, action: nil)
+    private var emotePackagesCache: [LiveEmoticonPackage]?
+    private var emotePopover: NSPopover?
+    private var emotePickerVC: LiveEmoticonPickerController?
+    private var emoteImgCache: [String: NSImage] = [:]
 
     private struct PendingCommentImage {
         let id: UUID
@@ -909,6 +933,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     var onFetchReplies: ((Int64, Int) async throws -> RepliesPagePayload)!
     var onInteract: ((String, [String: Any]) async throws -> Void)!
     var onUploadImage: ((URL) async throws -> UploadedCommentPicture)?
+    var onLoadEmotes: (() async -> ReplyEmotesResponse)?
     var onSeek: ((Double, String) -> Void)!
     var onToast: ((String) -> Void)!
     var onOpenSpace: ((Int64) -> Void)?
@@ -1050,6 +1075,8 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
                 .foregroundColor: NSColor.white.withAlphaComponent(0.45)
             ])
         inputField.cell = inputCell
+        inputField.allowsEditingTextAttributes = true
+        inputField.importsGraphics = false
         inputField.focusRingType = .none
         inputField.appearance = NSAppearance(named: .darkAqua)
         inputField.wantsLayer = true
@@ -1059,6 +1086,19 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         inputField.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         inputField.delegate = self
         inputField.translatesAutoresizingMaskIntoConstraints = false
+
+        pickEmoteBtn.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: "插入表情")
+        pickEmoteBtn.isBordered = false
+        pickEmoteBtn.wantsLayer = true
+        pickEmoteBtn.layer?.cornerRadius = 8
+        pickEmoteBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        pickEmoteBtn.layer?.borderWidth = 0.75
+        pickEmoteBtn.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        pickEmoteBtn.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+        pickEmoteBtn.toolTip = "插入 B 站表情"
+        pickEmoteBtn.target = self
+        pickEmoteBtn.action = #selector(toggleCommentEmotePicker)
+        pickEmoteBtn.translatesAutoresizingMaskIntoConstraints = false
 
         pickImageBtn.image = NSImage(systemSymbolName: "photo.badge.plus", accessibilityDescription: "添加评论图片")
         pickImageBtn.isBordered = false
@@ -1084,10 +1124,12 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         sendBtn.target = self; sendBtn.action = #selector(sendComment)
         sendBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        let inputRow = NSStackView(views: [inputField, pickImageBtn, sendBtn])
+        let inputRow = NSStackView(views: [inputField, pickEmoteBtn, pickImageBtn, sendBtn])
         inputRow.orientation = .horizontal; inputRow.alignment = .centerY; inputRow.spacing = 6
         inputRow.translatesAutoresizingMaskIntoConstraints = false
         inputField.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        pickEmoteBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        pickEmoteBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
         pickImageBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
         pickImageBtn.heightAnchor.constraint(equalToConstant: 30).isActive = true
         sendBtn.widthAnchor.constraint(equalToConstant: 52).isActive = true
@@ -1485,6 +1527,153 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         replyBanner.isHidden = true
     }
 
+    private static let emoteCodeAttr = NSAttributedString.Key("BiliEmoteCode")
+
+    private func insertEmoteIntoInput(emoji: String, url: String) {
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+            .foregroundColor: NSColor.white
+        ]
+        func insertAttr(_ attr: NSAttributedString) {
+            if let editor = inputField.currentEditor() as? NSTextView, let storage = editor.textStorage {
+                let range = editor.selectedRange()
+                storage.replaceCharacters(in: range, with: attr)
+                let nextPos = range.location + attr.length
+                editor.setSelectedRange(NSRange(location: nextPos, length: 0))
+                editor.typingAttributes = baseAttrs
+            } else {
+                let cur = NSMutableAttributedString(attributedString: inputField.attributedStringValue)
+                if cur.length > 0 {
+                    cur.addAttributes(baseAttrs, range: NSRange(location: 0, length: cur.length))
+                }
+                cur.append(attr)
+                inputField.attributedStringValue = cur
+                window?.makeFirstResponder(inputField)
+                if let editor = inputField.currentEditor() as? NSTextView {
+                    editor.setSelectedRange(NSRange(location: cur.length, length: 0))
+                    editor.typingAttributes = baseAttrs
+                }
+            }
+        }
+
+        if url.isEmpty {
+            insertAttr(NSAttributedString(string: emoji, attributes: baseAttrs))
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            if let img = await self.loadCachedCommentEmote(url) {
+                let att = NSTextAttachment()
+                att.image = img
+                att.bounds = NSRect(x: 0, y: -4, width: 18, height: 18)
+                let piece = NSMutableAttributedString(attachment: att)
+                var attrs = baseAttrs
+                attrs[Self.emoteCodeAttr] = emoji
+                piece.addAttributes(attrs, range: NSRange(location: 0, length: piece.length))
+                insertAttr(piece)
+            } else {
+                insertAttr(NSAttributedString(string: emoji, attributes: baseAttrs))
+            }
+        }
+    }
+
+    private func serializedInputText() -> String {
+        let attr: NSAttributedString
+        if let editor = inputField.currentEditor() as? NSTextView, let storage = editor.textStorage {
+            attr = storage
+        } else {
+            attr = inputField.attributedStringValue
+        }
+        guard attr.length > 0 else { return "" }
+        let full = attr.string as NSString
+        var out = ""
+        attr.enumerateAttributes(in: NSRange(location: 0, length: attr.length), options: []) { attrs, range, _ in
+            if let code = attrs[Self.emoteCodeAttr] as? String {
+                for _ in 0..<range.length { out += code }
+            } else {
+                let sub = full.substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
+                out += sub
+            }
+        }
+        return out
+    }
+
+    private func loadCachedCommentEmote(_ url: String) async -> NSImage? {
+        if let hit = emoteImgCache[url] { return hit }
+        if let img = await loadImage(url) {
+            emoteImgCache[url] = img
+            return img
+        }
+        return nil
+    }
+
+    @objc private func toggleCommentEmotePicker() {
+        if let pop = emotePopover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        let vc = LiveEmoticonPickerController()
+        vc.recentStorageKey = "BiliDesk.RecentReplyEmotes"
+        vc.imageLoader = { [weak self] url in await self?.loadCachedCommentEmote(url) }
+        vc.onPickInline = { [weak self] emoji in
+            guard let self else { return }
+            let url = self.emotePackagesCache?
+                .flatMap(\.items)
+                .first(where: { $0.emoji == emoji })?.url ?? ""
+            self.insertEmoteIntoInput(emoji: emoji, url: url)
+        }
+        vc.onPickSticker = { [weak self] item in
+            guard let self else { return }
+            self.insertEmoteIntoInput(emoji: item.emoji, url: item.url)
+        }
+        emotePickerVC = vc
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentSize = NSSize(width: 316, height: 292)
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentViewController = vc
+        emotePopover = pop
+        pop.show(relativeTo: pickEmoteBtn.bounds, of: pickEmoteBtn, preferredEdge: .maxY)
+
+        if let cached = emotePackagesCache, !cached.isEmpty {
+            vc.setPackages(cached)
+        } else {
+            vc.showMessage("正在加载表情包…")
+            Task { [weak self, weak vc] in
+                guard let self, let vc, let loader = self.onLoadEmotes else { return }
+                let resp = await loader()
+                if resp.ok, let rawPkgs = resp.packages, !rawPkgs.isEmpty {
+                    let mapped = rawPkgs.map { pkg in
+                        LiveEmoticonPackage(
+                            id: pkg.id,
+                            name: pkg.name,
+                            type: 1,
+                            coverUrl: pkg.coverUrl,
+                            items: pkg.items.map { em in
+                                let dim = em.size >= 2 ? 42 : 24
+                                return LiveEmoticonItem(
+                                    emoji: em.text,
+                                    unique: em.text,
+                                    url: em.url,
+                                    width: dim,
+                                    height: dim,
+                                    isSticker: em.size >= 2 && !em.url.isEmpty,
+                                    unlocked: true,
+                                    unlockHint: nil
+                                )
+                            }
+                        )
+                    }
+                    self.emotePackagesCache = mapped
+                    vc.setPackages(mapped)
+                } else {
+                    vc.showMessage(resp.error ?? "暂无可用表情包")
+                }
+            }
+        }
+    }
+
     @objc private func pickCommentImages() {
         let remaining = 9 - pendingImages.count
         if remaining <= 0 {
@@ -1612,7 +1801,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func sendComment() {
-        let text = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = serializedInputText().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !pendingImages.isEmpty else { return }
         sendBtn.isEnabled = false
         pickImageBtn.isEnabled = false
@@ -2227,6 +2416,8 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
                 .foregroundColor: NSColor.white.withAlphaComponent(0.45)
             ])
         inputField.cell = inputCell
+        inputField.allowsEditingTextAttributes = true
+        inputField.importsGraphics = false
         inputField.focusRingType = .none
         inputField.appearance = NSAppearance(named: .darkAqua)
         inputField.wantsLayer = true
@@ -2817,6 +3008,7 @@ final class LiveDanmakuPanelView: NSView, NSTextFieldDelegate {
             return
         }
         let vc = LiveEmoticonPickerController()
+        vc.recentStorageKey = "BiliDesk.RecentLiveEmotes"
         vc.imageLoader = { [weak self] url in await self?.loadCachedEmote(url) }
         vc.onPickInline = { [weak self] emoji in
             guard let self else { return }
@@ -2894,6 +3086,7 @@ private final class LiveEmoticonPickerController: NSViewController {
     var imageLoader: ((String) async -> NSImage?)?
     var onPickInline: ((String) -> Void)?
     var onPickSticker: ((LiveEmoticonItem) -> Void)?
+    var recentStorageKey: String?
 
     private let tabScroll = NSScrollView()
     private let tabStack = NSStackView()
@@ -3070,6 +3263,52 @@ private final class LiveEmoticonPickerController: NSViewController {
         }
         statusLabel.isHidden = true
 
+        // Top single-row "最近使用" strip when available
+        if let storageKey = recentStorageKey {
+            let recentKeys = UserDefaults.standard.stringArray(forKey: storageKey) ?? []
+            if !recentKeys.isEmpty {
+                var byKey: [String: LiveEmoticonItem] = [:]
+                for pkg in packages {
+                    for it in pkg.items {
+                        if byKey[it.unique] == nil { byKey[it.unique] = it }
+                        if byKey[it.emoji] == nil { byKey[it.emoji] = it }
+                    }
+                }
+                var recentItems: [LiveEmoticonItem] = []
+                for k in recentKeys {
+                    if let hit = byKey[k] {
+                        recentItems.append(hit)
+                        if recentItems.count >= 6 { break }
+                    }
+                }
+                if !recentItems.isEmpty {
+                    let hdr = NSTextField(labelWithString: "最近使用")
+                    hdr.font = .systemFont(ofSize: 10.5, weight: .medium)
+                    hdr.textColor = NSColor.white.withAlphaComponent(0.55)
+                    gridStack.addArrangedSubview(hdr)
+
+                    let rRow = NSStackView()
+                    rRow.orientation = .horizontal
+                    rRow.alignment = .centerY
+                    rRow.spacing = 6
+                    rRow.translatesAutoresizingMaskIntoConstraints = false
+                    for (rIdx, rItem) in recentItems.enumerated() {
+                        let tag = -1000 - rIdx
+                        rRow.addArrangedSubview(makeEmoteButton(item: rItem, tag: tag, cellSize: 44, iconSize: 28))
+                    }
+                    gridStack.addArrangedSubview(rRow)
+
+                    let sep = NSView()
+                    sep.wantsLayer = true
+                    sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+                    sep.translatesAutoresizingMaskIntoConstraints = false
+                    sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+                    sep.widthAnchor.constraint(equalToConstant: 292).isActive = true
+                    gridStack.addArrangedSubview(sep)
+                }
+            }
+        }
+
         let isStickerPack = items.contains(where: { $0.isSticker })
         let cols = isStickerPack ? 4 : 6
         let cellSize: CGFloat = isStickerPack ? 68 : 44
@@ -3086,22 +3325,42 @@ private final class LiveEmoticonPickerController: NSViewController {
                 gridStack.addArrangedSubview(row)
                 rowStack = row
             }
+            rowStack?.addArrangedSubview(makeEmoteButton(item: item, tag: idx, cellSize: cellSize, iconSize: iconSize))
+        }
+        gridScroll.contentView.scroll(to: .zero)
+        gridScroll.reflectScrolledClipView(gridScroll.contentView)
+    }
 
-            let btn = NSButton(title: "", target: self, action: #selector(itemClicked(_:)))
-            btn.tag = idx
-            btn.isBordered = false
-            btn.wantsLayer = true
-            btn.layer?.cornerRadius = 8
-            btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
-            btn.alphaValue = item.unlocked ? 1.0 : 0.42
-            let hint = (item.unlockHint ?? "").isEmpty ? "" : "（\(item.unlockHint!)）"
-            btn.toolTip = item.unlocked ? item.emoji : "\(item.emoji)\(hint)"
-            btn.translatesAutoresizingMaskIntoConstraints = false
+    private func makeEmoteButton(item: LiveEmoticonItem, tag: Int, cellSize: CGFloat, iconSize: CGFloat) -> NSButton {
+        let btn = NSButton(title: "", target: self, action: #selector(itemClicked(_:)))
+        btn.tag = tag
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 8
+        btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+        btn.alphaValue = item.unlocked ? 1.0 : 0.42
+        let hint = (item.unlockHint ?? "").isEmpty ? "" : "（\(item.unlockHint!)）"
+        btn.toolTip = item.unlocked ? item.emoji : "\(item.emoji)\(hint)"
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: cellSize),
+            btn.heightAnchor.constraint(equalToConstant: cellSize)
+        ])
+
+        if item.url.isEmpty {
+            let lbl = NSTextField(labelWithString: item.emoji)
+            lbl.font = .systemFont(ofSize: 11)
+            lbl.textColor = .white
+            lbl.alignment = .center
+            lbl.lineBreakMode = .byTruncatingTail
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(lbl)
             NSLayoutConstraint.activate([
-                btn.widthAnchor.constraint(equalToConstant: cellSize),
-                btn.heightAnchor.constraint(equalToConstant: cellSize)
+                lbl.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 2),
+                lbl.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -2),
+                lbl.centerYAnchor.constraint(equalTo: btn.centerYAnchor)
             ])
-
+        } else {
             let iv = ClickThroughImageView()
             iv.animates = true
             iv.imageScaling = .scaleProportionallyUpOrDown
@@ -3113,10 +3372,6 @@ private final class LiveEmoticonPickerController: NSViewController {
                 iv.widthAnchor.constraint(equalToConstant: iconSize),
                 iv.heightAnchor.constraint(equalToConstant: iconSize)
             ])
-
-            itemActions[idx] = item
-            rowStack?.addArrangedSubview(btn)
-
             let url = item.url
             Task { [weak self, weak iv] in
                 guard let self, let iv, let loader = self.imageLoader else { return }
@@ -3125,16 +3380,28 @@ private final class LiveEmoticonPickerController: NSViewController {
                 }
             }
         }
-        gridScroll.contentView.scroll(to: .zero)
-        gridScroll.reflectScrolledClipView(gridScroll.contentView)
+
+        itemActions[tag] = item
+        return btn
     }
 
     @objc private func itemClicked(_ sender: NSButton) {
         guard let item = itemActions[sender.tag] else { return }
+        if item.unlocked, let storageKey = recentStorageKey {
+            var list = UserDefaults.standard.stringArray(forKey: storageKey) ?? []
+            let key = item.unique.isEmpty ? item.emoji : item.unique
+            list.removeAll { $0 == key || $0 == item.emoji }
+            list.insert(key, at: 0)
+            if list.count > 12 { list = Array(list.prefix(12)) }
+            UserDefaults.standard.set(list, forKey: storageKey)
+        }
         if item.isSticker {
             onPickSticker?(item)
         } else {
             onPickInline?(item.emoji)
+        }
+        if recentStorageKey != nil && !item.isSticker {
+            renderSelectedPackage()
         }
     }
 }

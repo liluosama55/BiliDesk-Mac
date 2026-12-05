@@ -2,9 +2,9 @@
 
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 
-**v1.1.1 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.1.2 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.1-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.2-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -15,6 +15,23 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.1.2 更新内容
+
+- **动态页交互全面完善**（修复 [#1](https://github.com/liluosama55/BiliDesk-Mac/issues/1)）：
+  - 修复动态点赞接口报错（迁移至 `POST /x/dynamic/feed/dyn/thumb` JSON 协议）。
+  - 动态「评论」支持在卡片下方直接内嵌展开（热门/最新排序、发评、楼中楼回复、点赞、删除，并保留独立窗口入口），不再自动跳转浏览器；完整渲染 B 站小表情 / 大表情与评论附图。
+  - 动态「转发」改为卡片下方内嵌展开（遵循 B 站网页版，减少弹窗），支持直接转发到动态或复制链接。
+  - 补全「直播了」动态卡片（`MAJOR_TYPE_LIVE_RCMD` / `MAJOR_TYPE_LIVE`），展示直播封面、状态、标题与分区人气，点击直接进入直播间。
+- **评论区表情发送与输入框内联渲染**：
+  - 视频播放器评论区、动态内嵌评论、独立动态评论窗及视频详情评论窗均新增 B 站表情选择器（含顶部「最近使用」单排快捷栏，重启持久保留）。
+  - 输入框内直接以表情图片形式渲染（原生播放器基于 `NSTextAttachment`，主程序基于自定义富文本输入框 `RichEmoteInputBox`），支持退格一键删表情、方向键跨表情移动，发送时自动转为标准短代码。
+- **直播画质与线路切换**：
+  - 直播播放器底栏新增画质与线路菜单，支持实时切换原画 / 蓝光 / 超清 / 高清 / 流畅等画质档位及主线路 / 备用线路，切换过程不断开直播弹幕连接。
+- **实用体验增强**：
+  - **自定义字体**：设置 → 通用与外观 → 外观与布局新增自定义界面字体（支持下拉选择系统字体或手动输入，实时生效）。
+  - **全页面视频卡片「稍后再看」快捷按钮**：悬停任意页面的视频卡片封面，右上角即出现一键加入「稍后再看」按钮。
+  - **打开视频默认展开评论区**：设置 → 播放与弹幕 → 视频播放新增开关，按需开启后进入视频播放器自动展开右侧评论区。
 
 ## v1.1.1 修复更新
 
@@ -42,7 +59,7 @@
 ## 安装与开始使用
 
 1. 退出旧版主窗口和独立播放器。
-2. 从源码构建或打开 `BiliDesk-Mac-1.1.1-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
+2. 从源码构建或打开 `BiliDesk-Mac-1.1.2-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
 3. 在访达启动应用。首次启动遇到开发者提示，可在“系统设置 → 隐私与安全性”选择“仍要打开”，保持系统整体防护开启。
 4. 首页浏览热门，输入关键词、BV 号、视频链接或 B 站短链搜索。搜索类型支持视频、直播、番剧与观看历史。
 5. 左下角扫码登录，或选择“官方网页登录 / 补全会话”；网页密码和验证码由 B 站官方页面处理。
