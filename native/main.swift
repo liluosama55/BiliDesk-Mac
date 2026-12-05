@@ -255,6 +255,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var descriptor: Descriptor?
     var descriptorBase: URL?
     var generation = 0
+    var danmakuGeneration = 0
     var endObserver: NSObjectProtocol?
     var stallObserver: NSObjectProtocol?
     var navigationTask: Task<Void, Never>?
@@ -455,6 +456,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
         }
         if !preserveLiveDanmaku {
+            danmakuGeneration += 1
             danmakuTask?.cancel(); danmakuOverlay.clear(); danmakuLoaded = false; danmakuScreenshotSaved = false
             danmakuButton.isHidden = descriptor.danmakuAvailable != true
             let dmOn = descriptor.danmakuEnabled != false
@@ -466,6 +468,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             } else if danmakuOverlay.enabled {
                 reloadDanmaku()
             }
+        } else if descriptor.liveDanmakuUrl != nil && (!danmakuLoaded || danmakuTask == nil) {
+            reloadDanmaku()
         }
         subtitleListTask?.cancel(); subtitleCueTask?.cancel()
         subtitleOverlay.clear(); subtitleOverlay.enabled = false
@@ -2499,7 +2503,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
     func reloadDanmaku() {
         danmakuTask?.cancel()
-        let version = generation
+        danmakuGeneration += 1
+        let dmVersion = danmakuGeneration
         if let rawUrl = descriptor?.liveDanmakuUrl, let base = URL(string: rawUrl),
            base.scheme == "http", base.host == "127.0.0.1", let token = descriptor?.liveDanmakuToken {
             danmakuOverlay.configureLive()
@@ -2512,14 +2517,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 config.timeoutIntervalForRequest = 20
                 let session = URLSession(configuration: config)
                 defer { session.invalidateAndCancel() }
-                while !Task.isCancelled && version == self.generation {
+                while !Task.isCancelled && dmVersion == self.danmakuGeneration {
                     do {
                         guard let url = URL(string: "live-danmaku?after=\(seq)", relativeTo: base) else { break }
                         var request = URLRequest(url: url)
                         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                         let (data, response) = try await session.data(for: request)
                         try Task.checkCancellation()
-                        guard version == self.generation else { break }
+                        guard dmVersion == self.danmakuGeneration else { break }
                         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                             try await Task.sleep(nanoseconds: 1_500_000_000)
                             continue
@@ -2540,7 +2545,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                     } catch is CancellationError {
                         break
                     } catch {
-                        if Task.isCancelled || version != self.generation { break }
+                        if Task.isCancelled || dmVersion != self.danmakuGeneration { break }
                         self.danmakuButton.toolTip = "直播弹幕重连中…"
                         self.liveDanmakuPanel.updateStatus(connected: false, status: "重连中…")
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -2555,13 +2560,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             do {
                 let (data, _) = try await self.bridgeRequest(path: "danmaku")
                 try Task.checkCancellation()
-                guard version == self.generation else { return }
+                guard dmVersion == self.danmakuGeneration else { return }
                 let payload = try JSONDecoder().decode(DanmakuPayload.self, from: data)
                 self.danmakuOverlay.load(payload); self.danmakuLoaded = true
                 self.danmakuButton.toolTip = "已加载 \(payload.items.count) 条弹幕；显示范围、字号、透明度与屏蔽规则可在主程序设置中调整"
             } catch is CancellationError { }
               catch {
-                guard version == self.generation else { return }
+                guard dmVersion == self.danmakuGeneration else { return }
                 self.danmakuOverlay.enabled = false
                 self.updateDanmakuButtonStyle()
                 self.danmakuButton.toolTip = "读取失败：\(error.localizedDescription)。点击重新加载；视频继续播放。"
@@ -3303,7 +3308,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
             next.progressiveUrl = nil
             let position = player.currentTime().seconds; if position.isFinite && position >= 3 { next.resumeSeconds = Int64(position) }
-            load(next); return
+            load(next, preserveLiveDanmaku: next.liveDanmakuUrl != nil); return
         }
         playbackFailed = true
         if selfTest || window == nil {
@@ -3326,6 +3331,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
     func cleanup() {
         generation += 1
+        danmakuGeneration += 1
         navigationTask?.cancel()
         sponsorTask?.cancel()
         danmakuTask?.cancel()

@@ -83,8 +83,10 @@ struct LiveDanmakuBatch: Decodable {
     var room: LiveRoomSnapshot? = nil
 }
 
-/// Rasterize each caption once; move independent GPU layers at the display cadence.
-/// Media time is authoritative for VOD; live mode uses a monotonic playback clock.
+/// Rasterize each caption once and animate it on the CoreAnimation GPU render server
+/// (`CABasicAnimation` on a clock-synced `contentLayer`).
+/// Main thread only spawns/retires layers at low frequency — zero per-frame CPU position mutations,
+/// so scrolling stays locked to hardware VSync (60/120Hz) even under heavy UI/layout load.
 @MainActor
 final class DanmakuOverlay: NSView {
     struct Glyph {
@@ -101,13 +103,17 @@ final class DanmakuOverlay: NSView {
         let glyph: Glyph
     }
     private struct Reservation { let mode: Int; let ready: Double; let end: Double }
+
+    // Matches upstream BiliDesk DanmakuMotion.ScrollSecondsByLevel / FixedSecondsByLevel
+    private static let scrollSecondsByLevel: [Double] = [12.0, 10.0, 8.0, 6.5, 5.0]
+    private static let fixedSecondsByLevel: [Double] = [6.0, 5.0, 4.0, 3.5, 3.0]
+
+    private let contentLayer = CALayer()
     private var source: DanmakuPayload?
     private var glyphs: [Glyph] = []
     private var isLiveMode = false
     private var liveGlyphs: [LiveGlyph] = []
     private var liveReservations: [Reservation?] = []
-    private var liveClock = 0.0
-    private var lastLiveTick = 0.0
     private var nextLiveId = 1
     private var options = DanmakuOptions(areaPercent: 25, opacityPercent: 80, fontScalePercent: 100, speedLevel: 2, colorful: true)
     private var speed: CGFloat = 150
@@ -116,18 +122,31 @@ final class DanmakuOverlay: NSView {
     private var scheduledSize = NSSize.zero
     private var rasterScale: CGFloat = 2
     private let padding: CGFloat = 4
-    private var activeLayers: [Int:CALayer] = [:]
-    private var images: [Int:CGImage] = [:]
+    private var activeLayers: [Int: CALayer] = [:]
+    private var images: [Int: CGImage] = [:]
     private var imageBytes = 0
     private weak var player: AVPlayer?
-    private var frameTimer: Timer?
-    var enabled = true { didSet { isHidden = !enabled; if enabled { startClock() } else { stopClock() }; render(time: max(0,clock),force: true) } }
+    private var syncTimer: Timer?
+    private var contentRate: Double = 0
+    private var contentClockInitialized = false
+
+    var enabled = true {
+        didSet {
+            isHidden = !enabled
+            if enabled {
+                startClock()
+            } else {
+                stopClock()
+            }
+            render(time: max(0, currentContentTime()), force: true)
+        }
+    }
     private(set) var drawnCount = 0
     private(set) var renderedFrameCount = 0
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
     override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() { } // No AppKit text repainting/trails; sublayers own the captions.
+    override func updateLayer() { } // No AppKit text repainting/trails; GPU sublayers own the captions.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override init(frame frameRect: NSRect) {
@@ -136,50 +155,157 @@ final class DanmakuOverlay: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.masksToBounds = true
         layer?.isGeometryFlipped = true
-        autoresizingMask = [.width,.height]
+        autoresizingMask = [.width, .height]
+
+        contentLayer.backgroundColor = NSColor.clear.cgColor
+        contentLayer.masksToBounds = true
+        contentLayer.isGeometryFlipped = true
+        contentLayer.frame = bounds
+        contentLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        contentLayer.speed = 0
+        contentLayer.timeOffset = 0
+        layer?.addSublayer(contentLayer)
     }
     required init?(coder: NSCoder) { super.init(coder: coder) }
-    deinit { frameTimer?.invalidate() }
+    deinit { syncTimer?.invalidate() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.frame = bounds
+        CATransaction.commit()
+    }
+
     func attach(to player: AVPlayer) { self.player = player; startClock() }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         stopClock()
         if window != nil { startClock() }
     }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         scheduledSize = .zero
     }
+
+    // MARK: - CoreAnimation GPU Clock (`contentLayer` local time == media/live seconds)
+
+    private func parentMediaTime() -> Double {
+        if let root = layer {
+            return root.convertTime(CACurrentMediaTime(), from: nil)
+        }
+        return CACurrentMediaTime()
+    }
+
+    private func currentContentTime() -> Double {
+        guard contentClockInitialized else { return max(0, clock) }
+        if contentRate == 0 {
+            return max(0, contentLayer.timeOffset)
+        }
+        let t = contentLayer.convertTime(CACurrentMediaTime(), from: nil)
+        return t.isFinite ? max(0, t) : max(0, clock)
+    }
+
+    private func setContentClock(time: Double, rate: Double) {
+        let clampedTime = max(0, time.isFinite ? time : 0)
+        let clampedRate = (rate.isFinite && rate > 0) ? rate : 0
+        let parentNow = parentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.beginTime = parentNow
+        contentLayer.timeOffset = clampedTime
+        contentLayer.speed = Float(clampedRate)
+        CATransaction.commit()
+        contentRate = clampedRate
+        contentClockInitialized = true
+        clock = clampedTime
+    }
+
     private func startClock() {
-        guard frameTimer == nil, enabled, window != nil, player != nil else { return }
-        lastLiveTick = CACurrentMediaTime()
-        let hz = max(30,min(120,window?.screen?.maximumFramesPerSecond ?? 60))
-        let timer = Timer(timeInterval: 1.0 / Double(hz),repeats: true) { [weak self] _ in
+        guard syncTimer == nil, enabled, window != nil, player != nil else { return }
+        if !contentClockInitialized {
+            let initialRate: Double = (player?.rate ?? 0) != 0 ? (isLiveMode ? 1.0 : Double(player?.rate ?? 1)) : 0
+            let initialTime = isLiveMode ? max(0, clock) : max(0, player?.currentTime().seconds ?? 0)
+            setContentClock(time: initialTime, rate: initialRate)
+        }
+        // Lightweight 20Hz scheduler: spawns/retires GPU-animated layers and syncs pause/rate/seek.
+        // Actual per-frame motion is interpolated on the WindowServer GPU compositor at native 60/120Hz VSync.
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.enabled, self.window?.isMiniaturized == false, let player = self.player else { return }
-                if self.isLiveMode {
-                    let now = CACurrentMediaTime()
-                    let dt = max(0, min(0.1, now - self.lastLiveTick))
-                    self.lastLiveTick = now
-                    if player.rate != 0 { self.liveClock += dt }
-                    self.render(time: self.liveClock)
-                } else {
-                    self.render(time: player.currentTime().seconds)
-                }
+                self?.syncTick()
             }
         }
-        timer.tolerance = 0.001
-        frameTimer = timer
-        RunLoop.main.add(timer,forMode: .common)
+        timer.tolerance = 0.005
+        syncTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
-    private func stopClock() { frameTimer?.invalidate(); frameTimer = nil }
+
+    private func stopClock() {
+        syncTimer?.invalidate()
+        syncTimer = nil
+        if contentClockInitialized && contentRate != 0 {
+            setContentClock(time: currentContentTime(), rate: 0)
+        }
+    }
+
+    private func syncTick() {
+        guard enabled, window?.isMiniaturized == false, let player else { return }
+        if isLiveMode {
+            // Live mode: pure monotonic GPU wall-clock, never pulled by HLS media timestamps.
+            // Only freeze/resume when the user pauses/resumes playback.
+            let targetRate: Double = player.rate != 0 ? 1.0 : 0.0
+            if !contentClockInitialized {
+                setContentClock(time: max(0, clock), rate: targetRate)
+            } else if targetRate != contentRate {
+                setContentClock(time: currentContentTime(), rate: targetRate)
+            }
+            render(time: currentContentTime())
+        } else {
+            let raw = player.currentTime().seconds
+            guard raw.isFinite else { return }
+            let targetRate = Double(player.rate)
+            if !contentClockInitialized {
+                setContentClock(time: raw, rate: targetRate)
+            } else if targetRate != contentRate {
+                // Pause / resume / playback speed change
+                setContentClock(time: raw, rate: targetRate)
+            } else if targetRate == 0 {
+                // Paused: follow manual scrubbing immediately
+                if abs(raw - contentLayer.timeOffset) > 0.05 {
+                    setContentClock(time: raw, rate: 0)
+                }
+            } else {
+                // Playing: let GPU clock glide freely; only resync on seek / buffer stall (> 0.30s)
+                let cur = currentContentTime()
+                if abs(raw - cur) > 0.30 {
+                    setContentClock(time: raw, rate: targetRate)
+                }
+            }
+            render(time: currentContentTime())
+        }
+    }
+
+    // MARK: - Public API
+
     func load(_ payload: DanmakuPayload) {
-        isLiveMode = false; liveGlyphs.removeAll(); liveReservations.removeAll()
-        source = payload; options = payload.options
-        scheduledSize = .zero; clock = -1; renderedFrameCount = 0
-        render(time: player?.currentTime().seconds ?? 0,force: true)
+        isLiveMode = false
+        liveGlyphs.removeAll()
+        liveReservations.removeAll()
+        source = payload
+        options = payload.options
+        scheduledSize = .zero
+        clock = -1
+        renderedFrameCount = 0
+        let startTime = max(0, player?.currentTime().seconds ?? 0)
+        let rate = Double(player?.rate ?? 0)
+        setContentClock(time: startTime, rate: rate)
+        render(time: startTime, force: true)
     }
+
     var currentOptions: DanmakuOptions { options }
+
     func updateOptions(_ newOptions: DanmakuOptions) {
         options = newOptions
         if var existing = source {
@@ -188,14 +314,20 @@ final class DanmakuOverlay: NSView {
         }
         scheduledSize = .zero
         clearActiveLayersOnly()
-        render(time: isLiveMode ? liveClock : (player?.currentTime().seconds ?? max(0, clock)), force: true)
+        let now = isLiveMode ? currentContentTime() : max(0, player?.currentTime().seconds ?? max(0, clock))
+        render(time: now, force: true)
     }
+
     private func clearActiveLayersOnly() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for layer in activeLayers.values { layer.removeFromSuperlayer() }
+        CATransaction.commit()
         activeLayers.removeAll()
         images.removeAll()
         imageBytes = 0
     }
+
     func addLocalVodDanmaku(text: String, time: Double, mode: Int = 1, color: UInt32 = 0xFFFFFF) {
         guard !isLiveMode, time.isFinite, !text.isEmpty else { return }
         let entry = DanmakuEntry(time: max(0, time), text: text, mode: mode, color: color)
@@ -208,30 +340,52 @@ final class DanmakuOverlay: NSView {
         scheduledSize = .zero
         render(time: max(0, time), force: true)
     }
+
     func configureLive(options: DanmakuOptions? = nil) {
         clear()
         isLiveMode = true
         if let options { self.options = options }
-        liveClock = 0; lastLiveTick = CACurrentMediaTime()
         scheduledSize = .zero
+        let rate: Double = (player?.rate ?? 1) != 0 ? 1.0 : 0.0
+        setContentClock(time: 0, rate: rate)
         startClock()
     }
+
+    private func scrollDurationSeconds(for width: CGFloat) -> Double {
+        let lvl = min(4, max(0, options.speedLevel))
+        let baseScroll = Self.scrollSecondsByLevel[lvl]
+        // Uniform pixel speed across all captions in this window width so captions never overtake each other,
+        // while keeping average crossing time aligned with upstream ScrollSecondsByLevel (12s..5s).
+        let pxPerSec = max(90, (bounds.width + 200) / CGFloat(baseScroll))
+        speed = pxPerSec
+        return Double((bounds.width + width) / pxPerSec)
+    }
+
+    private func fixedDurationSeconds() -> Double {
+        let lvl = min(4, max(0, options.speedLevel))
+        return Self.fixedSecondsByLevel[lvl]
+    }
+
     func pushLive(_ items: [LiveDanmakuItem], options: DanmakuOptions) {
         guard isLiveMode else { return }
         self.options = options
         guard bounds.width > 0, bounds.height > 0, !items.isEmpty else { return }
+        if !contentClockInitialized {
+            let rate: Double = (player?.rate ?? 1) != 0 ? 1.0 : 0.0
+            setContentClock(time: 0, rate: rate)
+        }
         rasterScale = max(1, window?.backingScaleFactor ?? 2)
         let fontSize = CGFloat(min(300, max(50, options.fontScalePercent))) * 0.25
         let font = NSFont(name: "PingFangSC-Medium", size: fontSize) ?? NSFont.systemFont(ofSize: fontSize, weight: .medium)
         let line = ceil(fontSize * 1.4) + padding * 2
         let rows = max(1, min(80, Int(max(1, bounds.height - 28) / line)))
         let areaRows = max(1, Int(Double(rows) * Double(min(100, max(25, options.areaPercent))) / 100))
-        speed = CGFloat(90 + min(4, max(0, options.speedLevel)) * 30)
         if scheduledSize != bounds.size || liveReservations.count != rows {
             scheduledSize = bounds.size
             liveReservations = [Reservation?](repeating: nil, count: rows)
         }
-        let now = liveClock
+        let now = currentContentTime()
+        let fixedDur = fixedDurationSeconds()
         for entry in items {
             guard !entry.text.isEmpty, entry.text.count <= 300 else { continue }
             let kind: Int
@@ -242,14 +396,14 @@ final class DanmakuOverlay: NSView {
             let overlayText = entry.isSuperChat == true ? "[SC] \(entry.text)" : entry.text
             let text = NSAttributedString(string: overlayText, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
             let width = ceil(text.size().width), height = ceil(text.size().height)
-            let duration = kind == 4 || kind == 5 ? 4.0 : Double((bounds.width + width) / speed)
+            let duration = (kind == 4 || kind == 5) ? fixedDur : scrollDurationSeconds(for: width)
             let candidates = kind == 4 ? Array((rows - areaRows..<rows).reversed()) : Array(0..<areaRows)
             guard let row = candidates.first(where: { index in
                 guard let previous = liveReservations[index] else { return true }
                 return now >= (previous.mode == kind && (kind == 1 || kind == 6) ? previous.ready : previous.end)
             }) else { continue }
             let end = now + duration
-            liveReservations[row] = Reservation(mode: kind, ready: now + Double((width + 30) / speed), end: end)
+            liveReservations[row] = Reservation(mode: kind, ready: now + Double((width + 30) / max(1, speed)), end: end)
             let glyph = Glyph(start: now, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind)
             let id = nextLiveId; nextLiveId += 1
             liveGlyphs.append(LiveGlyph(id: id, glyph: glyph))
@@ -262,84 +416,158 @@ final class DanmakuOverlay: NSView {
             }
             liveGlyphs.removeFirst(overflow)
         }
-        render(time: liveClock, force: true)
+        render(time: now, force: true)
     }
+
     func clear() {
-        isLiveMode = false; liveGlyphs.removeAll(); liveReservations.removeAll(); liveClock = 0
-        source = nil; glyphs.removeAll(); images.removeAll(); imageBytes = 0; drawnCount = 0; renderedFrameCount = 0; clock = -1
-        for value in activeLayers.values { value.removeFromSuperlayer() }; activeLayers.removeAll()
+        isLiveMode = false
+        liveGlyphs.removeAll()
+        liveReservations.removeAll()
+        source = nil
+        glyphs.removeAll()
+        images.removeAll()
+        imageBytes = 0
+        drawnCount = 0
+        renderedFrameCount = 0
+        clock = -1
+        contentClockInitialized = false
+        contentRate = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for value in activeLayers.values { value.removeFromSuperlayer() }
+        contentLayer.speed = 0
+        contentLayer.timeOffset = 0
+        CATransaction.commit()
+        activeLayers.removeAll()
     }
-    // Also used by deterministic tests; normal playback has its own high-frequency clock.
-    func update(time: Double) { render(time: time) }
+
+    // Also used by deterministic tests.
+    func update(time: Double) {
+        setContentClock(time: time, rate: 0)
+        render(time: time, force: true)
+    }
+
     private func schedule() {
         guard let source, bounds.width > 0, bounds.height > 0 else { return }
         scheduledSize = bounds.size
-        rasterScale = max(1,window?.backingScaleFactor ?? 2)
-        glyphs.removeAll(keepingCapacity: true); images.removeAll(); imageBytes = 0; maxLifetime = 0
-        for value in activeLayers.values { value.removeFromSuperlayer() }; activeLayers.removeAll()
-        let fontSize = CGFloat(min(300,max(50,options.fontScalePercent))) * 0.25
-        let font = NSFont(name: "PingFangSC-Medium",size: fontSize) ?? NSFont.systemFont(ofSize: fontSize,weight: .medium)
+        rasterScale = max(1, window?.backingScaleFactor ?? 2)
+        glyphs.removeAll(keepingCapacity: true)
+        clearActiveLayersOnly()
+        maxLifetime = 0
+        let fontSize = CGFloat(min(300, max(50, options.fontScalePercent))) * 0.25
+        let font = NSFont(name: "PingFangSC-Medium", size: fontSize) ?? NSFont.systemFont(ofSize: fontSize, weight: .medium)
         let line = ceil(fontSize * 1.4) + padding * 2
-        let rows = max(1,min(80,Int(max(1,bounds.height - 28) / line)))
-        let areaRows = max(1,Int(Double(rows) * Double(min(100,max(25,options.areaPercent))) / 100))
-        var reservations = [Reservation?](repeating: nil,count: rows)
-        speed = CGFloat(90 + min(4,max(0,options.speedLevel)) * 30)
+        let rows = max(1, min(80, Int(max(1, bounds.height - 28) / line)))
+        let areaRows = max(1, Int(Double(rows) * Double(min(100, max(25, options.areaPercent))) / 100))
+        var reservations = [Reservation?](repeating: nil, count: rows)
+        let fixedDur = fixedDurationSeconds()
         // Sorting also handles out-of-order XML and keeps the binary-search render index valid.
-        for (_,entry) in source.items.prefix(6000).enumerated().sorted(by: { $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time }) {
+        for (_, entry) in source.items.prefix(6000).enumerated().sorted(by: { $0.element.time == $1.element.time ? $0.offset < $1.offset : $0.element.time < $1.element.time }) {
             guard entry.time.isFinite, entry.time >= 0, !entry.text.isEmpty, entry.text.count <= 300 else { continue }
             let kind: Int
             switch entry.mode { case 1,2,3: kind = 1; case 4,5,6: kind = entry.mode; default: continue }
             let rgb = options.colorful ? (entry.color & 0xFFFFFF) : 0xFFFFFF
-            // Solid sRGB fill, one subtle black shadow. No percentage stroke/hollow glyphs.
-            // Apply user opacity ONCE on the layer, not again to fill/outline/shadow.
-            let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255,green: CGFloat((rgb >> 8) & 255)/255,blue: CGFloat(rgb & 255)/255,alpha: 1)
-            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0,height: -1)
-            let text = NSAttributedString(string: entry.text,attributes: [.font:font,.foregroundColor:color,.shadow:shadow])
+            let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
+            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0, height: -1)
+            let text = NSAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
             let width = ceil(text.size().width), height = ceil(text.size().height)
-            let duration = kind == 4 || kind == 5 ? 4.0 : Double((bounds.width + width) / speed)
-            let candidates = kind == 4 ? Array((rows-areaRows..<rows).reversed()) : Array(0..<areaRows)
-            // All modes share physical rows. Opposite-direction/fixed text reserves the row
-            // until it exits; same-direction captions may follow after the tail + 30pt gap.
+            let duration = (kind == 4 || kind == 5) ? fixedDur : scrollDurationSeconds(for: width)
+            let candidates = kind == 4 ? Array((rows - areaRows..<rows).reversed()) : Array(0..<areaRows)
             guard let row = candidates.first(where: { index in
                 guard let previous = reservations[index] else { return true }
                 return entry.time >= (previous.mode == kind && (kind == 1 || kind == 6) ? previous.ready : previous.end)
             }) else { continue }
             let end = entry.time + duration
-            reservations[row] = Reservation(mode:kind,ready: entry.time + Double((width + 30)/speed),end:end)
-            glyphs.append(Glyph(start:entry.time,end:end,text:text,width:width,height:height,y:14 + CGFloat(row)*line,mode:kind))
-            maxLifetime = max(maxLifetime,duration)
+            reservations[row] = Reservation(mode: kind, ready: entry.time + Double((width + 30) / max(1, speed)), end: end)
+            glyphs.append(Glyph(start: entry.time, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind))
+            maxLifetime = max(maxLifetime, duration)
         }
     }
-    private func x(_ g: Glyph,time: Double) -> CGFloat {
+
+    private func x(_ g: Glyph, time: Double) -> CGFloat {
         switch g.mode {
-        case 4,5: return max(0,(bounds.width - g.width)/2)
-        case 6: return -g.width + CGFloat(time-g.start)*speed
-        default: return bounds.width - CGFloat(time-g.start)*speed
+        case 4, 5: return max(0, (bounds.width - g.width) / 2)
+        case 6:
+            let total = max(0.001, g.end - g.start)
+            let p = max(0, min(1, (time - g.start) / total))
+            return -g.width + CGFloat(p) * (bounds.width + g.width)
+        default:
+            let total = max(0.001, g.end - g.start)
+            let p = max(0, min(1, (time - g.start) / total))
+            return bounds.width - CGFloat(p) * (bounds.width + g.width)
         }
     }
+
+    private func makeAnimatedLayer(key: Int, glyph g: Glyph, currentTime: Double) -> CALayer? {
+        guard let contents = image(forKey: key, glyph: g) else { return nil }
+        let baseOpacity = Float(min(100, max(20, options.opacityPercent))) / 100
+        let caption = CALayer()
+        caption.contents = contents
+        caption.contentsScale = rasterScale
+        caption.opacity = baseOpacity
+        caption.bounds = CGRect(x: 0, y: 0, width: g.width + padding * 2, height: g.height + padding * 2)
+        caption.anchorPoint = .zero
+        caption.position = CGPoint(x: x(g, time: currentTime) - padding, y: g.y - padding)
+
+        let duration = max(0.05, g.end - g.start)
+        if g.mode == 4 || g.mode == 5 {
+            // Fixed top/bottom caption: hold full baseOpacity, linearly fade out over the final 0.6s
+            let fadeSec = min(0.6, duration * 0.4)
+            let fadeStartFraction = NSNumber(value: max(0, (duration - fadeSec) / duration))
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = [baseOpacity, baseOpacity, 0.0]
+            fade.keyTimes = [0.0, fadeStartFraction, 1.0]
+            fade.beginTime = g.start
+            fade.duration = duration
+            fade.fillMode = .both
+            fade.isRemovedOnCompletion = false
+            caption.add(fade, forKey: "dmFade")
+        } else {
+            // Rolling caption: pure linear GPU position.x animation from right edge to -width (or reverse for mode 6)
+            let startX = (g.mode == 6 ? -g.width : bounds.width) - padding
+            let endX = (g.mode == 6 ? bounds.width : -g.width) - padding
+            let slide = CABasicAnimation(keyPath: "position.x")
+            slide.fromValue = startX
+            slide.toValue = endX
+            slide.beginTime = g.start
+            slide.duration = duration
+            slide.timingFunction = CAMediaTimingFunction(name: .linear)
+            slide.fillMode = .both
+            slide.isRemovedOnCompletion = false
+            caption.add(slide, forKey: "dmSlide")
+        }
+
+        contentLayer.addSublayer(caption)
+        return caption
+    }
+
     private func image(forKey key: Int, glyph g: Glyph) -> CGImage? {
         if let found = images[key] { return found }
-        let size = NSSize(width:g.width + padding*2,height:g.height + padding*2)
-        // Bound huge captions' allocations; overlong captions are skipped rather than stalling.
+        let size = NSSize(width: g.width + padding * 2, height: g.height + padding * 2)
         guard size.width * rasterScale <= 16384,
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(ceil(size.width*rasterScale)),pixelsHigh:Int(ceil(size.height*rasterScale)),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
-              let context = NSGraphicsContext(bitmapImageRep:bitmap) else { return nil }
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(size.width * rasterScale)), pixelsHigh: Int(ceil(size.height * rasterScale)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = context
-        context.cgContext.clear(CGRect(x:0,y:0,width:bitmap.pixelsWide,height:bitmap.pixelsHigh))
-        context.cgContext.scaleBy(x:rasterScale,y:rasterScale)
+        context.cgContext.clear(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+        context.cgContext.scaleBy(x: rasterScale, y: rasterScale)
         context.cgContext.setShouldAntialias(true)
-        g.text.draw(at:NSPoint(x:padding,y:padding))
+        g.text.draw(at: NSPoint(x: padding, y: padding))
         NSGraphicsContext.restoreGraphicsState()
         guard let result = bitmap.cgImage else { return nil }
         let bytes = result.bytesPerRow * result.height
-        if images.count >= 256 || imageBytes + bytes > 33_554_432 { images.removeAll(keepingCapacity:true); imageBytes = 0 }
+        if images.count >= 256 || imageBytes + bytes > 33_554_432 { images.removeAll(keepingCapacity: true); imageBytes = 0 }
         images[key] = result; imageBytes += bytes; return result
     }
-    private func render(time: Double,force: Bool = false) {
+
+    private func render(time: Double, force: Bool = false) {
         guard time.isFinite else { return }
         if isLiveMode {
             let sizeChanged = scheduledSize != bounds.size
-            if sizeChanged { scheduledSize = bounds.size; liveReservations.removeAll() }
+            if sizeChanged {
+                scheduledSize = bounds.size
+                liveReservations.removeAll()
+                clearActiveLayersOnly()
+            }
             guard force || sizeChanged || abs(time - clock) > 0.00001 else { return }
             clock = max(0, time)
             CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -354,17 +582,14 @@ final class DanmakuOverlay: NSView {
                     continue
                 }
                 kept.append(item)
-                if enabled && visible.count < 160 && clock >= g.start {
-                    let caption: CALayer
-                    if let existing = activeLayers[item.id] { caption = existing }
-                    else if let contents = image(forKey: item.id, glyph: g) {
-                        caption = CALayer(); caption.contents = contents; caption.contentsScale = rasterScale
-                        caption.opacity = Float(min(100, max(20, options.opacityPercent))) / 100
-                        caption.bounds = CGRect(x: 0, y: 0, width: g.width + padding * 2, height: g.height + padding * 2)
-                        caption.anchorPoint = .zero
-                        layer?.addSublayer(caption); activeLayers[item.id] = caption
-                    } else { continue }
-                    caption.position = CGPoint(x: x(g, time: clock) - padding, y: g.y - padding)
+                if enabled && visible.count < 160 && clock >= g.start - 0.05 {
+                    if activeLayers[item.id] == nil {
+                        if let caption = makeAnimatedLayer(key: item.id, glyph: g, currentTime: clock) {
+                            activeLayers[item.id] = caption
+                        } else {
+                            continue
+                        }
+                    }
                     visible.insert(item.id)
                 }
             }
@@ -372,56 +597,68 @@ final class DanmakuOverlay: NSView {
             for key in Array(activeLayers.keys) where !visible.contains(key) {
                 activeLayers.removeValue(forKey: key)?.removeFromSuperlayer()
             }
-            drawnCount = visible.count; renderedFrameCount += 1
+            drawnCount = visible.count
+            renderedFrameCount += 1
             return
         }
+
         let sizeChanged = scheduledSize != bounds.size
         if sizeChanged { schedule() }
-        guard force || sizeChanged || abs(time-clock) > 0.00001 else { return }
-        clock = max(0,time)
+        guard force || sizeChanged || abs(time - clock) > 0.00001 else { return }
+        clock = max(0, time)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         var visible = Set<Int>()
         if enabled {
+            // Pre-spawn captions up to 0.15s ahead; `anim.beginTime = g.start` + `fillMode = .both`
+            // holds them right outside the edge until their exact sub-millisecond VSync entry time.
+            let lookahead = clock + 0.15
             var lo = 0, hi = glyphs.count
-            while lo < hi { let mid = (lo+hi)/2; if glyphs[mid].start <= clock { lo = mid+1 } else { hi = mid } }
-            var index = lo-1
+            while lo < hi { let mid = (lo + hi) / 2; if glyphs[mid].start <= lookahead { lo = mid + 1 } else { hi = mid } }
+            var index = lo - 1
             while index >= 0 && visible.count < 160 {
                 let g = glyphs[index]
-                if clock-g.start > maxLifetime { break }
+                if clock - g.start > maxLifetime { break }
                 if clock < g.end {
-                    let caption: CALayer
-                    if let existing = activeLayers[index] { caption = existing }
-                    else if let contents = image(forKey:index, glyph:g) {
-                        caption = CALayer(); caption.contents = contents; caption.contentsScale = rasterScale
-                        caption.opacity = Float(min(100,max(20,options.opacityPercent))) / 100
-                        caption.bounds = CGRect(x:0,y:0,width:g.width+padding*2,height:g.height+padding*2)
-                        caption.anchorPoint = .zero
-                        layer?.addSublayer(caption); activeLayers[index] = caption
-                    } else { index -= 1; continue }
-                    caption.position = CGPoint(x:x(g,time:clock)-padding,y:g.y-padding)
+                    if activeLayers[index] == nil {
+                        if let caption = makeAnimatedLayer(key: index, glyph: g, currentTime: clock) {
+                            activeLayers[index] = caption
+                        } else {
+                            index -= 1
+                            continue
+                        }
+                    }
                     visible.insert(index)
                 }
                 index -= 1
             }
         }
-        for index in Array(activeLayers.keys) where !visible.contains(index) { activeLayers.removeValue(forKey:index)?.removeFromSuperlayer() }
-        drawnCount = visible.count; renderedFrameCount += 1
+        for index in Array(activeLayers.keys) where !visible.contains(index) {
+            activeLayers.removeValue(forKey: index)?.removeFromSuperlayer()
+        }
+        drawnCount = visible.count
+        renderedFrameCount += 1
     }
+
     /// Measured caption rectangles (excluding shadow padding), for deterministic overlap tests.
     func collisionCount() -> Int {
-        let rects = activeLayers.keys.map { i -> NSRect in let g = glyphs[i]; return NSRect(x:x(g,time:clock),y:g.y,width:g.width,height:g.height).intersection(bounds) }.filter { !$0.isEmpty }
+        let rects = activeLayers.keys.map { i -> NSRect in let g = glyphs[i]; return NSRect(x: x(g, time: clock), y: g.y, width: g.width, height: g.height).intersection(bounds) }.filter { !$0.isEmpty }
         var count = 0
         for i in rects.indices { for j in rects.indices where j > i { if rects[i].intersects(rects[j]) { count += 1 } } }
         return count
     }
+
     func snapshotPNG() -> Data? {
         guard bounds.width > 0, bounds.height > 0,
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(bounds.width*rasterScale),pixelsHigh:Int(bounds.height*rasterScale),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0), let context = NSGraphicsContext(bitmapImageRep:bitmap) else { return nil }
-        context.cgContext.clear(CGRect(x:0,y:0,width:bitmap.pixelsWide,height:bitmap.pixelsHigh))
-        context.cgContext.translateBy(x:0,y:CGFloat(bitmap.pixelsHigh))
-        context.cgContext.scaleBy(x:rasterScale,y:-rasterScale)
-        layer?.render(in:context.cgContext)
-        return bitmap.representation(using:.png,properties:[:])
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * rasterScale), pixelsHigh: Int(bounds.height * rasterScale), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        context.cgContext.clear(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+        context.cgContext.translateBy(x: 0, y: CGFloat(bitmap.pixelsHigh))
+        context.cgContext.scaleBy(x: rasterScale, y: -rasterScale)
+        if let pres = layer?.presentation() {
+            pres.render(in: context.cgContext)
+        } else {
+            layer?.render(in: context.cgContext)
+        }
+        return bitmap.representation(using: .png, properties: [:])
     }
 }

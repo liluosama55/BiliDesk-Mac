@@ -2,9 +2,9 @@
 
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 
-**v1.1.2 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.1.3 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 8 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.2-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.1.3-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -15,6 +15,15 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.1.3 更新内容
+
+- **弹幕渲染丝滑升级（CoreAnimation GPU 合成动画）**：
+  - 参照原作者 `ABING1111/BiliDesk` 的弹幕时钟与速度档位设计，重构原生播放器弹幕层：改为时钟同步容器层 `contentLayer` + GPU 渲染服务端线性 `CABasicAnimation`（滚动弹幕）与 `CAKeyframeAnimation`（顶部/底部固定弹幕最后 0.6s 线性淡出）。
+  - 弹幕位移交由 WindowServer GPU 合成线程按显示器原生 60Hz / 120Hz VSync 硬件插值，主线程不再逐帧改坐标，彻底消除弹幕“一卡一卡”的丢帧抖动；直播模式采用纯单调 GPU 墙钟，不受 HLS 流时间戳抖动影响。
+- **修复直播弹幕切换画质/线路后停止实时刷新**：
+  - 隔离弹幕长轮询生命周期（独立 `danmakuGeneration`），切换直播画质、切换主/备用线路或自动切备用线路时不再中断实时弹幕连接。
+  - 增强直播弹幕 WebSocket 桥接稳定性：增加 `op == 8` 认证回包校验与状态即时唤醒、连接后 1 秒发送首次心跳包、补充运行诊断日志，并修复关闭播放器时的 `HttpListener` 未观察异常日志。
 
 ## v1.1.2 更新内容
 
@@ -59,7 +68,7 @@
 ## 安装与开始使用
 
 1. 退出旧版主窗口和独立播放器。
-2. 从源码构建或打开 `BiliDesk-Mac-1.1.2-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
+2. 从源码构建或打开 `BiliDesk-Mac-1.1.3-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
 3. 在访达启动应用。首次启动遇到开发者提示，可在“系统设置 → 隐私与安全性”选择“仍要打开”，保持系统整体防护开启。
 4. 首页浏览热门，输入关键词、BV 号、视频链接或 B 站短链搜索。搜索类型支持视频、直播、番剧与观看历史。
 5. 左下角扫码登录，或选择“官方网页登录 / 补全会话”；网页密码和验证码由 B 站官方页面处理。

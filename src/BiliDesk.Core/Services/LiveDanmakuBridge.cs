@@ -116,7 +116,9 @@ public sealed class LiveDanmakuBridge : IDisposable
         {
             try
             {
-                var context = await listener.GetContextAsync().WaitAsync(cancel.Token);
+                var getCtx = listener.GetContextAsync();
+                _ = getCtx.ContinueWith(_ => { }, TaskContinuationOptions.OnlyOnFaulted);
+                var context = await getCtx.WaitAsync(cancel.Token);
                 _ = Task.Run(() => HandleHttpAsync(context));
             }
             catch { break; }
@@ -397,6 +399,16 @@ public sealed class LiveDanmakuBridge : IDisposable
         return false;
     }
 
+    private void NotifyStateChanged()
+    {
+        lock (gate)
+        {
+            var prev = signal;
+            signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            prev.TrySetResult(true);
+        }
+    }
+
     private async Task WebSocketLoopAsync()
     {
         int backoffSec = 2;
@@ -411,6 +423,8 @@ public sealed class LiveDanmakuBridge : IDisposable
                 {
                     connected = false;
                     statusMessage = err ?? "获取直播弹幕节点失败";
+                    NotifyStateChanged();
+                    AppLogger.Warn("LiveDanmaku", $"getDanmuInfo failed roomId={roomId}: {statusMessage}");
                     await Task.Delay(TimeSpan.FromSeconds(backoffSec), cancel.Token);
                     backoffSec = Math.Min(15, backoffSec * 2);
                     continue;
@@ -449,6 +463,8 @@ public sealed class LiveDanmakuBridge : IDisposable
                 connected = true;
                 backoffSec = 2;
                 statusMessage = "直播弹幕已连接";
+                NotifyStateChanged();
+                AppLogger.Info("LiveDanmaku", $"WS connected room={info.RealRoomId} host={host.Host} uid={uid} hasBuvid={!string.IsNullOrEmpty(buvid)} hasToken={!string.IsNullOrEmpty(info.Token)}");
 
                 using var sessionCancel = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
                 var hbTask = HeartbeatLoopAsync(ws, sessionCancel.Token);
@@ -461,6 +477,7 @@ public sealed class LiveDanmakuBridge : IDisposable
                     sessionCancel.Cancel();
                     try { await hbTask; } catch { }
                     connected = false;
+                    NotifyStateChanged();
                 }
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested)
@@ -471,6 +488,8 @@ public sealed class LiveDanmakuBridge : IDisposable
             {
                 connected = false;
                 statusMessage = "直播弹幕重连中：" + ex.Message;
+                NotifyStateChanged();
+                AppLogger.Warn("LiveDanmaku", $"WS reconnect roomId={roomId}: {ex.Message}");
                 try { await Task.Delay(TimeSpan.FromSeconds(backoffSec), cancel.Token); }
                 catch { break; }
                 backoffSec = Math.Min(15, backoffSec * 2);
@@ -481,11 +500,11 @@ public sealed class LiveDanmakuBridge : IDisposable
     private static async Task HeartbeatLoopAsync(ClientWebSocket ws, CancellationToken ct)
     {
         var hb = EncodePacket(2, 1, Encoding.UTF8.GetBytes("[object Object]"));
+        await Task.Delay(TimeSpan.FromSeconds(1), ct);
         while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
         {
-            await Task.Delay(TimeSpan.FromSeconds(28), ct);
-            if (ws.State != WebSocketState.Open) break;
             await ws.SendAsync(hb, WebSocketMessageType.Binary, true, ct);
+            await Task.Delay(TimeSpan.FromSeconds(28), ct);
         }
     }
 
@@ -532,6 +551,24 @@ public sealed class LiveDanmakuBridge : IDisposable
             {
                 var inflated = DecompressBrotli(body);
                 if (inflated is not null) ParsePackets(inflated, depth + 1);
+            }
+            else if (op == 8 && body.Length > 0)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(body.ToArray());
+                    if (doc.RootElement.TryGetProperty("code", out var codeEl) && codeEl.ValueKind == JsonValueKind.Number)
+                    {
+                        int authCode = codeEl.GetInt32();
+                        if (authCode != 0)
+                        {
+                            AppLogger.Warn("LiveDanmaku", $"WS auth rejected room={realRoomId} code={authCode}");
+                            throw new InvalidOperationException($"弹幕认证失败 ({authCode})");
+                        }
+                    }
+                }
+                catch (InvalidOperationException) { throw; }
+                catch { }
             }
             else if (op == 5 && protoVer == 0 && body.Length > 0)
             {
