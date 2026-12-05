@@ -159,7 +159,8 @@ final class DanmakuOverlay: NSView {
 
         contentLayer.backgroundColor = NSColor.clear.cgColor
         contentLayer.masksToBounds = true
-        contentLayer.isGeometryFlipped = true
+        // Do NOT set isGeometryFlipped = true here: parent `self.layer` already flips Y (top-down),
+        // so flipping `contentLayer` again would invert Y back to bottom-up.
         contentLayer.frame = bounds
         contentLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         contentLayer.speed = 0
