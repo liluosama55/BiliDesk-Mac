@@ -43,10 +43,10 @@ struct LivePlayInfoResponse: Decodable {
     var qualities: [QualityOption]?
     var lines: [String]?
 }
-struct SkipSegment: Decodable { var start: Double; var end: Double; var category: String; var label: String?; var color: String?; var uuid: String? }
 struct NavigationItem: Decodable { var index: Int; var title: String; var current: Bool; var cover: String?; var author: String?; var duration: String? }
 struct NavigationGroup: Decodable { var kind: String; var title: String; var items: [NavigationItem]; var hasMore: Bool }
 struct NavigationState: Decodable { var title: String; var groups: [NavigationGroup] }
+struct OnlineViewersPayload: Decodable { var ok: Bool; var bvid: String?; var cid: Int64?; var total: String? }
 final class CoverRowCell: NSTableCellView {
     let coverView = NSImageView()
     let titleLabel = NSTextField(wrappingLabelWithString: "")
@@ -196,6 +196,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var sleepDeadline: Date?
     var sleepStopAfterCurrent = false
     var sleepCloseWindow = false
+    let liveRefreshButton = NSButton(title: "刷新", target: nil, action: nil)
+    var isLiveRefreshing = false
     let qualityButton = NSButton(title: "画质", target: nil, action: nil)
     let rateButton = NSButton(title: "1×", target: nil, action: nil)
     let subtitleButton = NSButton(title: "字幕", target: nil, action: nil)
@@ -284,20 +286,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var volumeSaveWork: DispatchWorkItem?
     var volumeBeforeMute: Float = 0.8
     var wheelVolumeAccum: CGFloat = 0
-    let sponsorSkipBanner = NSVisualEffectView()
-    let sponsorSkipLabel = NSTextField(labelWithString: "")
-    let sponsorUndoButton = NSButton(title: "撤回", target: nil, action: nil)
-    var sponsorBannerHideWork: DispatchWorkItem?
-    var lastSkippedSegment: SkipSegment?
-    var handledSponsorUuids = Set<String>()
-    let sponsorMarkersBar = NSView()
     let danmakuOverlay = DanmakuOverlay(frame: .zero)
     var danmakuTask: Task<Void, Never>?
     var danmakuLoaded = false
     var danmakuScreenshotSaved = false
+    var danmakuOptionsVersion = 0
     let subtitleOverlay = SubtitleOverlay(frame: .zero)
     var subtitleListTask: Task<Void, Never>?
     var subtitleCueTask: Task<Void, Never>?
+    var onlineViewersTask: Task<Void, Never>?
     var subtitleTracks: [SubtitleTrackSummary] = []
     var subtitleHasLogin = true
     var activePrimarySubtitleLan: String?
@@ -305,9 +302,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var usingNativeCC = false
     var subtitleMenu: NSMenu?
     var rateMenu: NSMenu?
-    var sponsorTask: Task<Void, Never>?
-    var sponsorSegments: [SkipSegment] = []
-    var lastSkipEnd: Double = -1
+    var rateMenuItem: NSMenuItem?
     var skipToastUntil: Date?
     var lastProgressSent = Date.distantPast
     var wasPlaying = false
@@ -410,6 +405,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         VideoCache.release()
         let initialPlayback = self.descriptor == nil
         self.descriptor = descriptor
+        if descriptor.liveDanmakuUrl != nil {
+            playbackRate = 1.0
+            player.defaultRate = 1.0
+            rateButton.title = "1×"
+            for item in rateMenu?.items ?? [] { item.state = item.tag == 100 ? .on : .off }
+            rateMenuItem?.isHidden = true
+        } else {
+            rateMenuItem?.isHidden = false
+        }
         if descriptor.liveDanmakuUrl != nil && !preserveLiveDanmaku {
             var lines: [String] = []
             if !descriptor.videoUrl.isEmpty { lines.append(descriptor.videoUrl) }
@@ -439,21 +443,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if initialPlayback && descriptor.autoOpenComments == true && descriptor.liveDanmakuUrl == nil && descriptor.bridgeUrl != nil && !selfTest {
             openDrawer(tab: 1)
         }
-        sponsorTask?.cancel(); sponsorSegments = []; lastSkipEnd = -1; skipToastUntil = nil; handledSponsorUuids.removeAll(); lastSkippedSegment = nil; sponsorSkipBanner.isHidden = true; refreshSponsorMarkers()
+        skipToastUntil = nil
         isAudioOnlyMode = descriptor.audioOnly == true
         updateListenOverlay()
-        if descriptor.bridgeUrl != nil {
-            sponsorTask = Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let (data, _) = try await self.bridgeRequest(path: "sponsor")
-                    let segments = try JSONDecoder().decode([SkipSegment].self, from: data)
-                    guard version == self.generation, !Task.isCancelled else { return }
-                    self.sponsorSegments = segments
-                    self.refreshSponsorMarkers()
-                }
-                catch { /* Optional third-party lookup never affects playback. */ }
-            }
+        onlineViewersTask?.cancel()
+        detailPanel.setOnlineViewers(nil)
+        if descriptor.bridgeUrl != nil && descriptor.liveDanmakuUrl == nil && !selfTest {
+            startOnlineViewersPolling(version: version)
         }
         if !preserveLiveDanmaku {
             danmakuGeneration += 1
@@ -700,6 +696,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
         styleCapsuleButton(selectButton, title: "选集", symbol: "list.bullet.rectangle", tooltip: "展开 / 收起选集与合集栏")
         styleCapsuleButton(nextButton, title: "", symbol: "forward.end.fill", tooltip: "下一集")
+        styleCapsuleButton(liveRefreshButton, title: "刷新", symbol: "arrow.clockwise", tooltip: "刷新直播画面与最新线路（R）")
+        liveRefreshButton.isHidden = true
         styleCapsuleButton(qualityButton, title: "画质", symbol: "sparkles.tv", tooltip: "切换清晰度")
         styleCapsuleButton(rateButton, title: "1×", symbol: "gauge.with.dots.needle.67percent", tooltip: "调整播放倍速")
         styleCapsuleButton(subtitleButton, title: "字幕", symbol: "captions.bubble", tooltip: "字幕轨道与双语设置（也支持播放器原生 CC 按钮）")
@@ -747,6 +745,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
         selectButton.target = self; selectButton.action = #selector(showPicker)
         nextButton.target = self; nextButton.action = #selector(nextClicked)
+        liveRefreshButton.target = self; liveRefreshButton.action = #selector(refreshLiveStream)
         qualityButton.target = self; qualityButton.action = #selector(showQualityMenu(_:))
         rateButton.target = self; rateButton.action = #selector(showRateMenu(_:))
         subtitleButton.target = self; subtitleButton.action = #selector(showSubtitleMenu(_:))
@@ -772,7 +771,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         toolbarContainer.layer?.borderWidth = 0.75
         toolbarContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
 
-        toolbar = NSStackView(views: [selectButton, nextButton, qualityButton, rateButton, listenButton, subtitleButton, chapterButton, danmakuButton, danmakuSettingsButton, danmakuInput, danmakuSendButton, liveChatButton, detailsButton, commentsButton, sleepTimerButton, rotateButton, floatButton, fullScreenButton])
+        toolbar = NSStackView(views: [selectButton, nextButton, liveRefreshButton, qualityButton, rateButton, listenButton, subtitleButton, chapterButton, danmakuButton, danmakuSettingsButton, danmakuInput, danmakuSendButton, liveChatButton, detailsButton, commentsButton, sleepTimerButton, rotateButton, floatButton, fullScreenButton])
         toolbar.orientation = .horizontal
         toolbar.alignment = .centerY
         toolbar.spacing = 6
@@ -890,7 +889,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         let playbackItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: ""); let playbackMenu = NSMenu(title: "播放"); playbackItem.submenu = playbackMenu; menu.addItem(playbackItem)
         let qualities = NSMenuItem(title: "画质",action:nil,keyEquivalent:""); let qMenu = NSMenu(title:"画质"); qualities.submenu = qMenu; playbackMenu.addItem(qualities); qualityMenu = qMenu
         let subtitlesItem = NSMenuItem(title: "字幕", action: nil, keyEquivalent: ""); let sMenu = NSMenu(title: "字幕"); subtitlesItem.submenu = sMenu; playbackMenu.addItem(subtitlesItem); subtitleMenu = sMenu
-        let rates = NSMenuItem(title: "播放倍速", action: nil, keyEquivalent: ""); let rMenu = NSMenu(title: "播放倍速"); rates.submenu = rMenu; playbackMenu.addItem(rates); rateMenu = rMenu
+        let rates = NSMenuItem(title: "播放倍速", action: nil, keyEquivalent: ""); let rMenu = NSMenu(title: "播放倍速"); rates.submenu = rMenu; playbackMenu.addItem(rates); rateMenu = rMenu; rateMenuItem = rates
         for rate in [50,75,100,125,150,175,200,300] { let item = NSMenuItem(title: "\(Double(rate) / 100)×", action: #selector(changeRate(_:)), keyEquivalent: ""); item.target = self; item.tag = rate; item.state = rate == 100 ? .on : .off; rMenu.addItem(item) }
         let modes = NSMenuItem(title: "播放模式", action: nil, keyEquivalent: ""); let modesMenu = NSMenu(title: "播放模式"); modes.submenu = modesMenu; playbackMenu.addItem(modes); modeMenu = modesMenu
         for (index,title) in ["单集播放", "循环当前", "顺序连播"].enumerated() { let item = NSMenuItem(title: title, action: #selector(changeMode(_:)), keyEquivalent: ""); item.target = self; item.tag = index; modesMenu.addItem(item) }; updateModeMenu()
@@ -918,8 +917,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             switch event.keyCode {
             case 49:
                 if self.player.rate == 0 { self.player.play() } else { self.player.pause() }
-            case 123: self.seek(by: -5)
+            case 123:
+                if self.descriptor?.liveDanmakuUrl == nil { self.seek(by: -5) }
             case 124:
+                if self.descriptor?.liveDanmakuUrl != nil { break }
                 if event.isARepeat || self.rightArrowDown { return nil }
                 self.rightArrowDown = true
                 self.rightArrowBoostActive = false
@@ -949,6 +950,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 }
             case 3: self.window.toggleFullScreen(nil)
             case 17: self.toggleFloating(nil) // T -> 窗口置顶
+            case 15: // R -> 刷新直播间
+                if self.descriptor?.liveDanmakuUrl != nil { self.refreshLiveStream() }
             case 8: self.toggleDrawer(tab: 1) // C -> 评论
             case 34: self.toggleDrawer(tab: 0) // I -> 简介
             case 53:
@@ -1067,52 +1070,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             volumeOsdLabel.centerYAnchor.constraint(equalTo: volumeOsd.centerYAnchor)
         ])
         content.addSubview(volumeOsd)
-
-        // 3. SponsorBlock top-left skip notice with Undo ("撤回") button
-        sponsorSkipBanner.material = .hudWindow
-        sponsorSkipBanner.blendingMode = .withinWindow
-        sponsorSkipBanner.state = .active
-        sponsorSkipBanner.appearance = NSAppearance(named: .darkAqua)
-        sponsorSkipBanner.wantsLayer = true
-        sponsorSkipBanner.layer?.cornerRadius = 11
-        sponsorSkipBanner.layer?.masksToBounds = true
-        sponsorSkipBanner.layer?.borderWidth = 0.75
-        sponsorSkipBanner.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        sponsorSkipBanner.isHidden = true
-        sponsorSkipLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        sponsorSkipLabel.textColor = .white
-        sponsorSkipLabel.lineBreakMode = .byTruncatingTail
-        sponsorSkipLabel.translatesAutoresizingMaskIntoConstraints = false
-        configureCenteredPillButton(
-            sponsorUndoButton,
-            title: "撤销",
-            font: .systemFont(ofSize: 11.5, weight: .semibold),
-            textColor: .white,
-            horizontalPadding: 8)
-        sponsorUndoButton.layer?.cornerRadius = 7
-        sponsorUndoButton.layer?.backgroundColor = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 0.9).cgColor
-        sponsorUndoButton.target = self
-        sponsorUndoButton.action = #selector(undoSponsorSkip)
-        sponsorUndoButton.translatesAutoresizingMaskIntoConstraints = false
-        sponsorSkipBanner.addSubview(sponsorSkipLabel)
-        sponsorSkipBanner.addSubview(sponsorUndoButton)
-        NSLayoutConstraint.activate([
-            sponsorSkipLabel.leadingAnchor.constraint(equalTo: sponsorSkipBanner.leadingAnchor, constant: 12),
-            sponsorSkipLabel.centerYAnchor.constraint(equalTo: sponsorSkipBanner.centerYAnchor),
-            sponsorUndoButton.leadingAnchor.constraint(greaterThanOrEqualTo: sponsorSkipLabel.trailingAnchor, constant: 10),
-            sponsorUndoButton.trailingAnchor.constraint(equalTo: sponsorSkipBanner.trailingAnchor, constant: -10),
-            sponsorUndoButton.centerYAnchor.constraint(equalTo: sponsorSkipBanner.centerYAnchor),
-            sponsorUndoButton.widthAnchor.constraint(equalToConstant: 48),
-            sponsorUndoButton.heightAnchor.constraint(equalToConstant: 24)
-        ])
-        content.addSubview(sponsorSkipBanner)
-
-        // 4. SponsorBlock segment marker bar above bottom toolbar
-        sponsorMarkersBar.wantsLayer = true
-        sponsorMarkersBar.layer?.cornerRadius = 2
-        sponsorMarkersBar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        sponsorMarkersBar.isHidden = true
-        content.addSubview(sponsorMarkersBar)
     }
 
     private func adjustVolume(by delta: Float) {
@@ -1225,41 +1182,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
 
-    private func showSponsorSkipBanner(_ segment: SkipSegment) {
-        let dur = max(1, Int(round(segment.end - segment.start)))
-        let lbl = (segment.label?.isEmpty == false ? segment.label! : segment.category)
-        sponsorSkipLabel.stringValue = "已跳过「\(lbl)」(\(dur)s)"
-        sponsorSkipBanner.isHidden = false
-        sponsorBannerHideWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.sponsorSkipBanner.isHidden = true }
-        sponsorBannerHideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
-    }
-
-    @objc private func undoSponsorSkip() {
-        guard let seg = lastSkippedSegment else { return }
-        sponsorSkipBanner.isHidden = true
-        sponsorBannerHideWork?.cancel()
-        player.seek(to: CMTime(seconds: max(0, seg.start), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        showBriefToast("已撤回跳过，返回 \(Int(seg.start))s")
-    }
-
-    private func refreshSponsorMarkers() {
-        sponsorMarkersBar.subviews.forEach { $0.removeFromSuperview() }
-        let dur = player.currentItem?.duration.seconds ?? Double(descriptor?.durationSeconds ?? 0)
-        let w = sponsorMarkersBar.bounds.width
-        guard dur.isFinite, dur > 0, w > 10, !sponsorSegments.isEmpty else { return }
-        for seg in sponsorSegments {
-            let x1 = max(0, min(w, CGFloat(seg.start / dur) * w))
-            let x2 = max(x1 + 3, min(w, CGFloat(seg.end / dur) * w))
-            let pill = NSView(frame: NSRect(x: x1, y: 0, width: x2 - x1, height: 4))
-            pill.wantsLayer = true
-            pill.layer?.cornerRadius = 2
-            pill.layer?.backgroundColor = Self.colorFromHex(seg.color ?? "#00D400").cgColor
-            sponsorMarkersBar.addSubview(pill)
-        }
-    }
-
     private static func colorFromHex(_ hex: String) -> NSColor {
         let s = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         guard s.count == 6, let v = UInt32(s, radix: 16) else { return .systemGreen }
@@ -1294,17 +1216,32 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         stack.addArrangedSubview(header)
 
         func applyAndPersist() {
+            self.danmakuOptionsVersion += 1
             danmakuOverlay.updateOptions(opts)
-            guard descriptor?.bridgeUrl != nil else { return }
             let snapshot = opts
-            Task {
-                _ = try? await self.bridgeRequest(path: "danmaku-settings", body: [
-                    "areaPercent": snapshot.areaPercent,
-                    "opacityPercent": snapshot.opacityPercent,
-                    "fontScalePercent": snapshot.fontScalePercent,
-                    "speedLevel": snapshot.speedLevel,
-                    "colorful": snapshot.colorful
-                ])
+            let body: [String: Any] = [
+                "areaPercent": snapshot.areaPercent,
+                "opacityPercent": snapshot.opacityPercent,
+                "fontScalePercent": snapshot.fontScalePercent,
+                "speedLevel": snapshot.speedLevel,
+                "colorful": snapshot.colorful
+            ]
+            if descriptor?.bridgeUrl != nil {
+                Task {
+                    _ = try? await self.bridgeRequest(path: "danmaku-settings", body: body)
+                }
+            } else if let rawUrl = descriptor?.liveDanmakuUrl, let base = URL(string: rawUrl),
+                      base.scheme == "http", base.host == "127.0.0.1", let token = descriptor?.liveDanmakuToken,
+                      let url = URL(string: "live-danmaku/settings", relativeTo: base) {
+                Task {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 10
+                    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+                    _ = try? await URLSession.shared.data(for: req)
+                }
             }
         }
 
@@ -1839,6 +1776,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             nativeItem.target = self
             nativeItem.state = usingNativeCC ? .on : .off
             menu.addItem(nativeItem)
+
+            menu.addItem(NSMenuItem.separator())
+            let exportSrtItem = NSMenuItem(title: "导出当前字幕（SRT）…", action: #selector(exportSubtitleSrt), keyEquivalent: "")
+            exportSrtItem.target = self
+            menu.addItem(exportSrtItem)
+            let exportTxtItem = NSMenuItem(title: "导出当前字幕（TXT）…", action: #selector(exportSubtitleTxt), keyEquivalent: "")
+            exportTxtItem.target = self
+            menu.addItem(exportTxtItem)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -1860,6 +1805,97 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         styleItem.submenu = styleMenu
         menu.addItem(styleItem)
         updateSubtitleButtonStyle()
+    }
+
+    private func startOnlineViewersPolling(version: Int) {
+        onlineViewersTask?.cancel()
+        onlineViewersTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, version == self.generation else { return }
+                do {
+                    let (data, _) = try await self.bridgeRequest(path: "online-viewers")
+                    try Task.checkCancellation()
+                    guard version == self.generation else { return }
+                    let payload = try JSONDecoder().decode(OnlineViewersPayload.self, from: data)
+                    if payload.ok, let total = payload.total, !total.isEmpty {
+                        self.detailPanel.setOnlineViewers(total)
+                    }
+                } catch {
+                    // 保留上次在线人数，等待下一轮刷新
+                }
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+        }
+    }
+
+    @objc func exportSubtitleSrt() {
+        exportSubtitles(asSrt: true)
+    }
+
+    @objc func exportSubtitleTxt() {
+        exportSubtitles(asSrt: false)
+    }
+
+    private func exportSubtitles(asSrt: Bool) {
+        let lan = activePrimarySubtitleLan ?? subtitleTracks.first?.lan
+        guard let targetLan = lan, !targetLan.isEmpty else {
+            showBriefToast("当前没有可导出的字幕轨道")
+            return
+        }
+        let version = generation
+        let videoTitle = (descriptor?.title ?? "subtitle")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = asSrt ? "srt" : "txt"
+        let suggestedName = "\(videoTitle.isEmpty ? "subtitle" : videoTitle)-\(targetLan).\(ext)"
+
+        let presentSavePanel: ([SubtitleCue]) -> Void = { [weak self] cues in
+            guard let self, version == self.generation else { return }
+            if cues.isEmpty {
+                self.showBriefToast("当前字幕轨道为空")
+                return
+            }
+            let content = asSrt ? SubtitleOverlay.formatSrt(cues) : SubtitleOverlay.formatTxt(cues)
+            let panel = NSSavePanel()
+            panel.title = asSrt ? "导出字幕（SRT）" : "导出字幕（TXT）"
+            panel.nameFieldStringValue = suggestedName
+            panel.canCreateDirectories = true
+            panel.isExtensionHidden = false
+            let finish: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+                guard resp == .OK, let url = panel.url else { return }
+                do {
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                    self?.showBriefToast("已导出字幕：\(url.lastPathComponent)")
+                } catch {
+                    self?.showBriefToast("字幕导出失败：\(error.localizedDescription)")
+                }
+            }
+            if let win = self.window {
+                panel.beginSheetModal(for: win, completionHandler: finish)
+            } else {
+                finish(panel.runModal())
+            }
+        }
+
+        if activePrimarySubtitleLan == targetLan && !subtitleOverlay.currentPrimaryCues.isEmpty {
+            presentSavePanel(subtitleOverlay.currentPrimaryCues)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let encoded = targetLan.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? targetLan
+                let (data, _) = try await self.bridgeRequest(path: "subtitle-cues?lan=\(encoded)")
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(SubtitleCuePayload.self, from: data)
+                presentSavePanel(payload.cues)
+            } catch {
+                guard version == self.generation else { return }
+                self.showBriefToast("加载字幕失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     func setNativeLegibleSelection(enabled: Bool) {
@@ -2000,6 +2036,55 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
 
+    @objc func refreshLiveStream() {
+        guard !isLiveRefreshing,
+              let cur = descriptor,
+              let rawUrl = cur.liveDanmakuUrl,
+              let base = URL(string: rawUrl),
+              base.scheme == "http", base.host == "127.0.0.1",
+              let token = cur.liveDanmakuToken,
+              let url = URL(string: "live-danmaku/playinfo?qn=\(cur.qualityQn ?? 0)", relativeTo: base) else { return }
+        isLiveRefreshing = true
+        updateButtons()
+        showBriefToast("正在刷新直播画面…")
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isLiveRefreshing = false
+                self.updateButtons()
+            }
+            do {
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 15
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                let (data, response) = try await URLSession.shared.data(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200...299).contains(code) else {
+                    self.showBriefToast("刷新直播失败 (\(code))")
+                    return
+                }
+                let info = try JSONDecoder().decode(LivePlayInfoResponse.self, from: data)
+                guard info.ok, let nextUrl = info.url, !nextUrl.isEmpty else {
+                    self.showBriefToast(info.error ?? "刷新直播失败")
+                    return
+                }
+                let lines = (info.lines?.isEmpty == false) ? info.lines! : [nextUrl]
+                self.liveAllLines = lines
+                self.currentLiveLineIndex = 0
+                var updated = cur
+                updated.videoUrl = lines[0]
+                updated.backupUrls = Array(lines.dropFirst())
+                updated.qualityQn = info.actualQn ?? cur.qualityQn
+                if let qs = info.qualities, !qs.isEmpty { updated.qualityOptions = qs }
+                self.load(updated, preserveLiveDanmaku: true)
+                self.showBriefToast("直播画面已刷新")
+            } catch {
+                self.showBriefToast("刷新直播失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     @objc func changeLiveLine(_ sender: NSMenuItem) {
         let idx = sender.tag
         guard let cur = descriptor, idx >= 0, idx < liveAllLines.count else { return }
@@ -2073,6 +2158,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
     @objc func changeRate(_ sender: NSMenuItem) {
+        guard descriptor?.liveDanmakuUrl == nil else { return }
         playbackRate = Float(sender.tag) / 100; player.defaultRate = playbackRate; if player.rate != 0 { player.rate = playbackRate }
         rateButton.title = sender.tag == 100 ? "1×" : "\(Double(sender.tag) / 100)×"
         for item in sender.menu?.items ?? [] { item.state = item === sender ? .on : .off }
@@ -2154,16 +2240,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         liveChatButton.layer?.backgroundColor = liveDrawerActive ? pink.withAlphaComponent(0.22).cgColor : NSColor.white.withAlphaComponent(0.08).cgColor
         selectButton.isHidden = !hasBridge
         nextButton.isHidden = !hasBridge
+        liveRefreshButton.isHidden = !isLiveMode
+        rateButton.isHidden = isLiveMode
         detailsButton.isHidden = !hasBridge
         commentsButton.isHidden = !hasBridge
         rotateButton.isHidden = false
         qualityButton.isHidden = isAudioOnlyMode || (descriptor?.qualityOptions?.isEmpty ?? true)
         listenOverlay.frame = view.bounds
-        sponsorMarkersBar.isHidden = chromeHidden || sponsorSegments.isEmpty
-        sponsorMarkersBar.frame = NSRect(x: 24, y: 60, width: max(80, videoWidth - 48), height: 4)
-        refreshSponsorMarkers()
         volumeOsd.frame = NSRect(x: floor((videoWidth - 136) / 2), y: floor((bounds.height - 46) / 2), width: 136, height: 46)
-        sponsorSkipBanner.frame = NSRect(x: 20, y: max(80, bounds.height - 84), width: 310, height: 40)
         if let toolbar {
             toolbar.layoutSubtreeIfNeeded()
             let toolbarContentWidth = max(120, ceil(toolbar.fittingSize.width))
@@ -2204,6 +2288,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         let isLiveMode = descriptor?.liveDanmakuUrl != nil
         let enabled = descriptor?.bridgeUrl != nil && !navigationBusy
         selectButton.isEnabled = enabled; nextButton.isEnabled = enabled; detailsButton.isEnabled = enabled; commentsButton.isEnabled = enabled
+        liveRefreshButton.isEnabled = isLiveMode && !isLiveRefreshing
         edgeToggle.isEnabled = isLiveMode || picker != nil || enabled
         edgeToggle.isHidden = isLiveMode ? false : (chromeHidden || descriptor?.bridgeUrl == nil)
     }
@@ -2520,6 +2605,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 while !Task.isCancelled && dmVersion == self.danmakuGeneration {
                     do {
                         guard let url = URL(string: "live-danmaku?after=\(seq)", relativeTo: base) else { break }
+                        let reqOptionsVersion = self.danmakuOptionsVersion
                         var request = URLRequest(url: url)
                         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                         let (data, response) = try await session.data(for: request)
@@ -2531,6 +2617,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                         }
                         let batch = try JSONDecoder().decode(LiveDanmakuBatch.self, from: data)
                         seq = batch.nextSeq
+                        let acceptServerOptions = (reqOptionsVersion == self.danmakuOptionsVersion)
+                        if acceptServerOptions {
+                            self.danmakuOverlay.syncLiveOptions(batch.options)
+                        }
                         self.danmakuButton.toolTip = "\(batch.status)；显示范围、字号、透明度与屏蔽规则可在主程序设置中调整"
                         self.liveDanmakuPanel.updateStatus(connected: batch.connected, status: batch.status)
                         if let room = batch.room {
@@ -2542,7 +2632,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                         if !batch.items.isEmpty {
                             self.liveDanmakuPanel.append(batch.items)
                             if self.danmakuOverlay.enabled {
-                                self.danmakuOverlay.pushLive(batch.items, options: batch.options)
+                                self.danmakuOverlay.pushLive(batch.items, options: acceptServerOptions ? batch.options : nil)
                             }
                         }
                     } catch is CancellationError {
@@ -3217,20 +3307,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 updateSubtitleButtonStyle()
             }
         }
-        if player.timeControlStatus == .playing, let duration = player.currentItem?.duration.seconds, duration.isFinite,
-           let segment = sponsorSegments.first(where: { seg in
-               let segId = seg.uuid ?? "\(seg.start)-\(seg.end)"
-               return seg.start.isFinite && seg.end.isFinite && seg.start >= 0 && seg.end > seg.start && seg.end <= duration
-                   && time.seconds >= seg.start && time.seconds < seg.end
-                   && !handledSponsorUuids.contains(segId)
-           }) {
-            let segId = segment.uuid ?? "\(segment.start)-\(segment.end)"
-            handledSponsorUuids.insert(segId)
-            lastSkipEnd = segment.end
-            lastSkippedSegment = segment
-            player.seek(to: CMTime(seconds: segment.end, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-            showSponsorSkipBanner(segment)
-        }
         if danmakuSelfTest && danmakuLoaded && !danmakuScreenshotSaved && time.seconds >= 1.6 && danmakuOverlay.drawnCount > 0,
            let path = ProcessInfo.processInfo.environment["BILIDESK_DANMAKU_SCREENSHOT"],
            let png = danmakuOverlay.snapshotPNG() { try? png.write(to: URL(fileURLWithPath: path)); danmakuScreenshotSaved = true }
@@ -3336,10 +3412,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         generation += 1
         danmakuGeneration += 1
         navigationTask?.cancel()
-        sponsorTask?.cancel()
         danmakuTask?.cancel()
         subtitleListTask?.cancel()
         subtitleCueTask?.cancel()
+        onlineViewersTask?.cancel()
         detailLoadTask?.cancel()
         pickerLoadTask?.cancel()
         for pending in coverTasks.values { pending.cancel() }; coverTasks.removeAll()

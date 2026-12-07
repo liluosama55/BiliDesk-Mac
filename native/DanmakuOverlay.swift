@@ -8,7 +8,7 @@ struct DanmakuEntry: Decodable {
     var mode: Int
     var color: UInt32
 }
-struct DanmakuOptions: Decodable {
+struct DanmakuOptions: Decodable, Equatable {
     var areaPercent: Int
     var opacityPercent: Int
     var fontScalePercent: Int
@@ -327,15 +327,35 @@ final class DanmakuOverlay: NSView {
     var currentOptions: DanmakuOptions { options }
 
     func updateOptions(_ newOptions: DanmakuOptions) {
+        let oldSpeedLevel = options.speedLevel
         options = newOptions
         if var existing = source {
             existing.options = newOptions
             source = existing
         }
+        let now = isLiveMode ? currentContentTime() : max(0, player?.currentTime().seconds ?? max(0, clock))
+        if isLiveMode && newOptions.speedLevel != oldSpeedLevel && bounds.width > 0 {
+            let fixedDur = fixedDurationSeconds()
+            liveGlyphs = liveGlyphs.compactMap { item in
+                let g = item.glyph
+                if now >= g.end { return nil }
+                let oldTotal = max(0.05, g.end - g.start)
+                let p = max(0, min(0.999, (now - g.start) / oldTotal))
+                let newDur = (g.mode == 4 || g.mode == 5) ? fixedDur : scrollDurationSeconds(for: g.width)
+                let newStart = now - p * newDur
+                let newEnd = newStart + newDur
+                let updated = Glyph(start: newStart, end: newEnd, text: g.text, width: g.width, height: g.height, y: g.y, mode: g.mode)
+                return LiveGlyph(id: item.id, glyph: updated)
+            }
+        }
         scheduledSize = .zero
         clearActiveLayersOnly()
-        let now = isLiveMode ? currentContentTime() : max(0, player?.currentTime().seconds ?? max(0, clock))
         render(time: now, force: true)
+    }
+
+    func syncLiveOptions(_ newOptions: DanmakuOptions) {
+        guard isLiveMode, newOptions != options else { return }
+        updateOptions(newOptions)
     }
 
     private func clearActiveLayersOnly() {
@@ -386,9 +406,10 @@ final class DanmakuOverlay: NSView {
         return Self.fixedSecondsByLevel[lvl]
     }
 
-    func pushLive(_ items: [LiveDanmakuItem], options: DanmakuOptions) {
+    func pushLive(_ items: [LiveDanmakuItem], options: DanmakuOptions? = nil) {
         guard isLiveMode else { return }
-        self.options = options
+        if let options { self.options = options }
+        let options = self.options
         guard bounds.width > 0, bounds.height > 0, !items.isEmpty else { return }
         if !contentClockInitialized {
             let rate: Double = (player?.rate ?? 1) != 0 ? 1.0 : 0.0

@@ -229,6 +229,30 @@ public sealed class LiveDanmakuBridge : IDisposable
                 });
                 return;
             }
+            if (req.HttpMethod == "POST" && req.Url?.AbsolutePath == "/live-danmaku/settings")
+            {
+                if (req.ContentLength64 > 4096)
+                {
+                    res.StatusCode = 400;
+                    await WriteJsonAsync(res, new { ok = false, error = "弹幕设置请求长度错误" });
+                    return;
+                }
+                using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                var rawBody = await reader.ReadToEndAsync(cancel.Token);
+                using var doc = JsonDocument.Parse(rawBody);
+                var root = doc.RootElement;
+                var s = SettingsStore.Instance;
+                if (root.TryGetProperty("enabled", out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuEnabled = el.GetBoolean();
+                if (root.TryGetProperty("areaPercent", out var ap) && ap.TryGetInt32(out var apv)) s.DanmakuAreaPercent = Math.Clamp(apv, 25, 100);
+                if (root.TryGetProperty("opacityPercent", out var op) && op.TryGetInt32(out var opv)) s.DanmakuOpacityPercent = Math.Clamp(opv, 20, 100);
+                if (root.TryGetProperty("fontScalePercent", out var fs) && fs.TryGetInt32(out var fsv)) s.DanmakuFontScalePercent = Math.Clamp(fsv, 50, 300);
+                if (root.TryGetProperty("speedLevel", out var sp) && sp.TryGetInt32(out var spv)) s.DanmakuSpeedLevel = Math.Clamp(spv, 0, 4);
+                if (root.TryGetProperty("colorful", out var cl) && cl.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuColorful = cl.GetBoolean();
+                s.SaveDebounced();
+                s.NotifyDanmakuChanged();
+                await WriteJsonAsync(res, new { ok = true, options = CurrentOptions() });
+                return;
+            }
             if (req.HttpMethod == "POST" && req.Url?.AbsolutePath == "/live-danmaku/send")
             {
                 using var reader = new StreamReader(req.InputStream, Encoding.UTF8);

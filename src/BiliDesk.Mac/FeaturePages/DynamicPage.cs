@@ -925,7 +925,7 @@ public sealed partial class FeaturePages
                     var rowStack = new StackPanel { Spacing = 4 };
                     var meta = $"{(item.IsPinned ? "[置顶] " : "")}{item.UserName} {item.LevelText}{(item.IsUp ? " [UP]" : "")} · {item.RcTime}";
                     rowStack.Children.Add(Text(meta, 11.5));
-                    rowStack.Children.Add(DynamicCommentsWindow.BuildRichCommentBody(item, 12.5, MainOwner, scope.Cancel.Token));
+                    rowStack.Children.Add(DynamicCommentsWindow.BuildRichCommentBody(item, 12.5, MainOwner, scope.Cancel.Token, mid => _ = ShowSpaceDialog(mid)));
 
                     var actRow = new WrapPanel();
                     var lkBtn = new Button { Content = (item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount, Padding = new Thickness(7, 2), FontSize = 11, Margin = new Thickness(0, 0, 6, 2) };

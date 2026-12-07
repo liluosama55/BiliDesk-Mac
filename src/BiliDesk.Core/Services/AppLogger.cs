@@ -168,7 +168,6 @@ public static class AppLogger
                 s.PlayerChromeHideSeconds,
                 s.MacShortVideoCache,
                 s.MacReportCloudHistory,
-                s.SponsorBlockEnabled,
                 s.CloseToTray,
                 LoggedIn = SessionManager.Instance.HasLogin
             };

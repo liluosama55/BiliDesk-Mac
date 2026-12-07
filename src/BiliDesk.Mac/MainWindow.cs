@@ -200,6 +200,7 @@ public sealed class MainWindow : Window
         MacTheme.StyleWindow(this, extendTitleBar: true);
         MacTheme.Changed += RefreshNavPalette;
         FilterService.Instance.Changed += ApplyFilterToCurrentWall;
+        VideoCardControl.PreviewShotFetcher = async bvid => (await api.GetVideoShotByBvidAsync(bvid)).info;
 
         searchKindIndex = Math.Clamp(SettingsStore.Instance.LastSearchKind, 0, 3);
         FontFamily = new FontFamily("PingFang SC, -apple-system, Helvetica Neue, Arial");
@@ -1419,6 +1420,70 @@ public sealed class MainWindow : Window
         catch (Exception ex) { NotifyToast("解析搜索输入失败：" + ex.Message); }
     }
 
+    private string playAllOrder = "asc"; // asc / desc / shuffle
+
+    private string PlayAllOrderLabel() => playAllOrder switch
+    {
+        "desc" => "倒序播放",
+        "shuffle" => "随机播放",
+        _ => "顺序播放"
+    };
+
+    private List<VideoItem> ApplyPlayAllOrder(IEnumerable<VideoItem> source)
+    {
+        var list = source.Where(v => !string.IsNullOrWhiteSpace(v.Bvid)).ToList();
+        if (playAllOrder == "desc") list.Reverse();
+        else if (playAllOrder == "shuffle")
+        {
+            var rng = Random.Shared;
+            for (int i = list.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (list[i], list[j]) = (list[j], list[i]);
+            }
+        }
+        return list;
+    }
+
+    private void AddPlayAllControls(Panel bar, Func<Task> onPlayAll, Action rebuildBar)
+    {
+        var playAll = new Button { Content = "▶ 播放全部", Padding = new Thickness(12, 5) };
+        playAll.Classes.Add("accent-btn");
+        playAll.Click += async (_, _) => await onPlayAll();
+        bar.Children.Add(playAll);
+
+        var orderBtn = new Button { Content = $"顺序：{PlayAllOrderLabel()} ▾", Padding = new Thickness(11, 5) };
+        orderBtn.Classes.Add("glass-chip");
+        var flyout = new MenuFlyout();
+        foreach (var (key, label) in new[] { ("asc", "顺序播放"), ("desc", "倒序播放"), ("shuffle", "随机播放") })
+        {
+            var k = key;
+            var mi = new MenuItem { Header = (playAllOrder == k ? "✓ " : "   ") + label };
+            mi.Click += (_, _) =>
+            {
+                playAllOrder = k;
+                rebuildBar();
+                NotifyToast($"播放全部顺序已切换为：{PlayAllOrderLabel()}");
+            };
+            flyout.Items.Add(mi);
+        }
+        orderBtn.Flyout = flyout;
+        bar.Children.Add(orderBtn);
+    }
+
+    private void RebuildWatchLaterBar()
+    {
+        favFolderBar.Children.Clear();
+        if (section != "稍后再看" || visibleItems.Count == 0) { favFolderBar.IsVisible = false; return; }
+        AddPlayAllControls(favFolderBar, async () =>
+        {
+            var ordered = ApplyPlayAllOrder(visibleItems);
+            if (ordered.Count == 0) { NotifyToast("稍后再看列表为空"); return; }
+            await StartPlaybackAsync(null, folderTitle: $"稍后再看（{PlayAllOrderLabel()}）", initialQueue: ordered);
+        }, RebuildWatchLaterBar);
+        favFolderBar.IsVisible = true;
+    }
+
     private void RebuildFavFolderBar()
     {
         favFolderBar.Children.Clear();
@@ -1442,12 +1507,34 @@ public sealed class MainWindow : Window
         }
         if (selectedFolderId.HasValue)
         {
-            var playAll = new Button { Content = "▶ 一键顺序播放", Padding = new Thickness(12, 5) };
-            playAll.Classes.Add("accent-btn");
             long fid = selectedFolderId.Value;
             string ftitle = selectedFolderTitle;
-            playAll.Click += async (_, _) => await StartPlaybackAsync(null, fid, ftitle);
-            favFolderBar.Children.Add(playAll);
+            AddPlayAllControls(favFolderBar, async () =>
+            {
+                if (playAllOrder == "asc")
+                {
+                    await StartPlaybackAsync(null, fid, ftitle);
+                    return;
+                }
+                NotifyToast($"正在加载收藏夹「{ftitle}」全部视频…");
+                var all = new List<VideoItem>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int pn = 1; pn <= 25; pn++)
+                {
+                    var res = await api.GetFavResourcesAsync(fid, pn);
+                    if (!res.ok) { NotifyToast(res.err ?? "读取收藏夹失败"); return; }
+                    if (res.items is not null)
+                    {
+                        foreach (var item in res.items)
+                            if (!string.IsNullOrWhiteSpace(item.Bvid) && seen.Add(item.Bvid))
+                                all.Add(item);
+                    }
+                    if (!res.hasMore || (res.items?.Count ?? 0) == 0) break;
+                }
+                var ordered = ApplyPlayAllOrder(all);
+                if (ordered.Count == 0) { NotifyToast("收藏夹没有可播放的视频"); return; }
+                await StartPlaybackAsync(null, folderTitle: $"{ftitle}（{PlayAllOrderLabel()}）", initialQueue: ordered);
+            }, RebuildFavFolderBar);
         }
         favFolderBar.IsVisible = true;
     }
@@ -1654,6 +1741,7 @@ public sealed class MainWindow : Window
                 if (renderedKeys.Add(ItemDedupKey(item))) visibleItems.Add(item);
             }
             hasMorePages = more;
+            if (section == "稍后再看") RebuildWatchLaterBar();
             editBar.IsVisible = (section == "历史" && !historyLiveMode) || section == "稍后再看" || (section == "收藏" && selectedFolderId.HasValue);
             ShowCards(visibleItems, token);
             wallEndStatus.Text = visibleItems.Count > 0
@@ -1930,15 +2018,15 @@ public sealed class MainWindow : Window
         finally { openingPlayer = false; }
     }
 
-    private async Task StartPlaybackAsync(string? bvid, long? folderId = null, string? folderTitle = null)
+    private async Task StartPlaybackAsync(string? bvid, long? folderId = null, string? folderTitle = null, IReadOnlyList<VideoItem>? initialQueue = null)
     {
         if (openingPlayer) return;
         openingPlayer = true;
-        NotifyToast(folderId.HasValue ? "正在创建收藏夹连播队列…" : "正在获取视频与播放地址…");
+        NotifyToast(folderId.HasValue || initialQueue is not null ? "正在创建播放全部队列…" : "正在获取视频与播放地址…");
         PlaybackBridge? bridge = null; string? path = null;
         try
         {
-            var session = PlaybackSession.ForApi(api, QualityPreference.RequestQn(SettingsStore.Instance.PreferredQualityQn), folderId, folderTitle);
+            var session = PlaybackSession.ForApi(api, QualityPreference.RequestQn(SettingsStore.Instance.PreferredQualityQn), folderId, folderTitle, initialQueue);
             var descriptor = await session.StartAsync(bvid);
             bridge = new PlaybackBridge(
                 session,

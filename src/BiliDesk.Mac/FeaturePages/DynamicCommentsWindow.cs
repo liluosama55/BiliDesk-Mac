@@ -48,67 +48,101 @@ public sealed class DynamicCommentsWindow : Window
     }
 
     /// <summary>
-    /// 渲染带 B 站表情（[doge]、[大哭] 等内联图片）与评论附图的富文本评论内容。
+    /// 渲染带 B 站表情（[doge]、[大哭] 等内联图片）、@提及直达 UP 主页与评论附图的富文本评论内容。
     /// </summary>
-    public static Control BuildRichCommentBody(CommentItem item, double fontSize, Window? owner, CancellationToken token = default)
+    public static Control BuildRichCommentBody(CommentItem item, double fontSize, Window? owner, CancellationToken token = default, Action<long>? onOpenSpace = null)
     {
         var tb = new TextBlock
         {
             FontSize = fontSize,
-            LineHeight = fontSize + 7,
             TextWrapping = TextWrapping.Wrap
         };
+        string lhKey = fontSize >= 13.8 ? "BodyLineHeight14" : fontSize >= 13.0 ? "BodyLineHeight13" : "BodyLineHeight12";
+        tb[!TextBlock.LineHeightProperty] = new DynamicResourceExtension(lhKey);
         tb[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("HeadingBrush");
 
         string text = item.Content ?? "";
-        if (item.Emotes.Count == 0 || string.IsNullOrEmpty(text))
+        var tokenPatterns = new List<string>();
+        foreach (var k in item.Emotes.Keys.Where(k => !string.IsNullOrEmpty(k)))
+            tokenPatterns.Add(k);
+        var atTokens = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (onOpenSpace is not null && item.AtNameToMid.Count > 0)
+        {
+            foreach (var kv in item.AtNameToMid)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value > 0)
+                {
+                    var atTok = "@" + kv.Key;
+                    if (text.Contains(atTok, StringComparison.Ordinal))
+                    {
+                        atTokens[atTok] = kv.Value;
+                        tokenPatterns.Add(atTok);
+                    }
+                }
+            }
+        }
+
+        if (tokenPatterns.Count == 0 || string.IsNullOrEmpty(text))
         {
             tb.Text = text;
         }
         else
         {
-            var keys = item.Emotes.Keys
-                .Where(k => !string.IsNullOrEmpty(k))
+            var keys = tokenPatterns
+                .Distinct(StringComparer.Ordinal)
                 .OrderByDescending(k => k.Length)
                 .Select(Regex.Escape)
                 .ToArray();
-            if (keys.Length == 0)
+            var rx = new Regex(string.Join("|", keys), RegexOptions.CultureInvariant);
+            var inlines = tb.Inlines ??= new InlineCollection();
+            int pos = 0;
+            foreach (Match m in rx.Matches(text))
             {
-                tb.Text = text;
-            }
-            else
-            {
-                var rx = new Regex(string.Join("|", keys), RegexOptions.CultureInvariant);
-                var inlines = tb.Inlines ??= new InlineCollection();
-                int pos = 0;
-                foreach (Match m in rx.Matches(text))
+                if (m.Index > pos)
+                    inlines.Add(new Run(text[pos..m.Index]));
+                if (item.Emotes.TryGetValue(m.Value, out var emote) && !string.IsNullOrWhiteSpace(emote.Url))
                 {
-                    if (m.Index > pos)
-                        inlines.Add(new Run(text[pos..m.Index]));
-                    if (item.Emotes.TryGetValue(m.Value, out var emote) && !string.IsNullOrWhiteSpace(emote.Url))
+                    double dim = emote.Size >= 2 ? Math.Max(34, fontSize * 2.6) : Math.Max(18, fontSize * 1.45);
+                    var img = new Image
                     {
-                        double dim = emote.Size >= 2 ? Math.Max(34, fontSize * 2.6) : Math.Max(18, fontSize * 1.45);
-                        var img = new Image
-                        {
-                            Width = dim,
-                            Height = dim,
-                            Stretch = Stretch.Uniform,
-                            Margin = new Thickness(1, 0, 1, -3),
-                            VerticalAlignment = VerticalAlignment.Center
-                        };
-                        ToolTip.SetTip(img, m.Value);
-                        _ = CoverLoader.LoadAsync(emote.Url, img, decodeWidth: (int)(dim * 2), token: token);
-                        inlines.Add(new InlineUIContainer { Child = img, BaselineAlignment = BaselineAlignment.Center });
-                    }
-                    else
-                    {
-                        inlines.Add(new Run(m.Value));
-                    }
-                    pos = m.Index + m.Length;
+                        Width = dim,
+                        Height = dim,
+                        Stretch = Stretch.Uniform,
+                        Margin = new Thickness(1, 0, 1, -3),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    ToolTip.SetTip(img, m.Value);
+                    _ = CoverLoader.LoadAsync(emote.Url, img, decodeWidth: (int)(dim * 2), token: token);
+                    inlines.Add(new InlineUIContainer { Child = img, BaselineAlignment = BaselineAlignment.Center });
                 }
-                if (pos < text.Length)
-                    inlines.Add(new Run(text[pos..]));
+                else if (onOpenSpace is not null && atTokens.TryGetValue(m.Value, out var mentionMid))
+                {
+                    long targetMid = mentionMid;
+                    var linkBtn = new Button
+                    {
+                        Content = m.Value,
+                        Padding = new Thickness(2, 0),
+                        MinHeight = 0,
+                        MinWidth = 0,
+                        FontSize = fontSize,
+                        FontWeight = FontWeight.Medium,
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
+                    };
+                    linkBtn[!Button.ForegroundProperty] = new DynamicResourceExtension("AccentBrush");
+                    ToolTip.SetTip(linkBtn, $"打开 {m.Value} 的个人空间");
+                    linkBtn.Click += (_, _) => onOpenSpace(targetMid);
+                    inlines.Add(new InlineUIContainer { Child = linkBtn, BaselineAlignment = BaselineAlignment.Baseline });
+                }
+                else
+                {
+                    inlines.Add(new Run(m.Value));
+                }
+                pos = m.Index + m.Length;
             }
+            if (pos < text.Length)
+                inlines.Add(new Run(text[pos..]));
         }
 
         if (item.Pictures.Count == 0)

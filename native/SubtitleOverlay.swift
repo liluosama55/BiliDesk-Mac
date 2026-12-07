@@ -41,6 +41,8 @@ final class SubtitleOverlay: NSView {
     private var lastPrimaryText = ""
     private var lastSecondaryText = ""
 
+    var currentPrimaryCues: [SubtitleCue] { primaryCues }
+
     var enabled = false {
         didSet {
             if !enabled {
@@ -253,5 +255,38 @@ final class SubtitleOverlay: NSView {
         }
         if lines.isEmpty { return "" }
         return lines.reversed().joined(separator: "\n")
+    }
+
+    static func formatSrt(_ cues: [SubtitleCue]) -> String {
+        let sorted = cues.sorted { $0.from < $1.from }
+        var lines: [String] = []
+        lines.reserveCapacity(sorted.count * 4)
+        for (idx, cue) in sorted.enumerated() {
+            let text = cue.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            lines.append("\(idx + 1)")
+            lines.append("\(formatSrtTimestamp(cue.from)) --> \(formatSrtTimestamp(max(cue.from, cue.to)))")
+            lines.append(text)
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func formatTxt(_ cues: [SubtitleCue]) -> String {
+        let sorted = cues.sorted { $0.from < $1.from }
+        return sorted
+            .map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func formatSrtTimestamp(_ seconds: Double) -> String {
+        let totalMs = max(0, Int((seconds * 1000.0).rounded()))
+        let ms = totalMs % 1000
+        let totalSec = totalMs / 1000
+        let s = totalSec % 60
+        let m = (totalSec / 60) % 60
+        let h = totalSec / 3600
+        return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
     }
 }

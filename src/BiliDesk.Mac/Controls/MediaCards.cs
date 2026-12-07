@@ -9,6 +9,8 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
@@ -33,10 +35,20 @@ public sealed record VideoCardActions(
 /// </summary>
 public sealed class VideoCardControl : Border
 {
+    public static Func<string, Task<VideoShotInfo?>>? PreviewShotFetcher;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Bitmap> SpriteSheetCache = new(StringComparer.Ordinal);
+
     public VideoItem Item { get; }
     private readonly Border _coverFrame;
     private readonly Image _image;
+    private readonly Image _previewImage;
+    private readonly Border _previewBar;
     private readonly Grid _badgesOverlay;
+    private CancellationTokenSource? _hoverCts;
+    private VideoShotInfo? _previewShot;
+    private Bitmap? _previewSheet;
+    private bool _pointerScrubbing;
+    private int _previewFrameCount;
     private readonly Border _progressFill;
     private readonly TextBlock _titleBlock;
     private readonly TextBlock _authorBlock;
@@ -190,9 +202,27 @@ public sealed class VideoCardControl : Border
             Child = _selectCheck
         };
 
+        _previewImage = new Image
+        {
+            Stretch = Stretch.UniformToFill,
+            IsVisible = false,
+            IsHitTestVisible = false
+        };
+        _previewBar = new Border
+        {
+            Height = 3,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Background = MacTheme.BrushOf("AccentBrush"),
+            IsVisible = false,
+            IsHitTestVisible = false
+        };
+
         var coverGrid = new Grid { ClipToBounds = true };
         coverGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
         coverGrid.Children.Add(_image);
+        coverGrid.Children.Add(_previewImage);
+        coverGrid.Children.Add(_previewBar);
         coverGrid.Children.Add(_badgesOverlay);
         if (item.HasWatchProgress)
         {
@@ -347,7 +377,7 @@ public sealed class VideoCardControl : Border
 
         ToolTip.SetTip(this, cleanTitle);
 
-        // Hover: zoom cover + fade cover badges + show Watch Later quick button
+        // Hover: zoom cover + fade cover badges + show Watch Later quick button + silent frame preview
         PointerEntered += (_, _) =>
         {
             if (!SettingsStore.Instance.MacReduceMotion)
@@ -361,9 +391,28 @@ public sealed class VideoCardControl : Border
                 _watchLaterBtn.Opacity = 1;
                 _watchLaterBtn.IsHitTestVisible = true;
             }
+            if (!item.IsLive && !_selectable && !string.IsNullOrWhiteSpace(item.Bvid) && PreviewShotFetcher is not null)
+            {
+                StartHoverPreview(item.Bvid);
+            }
+        };
+        PointerMoved += (_, e) =>
+        {
+            if (_previewImage.IsVisible && _previewShot is not null && _previewSheet is not null && _previewFrameCount > 0 && _coverFrame.Bounds.Width > 10)
+            {
+                var pt = e.GetPosition(_coverFrame);
+                if (pt.Y >= 0 && pt.Y <= _coverFrame.Bounds.Height)
+                {
+                    _pointerScrubbing = true;
+                    double ratio = Math.Clamp(pt.X / _coverFrame.Bounds.Width, 0.0, 0.999);
+                    int frameIdx = Math.Clamp((int)(ratio * _previewFrameCount), 0, _previewFrameCount - 1);
+                    ShowPreviewFrame(frameIdx, ratio);
+                }
+            }
         };
         PointerExited += (_, _) =>
         {
+            StopHoverPreview();
             _coverScale.ScaleX = 1.0;
             _coverScale.ScaleY = 1.0;
             _badgesOverlay.Opacity = 1;
@@ -373,6 +422,7 @@ public sealed class VideoCardControl : Border
                 _watchLaterBtn.IsHitTestVisible = false;
             }
         };
+        DetachedFromVisualTree += (_, _) => StopHoverPreview();
 
         // Click card → toggle selection (in edit mode) OR play video
         PointerPressed += async (_, e) =>
@@ -456,6 +506,109 @@ public sealed class VideoCardControl : Border
             VerticalAlignment = VerticalAlignment.Center
         });
         return row;
+    }
+
+    private void StartHoverPreview(string bvid)
+    {
+        StopHoverPreview();
+        var cts = new CancellationTokenSource();
+        _hoverCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(420, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || PreviewShotFetcher is null) return;
+                var shot = _previewShot ?? await PreviewShotFetcher(bvid).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || shot is null || !shot.IsUsable || shot.ImageUrls.Count == 0) return;
+
+                string sheetUrl = shot.ImageUrls[0];
+                Bitmap? sheet = _previewSheet;
+                if (sheet is null && !SpriteSheetCache.TryGetValue(sheetUrl, out sheet))
+                {
+                    var bytes = await CoverLoader.FetchRawBytesAsync(sheetUrl, ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested || bytes is null || bytes.Length == 0) return;
+                    using var ms = new MemoryStream(bytes);
+                    sheet = new Bitmap(ms);
+                    if (SpriteSheetCache.Count >= 32) SpriteSheetCache.Clear();
+                    SpriteSheetCache[sheetUrl] = sheet;
+                }
+                if (ct.IsCancellationRequested || sheet is null) return;
+
+                int cols = Math.Max(1, shot.XLen);
+                int rows = Math.Max(1, shot.YLen);
+                int xSize = Math.Max(1, shot.XSize);
+                int ySize = Math.Max(1, shot.YSize);
+                int maxColsByPx = Math.Max(1, sheet.PixelSize.Width / xSize);
+                int maxRowsByPx = Math.Max(1, sheet.PixelSize.Height / ySize);
+                int usableCols = Math.Min(cols, maxColsByPx);
+                int usableRows = Math.Min(rows, maxRowsByPx);
+                int maxFrames = usableCols * usableRows;
+                int count = shot.IndexSeconds.Count > 0 ? Math.Min(shot.IndexSeconds.Count, maxFrames) : maxFrames;
+                if (count <= 0) return;
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (ct.IsCancellationRequested) return;
+                    _previewShot = shot;
+                    _previewSheet = sheet;
+                    _previewFrameCount = count;
+                    _pointerScrubbing = false;
+                    _previewImage.IsVisible = true;
+                    _previewBar.IsVisible = true;
+                    ShowPreviewFrame(0, 0.05);
+                });
+
+                int idx = 1;
+                while (!ct.IsCancellationRequested)
+                {
+                    await Task.Delay(650, ct).ConfigureAwait(false);
+                    if (ct.IsCancellationRequested) break;
+                    int next = idx % count;
+                    idx++;
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        if (ct.IsCancellationRequested || _pointerScrubbing || !_previewImage.IsVisible) return;
+                        double ratio = count > 1 ? (double)next / (count - 1) : 1.0;
+                        ShowPreviewFrame(next, Math.Max(0.05, ratio));
+                    });
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+
+    private void ShowPreviewFrame(int frameIndex, double progressRatio)
+    {
+        if (_previewShot is null || _previewSheet is null) return;
+        int cols = Math.Max(1, _previewShot.XLen);
+        int xSize = Math.Max(1, _previewShot.XSize);
+        int ySize = Math.Max(1, _previewShot.YSize);
+        int col = frameIndex % cols;
+        int row = frameIndex / cols;
+        int px = col * xSize;
+        int py = row * ySize;
+        if (px + xSize > _previewSheet.PixelSize.Width || py + ySize > _previewSheet.PixelSize.Height) return;
+        _previewImage.Source = new CroppedBitmap(_previewSheet, new PixelRect(px, py, xSize, ySize));
+        double w = _coverFrame.Bounds.Width > 0 ? _coverFrame.Bounds.Width : _coverFrame.Width;
+        if (w > 0) _previewBar.Width = Math.Max(6, Math.Round(w * Math.Clamp(progressRatio, 0, 1)));
+    }
+
+    private void StopHoverPreview()
+    {
+        if (_hoverCts is not null)
+        {
+            try { _hoverCts.Cancel(); } catch { }
+            _hoverCts.Dispose();
+            _hoverCts = null;
+        }
+        _pointerScrubbing = false;
+        _previewImage.IsVisible = false;
+        _previewImage.Source = null;
+        _previewBar.IsVisible = false;
     }
 
     protected override Size MeasureOverride(Size availableSize)

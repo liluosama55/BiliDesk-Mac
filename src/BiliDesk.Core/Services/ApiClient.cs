@@ -969,6 +969,30 @@ public class ApiClient : IDisposable
         }
     }
 
+    /// <summary>获取当前视频实时在线观看人数（/x/player/online/total）。</summary>
+    public async Task<(bool ok, string? total)> GetOnlineViewersAsync(string bvid, long cid, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(bvid) || cid <= 0) return (false, null);
+        try
+        {
+            var url = $"https://api.bilibili.com/x/player/online/total?bvid={Uri.EscapeDataString(bvid)}&cid={cid}";
+            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return (false, null);
+            var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (GetInt(root, "code") != 0) return (false, null);
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+                return (false, null);
+            var total = GetStr(data, "total");
+            if (string.IsNullOrWhiteSpace(total)) total = GetStr(data, "count");
+            if (string.IsNullOrWhiteSpace(total)) return (false, null);
+            return (true, total.Trim());
+        }
+        catch (OperationCanceledException) { return (false, null); }
+        catch { return (false, null); }
+    }
+
     // ---------------------------------------------------------------- 视频合集
 
     /// <summary>
@@ -4020,6 +4044,32 @@ public class ApiClient : IDisposable
             }
         }
 
+        if (c.ValueKind == JsonValueKind.Object)
+        {
+            if (c.TryGetProperty("at_name_to_mid", out var atMap) && atMap.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var kv in atMap.EnumerateObject())
+                {
+                    var mid = kv.Value.ValueKind == JsonValueKind.Number
+                        ? (kv.Value.TryGetInt64(out var mv) ? mv : 0)
+                        : (long.TryParse(kv.Value.GetString(), out var mp) ? mp : 0);
+                    if (!string.IsNullOrWhiteSpace(kv.Name) && mid > 0)
+                        item.AtNameToMid[kv.Name] = mid;
+                }
+            }
+            if (c.TryGetProperty("members", out var members) && members.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var mem in members.EnumerateArray())
+                {
+                    if (mem.ValueKind != JsonValueKind.Object) continue;
+                    var uname = GetStr(mem, "uname");
+                    var mid = GetLongLoose(mem, "mid");
+                    if (!string.IsNullOrWhiteSpace(uname) && mid > 0 && !item.AtNameToMid.ContainsKey(uname))
+                        item.AtNameToMid[uname] = mid;
+                }
+            }
+        }
+
         item.Ctime = GetLongSafe(e, "ctime");
         item.RcTime = item.Ctime > 0
             ? DateTimeOffset.FromUnixTimeSeconds(item.Ctime).LocalDateTime.ToString("yyyy-MM-dd HH:mm")
@@ -6308,6 +6358,57 @@ public class ApiClient : IDisposable
             if (!info.IsUsable) return (false, "无视频快照", null);
             if (_videoShotCache.Count >= 64) _videoShotCache.Clear();
             _videoShotCache[key] = info;
+            return (true, null, info);
+        }
+        catch { return (false, "获取视频快照失败", null); }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VideoShotInfo> _bvidShotCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>按 BV 号获取视频卡片悬停预览雪碧图（静音帧预览，不打断当前播放声音）。</summary>
+    public async Task<(bool ok, string? err, VideoShotInfo? info)> GetVideoShotByBvidAsync(string bvid)
+    {
+        if (string.IsNullOrWhiteSpace(bvid)) return (false, "缺少 BV 号", null);
+        if (_bvidShotCache.TryGetValue(bvid, out var cached)) return (true, null, cached);
+        try
+        {
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/player/videoshot",
+                new Dictionary<string, string>
+                {
+                    ["bvid"] = bvid,
+                    ["index"] = "1"
+                });
+            if (code != 0 || data is null) return (false, msg ?? "无视频快照", null);
+            var d = data.Value;
+            var urls = new List<string>();
+            if (d.TryGetProperty("image", out var imgs) && imgs.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var it in imgs.EnumerateArray())
+                {
+                    if (it.ValueKind != JsonValueKind.String) continue;
+                    var u = VideoThumbnailMap.NormalizeSpriteUrl(it.GetString());
+                    if (u.Length > 0) urls.Add(u);
+                }
+            }
+            var rawIdx = new List<int>();
+            if (d.TryGetProperty("index", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var it in arr.EnumerateArray())
+                    rawIdx.Add(it.ValueKind == JsonValueKind.Number && it.TryGetInt32(out var v) ? v : 0);
+            }
+            var info = new VideoShotInfo
+            {
+                ImageUrls = urls,
+                IndexSeconds = VideoThumbnailMap.FrameTimestamps(rawIdx),
+                XLen = GetIntSafe(d, "img_x_len"),
+                YLen = GetIntSafe(d, "img_y_len"),
+                XSize = GetIntSafe(d, "img_x_size"),
+                YSize = GetIntSafe(d, "img_y_size")
+            };
+            if (!info.IsUsable) return (false, "无视频快照", null);
+            if (_bvidShotCache.Count >= 96) _bvidShotCache.Clear();
+            _bvidShotCache[bvid] = info;
             return (true, null, info);
         }
         catch { return (false, "获取视频快照失败", null); }

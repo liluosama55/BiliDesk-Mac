@@ -20,7 +20,6 @@ public sealed class SettingsStore : AppSettings
     private CancellationTokenSource? _debounceCts;
 
     public event Action? DanmakuSettingsChanged;
-    public event Action? SponsorBlockChanged;
     public event Action? LayoutChanged;
     public event Action? CdnChanged;
     public event Action? DownloadDirChanged;
@@ -45,6 +44,7 @@ public sealed class SettingsStore : AppSettings
     public void Sanitize()
     {
         UiScalePercent = Math.Clamp(UiScalePercent, 80, 150);
+        UiLineHeightPercent = Math.Clamp(UiLineHeightPercent, 85, 140);
         CardColumns = CardColumns is 0 ? 0 : Math.Clamp(CardColumns, 2, 8);
         PlayerVolume = Math.Clamp(PlayerVolume, 0, 100);
         PlayerChromeHideSeconds = Math.Round(Math.Clamp(PlayerChromeHideSeconds, 0.5, 8.0), 1);
@@ -54,7 +54,6 @@ public sealed class SettingsStore : AppSettings
         DanmakuFontScalePercent = Math.Clamp(DanmakuFontScalePercent, 50, 300);
         DanmakuSpeedLevel = Math.Clamp(DanmakuSpeedLevel, 0, 4);
         PreferredQualityQn = QualityPreference.Normalize(PreferredQualityQn);
-        SponsorBlockCategories = SponsorCategories.Sanitize(SponsorBlockCategories);
         if (CdnOption.ById(CdnManualId) is null) CdnManualId = CdnOption.Fallback.Id;
         if (!Enum.IsDefined(typeof(AppTheme), ThemeMode)) ThemeMode = AppTheme.System;
         if (!Enum.IsDefined(typeof(CdnSelectMode), CdnMode)) CdnMode = CdnSelectMode.Auto;
@@ -114,7 +113,6 @@ public sealed class SettingsStore : AppSettings
     public void Flush() => Save();
 
     public void NotifyDanmakuChanged() => DanmakuSettingsChanged?.Invoke();
-    public void NotifySponsorBlockChanged() => SponsorBlockChanged?.Invoke();
     public void NotifyLayoutChanged() => LayoutChanged?.Invoke();
     public void NotifyDownloadDirChanged() => DownloadDirChanged?.Invoke();
     public void NotifyCdnChanged()

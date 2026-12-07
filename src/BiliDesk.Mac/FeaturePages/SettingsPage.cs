@@ -12,7 +12,7 @@ namespace BiliDesk.Mac;
 
 /// <summary>
 /// Embedded 4-tab Settings view matching upstream SettingsPage (通用 / 播放与弹幕 / 数据与缓存 / 关于与更新)
-/// with instant-apply controls, accent presets + system follow, CardColumns, CDN speed test, and SponsorBlock checkboxes.
+/// with instant-apply controls, accent presets + system follow, CardColumns, and CDN speed test.
 /// </summary>
 public sealed class SettingsView : Grid
 {
@@ -283,10 +283,58 @@ public sealed class SettingsView : Grid
         fontRow.Children.Add(fontPickerLine);
         fontRow.Children.Add(fontCustomLine);
 
+        // Text line height presets + live preview
+        var lhPresets = new (int Pct, string Name)[] { (90, "紧凑 90%"), (100, "标准 100%"), (115, "宽松 115%"), (130, "舒展 130%") };
+        var lhButtons = new List<(int Pct, Button Btn)>();
+        var lhRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var lhPreviewText = new TextBlock
+        {
+            Text = "行距实时预览：BiliDesk for Mac 专注纯净、流畅的 B 站桌面端观影与评论阅读体验。切换上方档位可立即查看多行评论、私信与简介文本的行间距变化。",
+            FontSize = 13.5,
+            TextWrapping = TextWrapping.Wrap
+        };
+        lhPreviewText[!TextBlock.LineHeightProperty] = new DynamicResourceExtension("BodyLineHeight13");
+        lhPreviewText[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("MutedBrush");
+        var lhPreviewCard = new Border
+        {
+            Padding = new Thickness(12, 9),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            Child = lhPreviewText
+        };
+        lhPreviewCard[!Border.BackgroundProperty] = new DynamicResourceExtension("SubtleBackground");
+        lhPreviewCard[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+        void SyncLhButtons()
+        {
+            foreach (var (pct, btn) in lhButtons)
+            {
+                bool active = Math.Abs(s.UiLineHeightPercent - pct) <= 4;
+                btn.Classes.Set("accent-btn", active);
+            }
+        }
+        foreach (var (pct, name) in lhPresets)
+        {
+            int p = pct;
+            var b = new Button { Content = name, Padding = new Thickness(10, 4) };
+            b.Click += (_, _) =>
+            {
+                s.UiLineHeightPercent = p;
+                s.Save();
+                MacTheme.ApplyLineHeight();
+                SyncLhButtons();
+            };
+            lhButtons.Add((p, b));
+            lhRow.Children.Add(b);
+        }
+        SyncLhButtons();
+
         root.Children.Add(SectionCard("外观与布局",
             SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
+            SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
+            lhPreviewCard,
             SettingRow("自定义字体", "选择系统已安装字体或手动输入字体名称，实时生效", fontRow),
             SettingRow("减少动画", "关闭应用页面与卡片过渡动画，保留系统窗口动画", reduceMotion),
             Label("主题强调色（支持预设、跟随系统或自定义 HEX）", 13.5, true),
@@ -489,41 +537,6 @@ public sealed class SettingsView : Grid
             dmFlags,
             ruleCountLbl,
             kwBox));
-
-        // SponsorBlock checkboxes
-        var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };
-        var sbSelected = SponsorBlockService.SplitCsv(s.SponsorBlockCategories);
-        var sbWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 14, LineSpacing = 8, IsEnabled = s.SponsorBlockEnabled };
-        foreach (var cat in BiliDesk.Services.SponsorCategories.All)
-        {
-            var c = cat;
-            var dot = new Border { Width = 9, Height = 9, CornerRadius = new CornerRadius(5), Background = Brush.Parse(c.ColorHex), VerticalAlignment = VerticalAlignment.Center };
-            var lbl = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-            lbl.Children.Add(dot);
-            lbl.Children.Add(new TextBlock { Text = c.Label, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
-            var cb = new CheckBox { Content = lbl, IsChecked = sbSelected.Contains(c.Id) };
-            ToolTip.SetTip(cb, c.Description);
-            cb.IsCheckedChanged += (_, _) =>
-            {
-                if (cb.IsChecked == true) sbSelected.Add(c.Id);
-                else sbSelected.Remove(c.Id);
-                s.SponsorBlockCategories = BiliDesk.Services.SponsorCategories.Sanitize(string.Join(",", sbSelected));
-                s.Save();
-                s.NotifySponsorBlockChanged();
-            };
-            sbWrap.Children.Add(cb);
-        }
-        sbEnabled.IsCheckedChanged += (_, _) =>
-        {
-            s.SponsorBlockEnabled = sbEnabled.IsChecked == true;
-            sbWrap.IsEnabled = s.SponsorBlockEnabled;
-            s.Save();
-            s.NotifySponsorBlockChanged();
-        };
-
-        root.Children.Add(SectionCard("SponsorBlock 社区跳过标注",
-            SettingRow("启用自动跳过赞助片段", "开启后会向第三方 www.bsbsb.top 查询当前视频 BV 号；支持播放器内一键撤回", sbEnabled),
-            sbWrap));
 
         return root;
     }

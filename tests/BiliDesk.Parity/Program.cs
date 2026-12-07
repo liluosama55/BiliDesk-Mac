@@ -86,18 +86,6 @@ try {
         downloads.RemoveRecord(id); Check("downloads-remove-record-keeps-media",downloads.Snapshot().Count == 0 && File.Exists(Path.Combine(downloads.Folder(done),"video.mp4")));
         handler.Fail = true; var failedId = downloads.Add("BV1TgN8zdEim",18,"失败重试",64); await Wait(failedId,d => d.State.StartsWith("失败")); await Task.Delay(50); handler.Fail = false; downloads.Retry(failedId); await Wait(failedId,d => d.State == "已完成"); Check("downloads-expired-url-retry",true);
     }
-    using (var handler = new SponsorFixtureHandler()) using (var http = new HttpClient(handler)) {
-        bool old = settings.SponsorBlockEnabled; string oldCategories = settings.SponsorBlockCategories;
-        try {
-            var sponsor = new SponsorBlockService(http); settings.SponsorBlockEnabled = false;
-            Check("sponsor-disabled-zero-network",(await sponsor.GetSegmentsAsync("BV1TgN8zdEim",17)).Count == 0 && handler.Requests == 0);
-            settings.SponsorBlockEnabled = true; settings.SponsorBlockCategories = "sponsor";
-            var segments = await sponsor.GetSegmentsAsync("BV1TgN8zdEim",17);
-            Check("sponsor-cid-category-votes-range-filter",segments.Count == 1 && segments[0].StartSec == 5 && segments[0].EndSec == 8);
-            await sponsor.GetSegmentsAsync("BV1TgN8zdEim",17); Check("sponsor-query-cache",handler.Requests == 1);
-            settings.SponsorBlockEnabled = false; await sponsor.GetSegmentsAsync("BV1TgN8zdEim",17); Check("sponsor-disable-overrides-cache",handler.Requests == 1);
-        } finally { settings.SponsorBlockEnabled = old; settings.SponsorBlockCategories = oldCategories; }
-    }
     if (args.Contains("--native")) {
         var cookieInfo = new ProcessStartInfo(Path.GetFullPath("native/build/BiliDeskPlayer")) { UseShellExecute = false,RedirectStandardOutput = true,RedirectStandardError = true }; cookieInfo.ArgumentList.Add("--self-test-web-login"); using (var cookies = Process.Start(cookieInfo)!) { string result = await cookies.StandardOutput.ReadToEndAsync(); await cookies.WaitForExitAsync(); Check("native-web-login-cookie-domain-boundary",cookies.ExitCode == 0 && result.Contains("true")); }
         var media = Path.GetFullPath("native/build/self-test.mp4");
@@ -149,17 +137,6 @@ try {
 finally { Directory.Delete(data,true); }
 Console.WriteLine("Failures: " + failures);
 return failures == 0 ? 0 : 1;
-
-sealed class SponsorFixtureHandler : HttpMessageHandler
-{
-    public int Requests;
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken)
-    {
-        Requests++;
-        string json = """[{"cid":"17","category":"sponsor","actionType":"skip","segment":[5,8],"votes":2},{"cid":"18","category":"sponsor","actionType":"skip","segment":[1,4]},{"cid":"17","category":"intro","actionType":"skip","segment":[1,4]},{"cid":"17","category":"sponsor","actionType":"skip","segment":[-2,4]},{"cid":"17","category":"sponsor","actionType":"skip","segment":[2,4],"votes":-1}]""";
-        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) });
-    }
-}
 
 sealed class DownloadFixtureHandler : HttpMessageHandler
 {

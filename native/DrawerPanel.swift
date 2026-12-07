@@ -160,6 +160,7 @@ struct CommentEntry: Decodable {
     var replyCount: Int
     var emotes: [String: CommentEmoteEntry]?
     var pictures: [String]?
+    var atNameToMid: [String: Int64]?
     var replies: [CommentEntry]?
 }
 
@@ -183,10 +184,12 @@ final class FlippedView: NSView {
 @MainActor
 final class TimestampTextView: NSTextView, NSTextViewDelegate {
     var onSeek: ((Double, String) -> Void)?
+    var onOpenSpace: ((Int64) -> Void)?
     private static let timeRegex = try? NSRegularExpression(pattern: "(?<![0-9:])(\\d{1,2})[：:](\\d{2})(?:[：:](\\d{2}))?(?![0-9:])")
 
-    init(text: String, fontSize: CGFloat = 12.5, textColor: NSColor = NSColor.white.withAlphaComponent(0.92), maxSeconds: Double = .infinity, onSeek: ((Double, String) -> Void)?) {
+    init(text: String, fontSize: CGFloat = 12.5, textColor: NSColor = NSColor.white.withAlphaComponent(0.92), maxSeconds: Double = .infinity, atNameToMid: [String: Int64]? = nil, onOpenSpace: ((Int64) -> Void)? = nil, onSeek: ((Double, String) -> Void)?) {
         self.onSeek = onSeek
+        self.onOpenSpace = onOpenSpace
         super.init(frame: .zero, textContainer: nil)
         let container = NSTextContainer(size: NSSize(width: 280, height: CGFloat.greatestFiniteMagnitude))
         container.widthTracksTextView = true
@@ -208,12 +211,12 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
             .foregroundColor: NSColor(calibratedRed: 0.42, green: 0.78, blue: 1.0, alpha: 1.0),
             .cursor: NSCursor.pointingHand
         ]
-        setRichText(text, fontSize: fontSize, textColor: textColor, maxSeconds: maxSeconds)
+        setRichText(text, fontSize: fontSize, textColor: textColor, maxSeconds: maxSeconds, atNameToMid: atNameToMid)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func setRichText(_ text: String, fontSize: CGFloat, textColor: NSColor, maxSeconds: Double) {
+    func setRichText(_ text: String, fontSize: CGFloat, textColor: NSColor, maxSeconds: Double, atNameToMid: [String: Int64]? = nil) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
         let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
@@ -245,6 +248,25 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
                     .link: url,
                     .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
                 ], range: m.range)
+            }
+        }
+        if let atMap = atNameToMid, !atMap.isEmpty {
+            let sortedNames = atMap.keys.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+            for uname in sortedNames {
+                guard let mid = atMap[uname], mid > 0, let url = URL(string: "bilidesk-space://\(mid)") else { continue }
+                let token = "@\(uname)"
+                var searchLoc = 0
+                while searchLoc < ns.length {
+                    let r = ns.range(of: token, options: [], range: NSRange(location: searchLoc, length: ns.length - searchLoc))
+                    if r.location == NSNotFound { break }
+                    if attr.attribute(.link, at: r.location, effectiveRange: nil) == nil {
+                        attr.addAttributes([
+                            .link: url,
+                            .font: NSFont.systemFont(ofSize: fontSize, weight: .medium)
+                        ], range: r)
+                    }
+                    searchLoc = r.location + r.length
+                }
             }
         }
         textStorage?.setAttributedString(attr)
@@ -327,6 +349,10 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let label = comps?.queryItems?.first(where: { $0.name == "label" })?.value ?? "\(Int(secs))s"
             onSeek?(secs, label)
+            return true
+        }
+        if let url = link as? URL, url.scheme == "bilidesk-space", let host = url.host, let mid = Int64(host), mid > 0 {
+            onOpenSpace?(mid)
             return true
         }
         return false
@@ -430,6 +456,8 @@ final class DetailPanelView: NSView {
     private let stack = NSStackView()
     private let loadingLabel = NSTextField(labelWithString: "正在加载视频简介…")
     private var detail: VideoDetailPayload?
+    private var onlineViewersText: String?
+    private weak var statsLabelRef: NSTextField?
     private var descExpanded = false
     private var avatarTask: Task<Void, Never>?
 
@@ -442,6 +470,27 @@ final class DetailPanelView: NSView {
     var onSeek: ((Double, String) -> Void)!
     var onToast: ((String) -> Void)!
     var maxDurationSeconds: Double = .infinity
+
+    func setOnlineViewers(_ text: String?) {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        onlineViewersText = (trimmed?.isEmpty == false) ? trimmed : nil
+        if let d = detail {
+            statsLabelRef?.stringValue = buildStatsString(d)
+        }
+    }
+
+    private func buildStatsString(_ d: VideoDetailPayload) -> String {
+        var parts: [String] = [
+            "\(formatCompactCount(d.viewCount)) 播放",
+            "\(formatCompactCount(d.danmakuCount)) 弹幕",
+            formatPubdate(d.pubdate)
+        ]
+        if let online = onlineViewersText, !online.isEmpty {
+            parts.append("\(online) 人正在看")
+        }
+        parts.append(d.bvid)
+        return parts.filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -574,16 +623,11 @@ final class DetailPanelView: NSView {
         stack.addArrangedSubview(titleLabel)
         titleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        let stats = [
-            "\(formatCompactCount(d.viewCount)) 播放",
-            "\(formatCompactCount(d.danmakuCount)) 弹幕",
-            formatPubdate(d.pubdate),
-            d.bvid
-        ].filter { !$0.isEmpty }.joined(separator: "  ·  ")
-        let statsLabel = NSTextField(labelWithString: stats)
+        let statsLabel = NSTextField(labelWithString: buildStatsString(d))
         statsLabel.font = .systemFont(ofSize: 11)
         statsLabel.textColor = .secondaryLabelColor
         statsLabel.lineBreakMode = .byTruncatingTail
+        statsLabelRef = statsLabel
         stack.addArrangedSubview(statsLabel)
 
         // 3. 官方 App 风格 4 格互动栏
@@ -1312,7 +1356,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         metaLabel.textColor = .secondaryLabelColor
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let bodyView = TimestampTextView(text: item.content, fontSize: isSub ? 12 : 12.5, maxSeconds: maxDurationSeconds, onSeek: onSeek)
+        let bodyView = TimestampTextView(text: item.content, fontSize: isSub ? 12 : 12.5, maxSeconds: maxDurationSeconds, atNameToMid: item.atNameToMid, onOpenSpace: onOpenSpace, onSeek: onSeek)
         bodyView.translatesAutoresizingMaskIntoConstraints = false
         if let emotes = item.emotes, !emotes.isEmpty {
             bodyView.applyEmotes(emotes, fontSize: isSub ? 12 : 12.5, loadImage: loadImage)

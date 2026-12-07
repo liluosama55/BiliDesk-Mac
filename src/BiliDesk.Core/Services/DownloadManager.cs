@@ -6,7 +6,7 @@ namespace BiliDesk.Services;
 
 public sealed record DownloadEntry(string Id, string Bvid, long Cid, string Title, int Quality, string Root,
     string State = "等待", long Received = 0, long Total = 0, bool HasAudio = false,
-    bool ExactQuality = false, int ActualQuality = 0, string? Error = null, string? ExportPath = null);
+    bool ExactQuality = false, int ActualQuality = 0, string? Error = null, string? ExportPath = null, string? CoverUrl = null);
 
 /// <summary>Private metadata contains IDs and local paths only, never signed URLs or cookies.</summary>
 public sealed class DownloadManager
@@ -52,14 +52,16 @@ public sealed class DownloadManager
         lock (gate) { int at = entries.FindIndex(x => x.Id == id); if (at < 0) return; entries[at] = change(entries[at]); if (save) Save(); }
         Changed?.Invoke();
     }
-    public string Add(string bvid,long cid,string title,int quality,bool exactQuality = false)
+    public string Add(string bvid,long cid,string title,int quality,bool exactQuality = false,string? coverUrl = null)
     {
         if (cid <= 0 || string.IsNullOrWhiteSpace(bvid)) throw new ArgumentException("缺少视频或分P编号");
         if (exactQuality && quality <= 0) throw new ArgumentException("请指定下载画质");
         string id = Guid.NewGuid().ToString("N"), root = Path.Combine(AppPaths.DownloadDir,"BiliDesk");
-        lock (gate) { entries.Insert(0,new(id,bvid,cid,title,quality,root,ExactQuality:exactQuality)); Save(); }
+        lock (gate) { entries.Insert(0,new(id,bvid,cid,title,quality,root,ExactQuality:exactQuality,CoverUrl:coverUrl)); Save(); }
         Retry(id); return id;
     }
+    public bool IsRunning(string id) => running.ContainsKey(id);
+    public int ActiveCount => running.Count;
     public void Retry(string id)
     {
         var entry = Snapshot().FirstOrDefault(x => x.Id == id); if (entry is null || entry.State == "已完成") return;

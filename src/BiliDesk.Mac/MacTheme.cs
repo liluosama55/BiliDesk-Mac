@@ -243,6 +243,21 @@ public static class MacTheme
         }
     }
 
+    public static double BodyLineHeight(double fontSize)
+    {
+        double factor = Math.Clamp(SettingsStore.Instance.UiLineHeightPercent, 85, 140) / 100.0;
+        return Math.Round(fontSize * 1.48 * factor, 1);
+    }
+
+    public static void ApplyLineHeight()
+    {
+        if (Application.Current is not { } app) return;
+        app.Resources["BodyLineHeight12"] = BodyLineHeight(12.5);
+        app.Resources["BodyLineHeight13"] = BodyLineHeight(13.5);
+        app.Resources["BodyLineHeight14"] = BodyLineHeight(14.0);
+        app.Resources["BodyLineHeight15"] = BodyLineHeight(15.0);
+    }
+
     public static void Apply()
     {
         if (Application.Current is not { } app) return;
@@ -254,6 +269,7 @@ public static class MacTheme
         };
         ApplyScale();
         ApplyFont();
+        ApplyLineHeight();
         UpdatePalette();
     }
 

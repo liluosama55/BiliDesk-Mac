@@ -39,10 +39,18 @@ public sealed class PlaybackSession
     private long lastCloudReportPos = -10;
 
     public PlaybackSession(Func<string, Task<VideoDetail>> detail, Func<string, long, Task<PlaybackDescriptor>> resolve,
-        Func<string, Task<SeasonInfo?>> season, Func<int, Task<FavoritePage>>? favorites = null, string queueTitle = "收藏夹", Func<long,long,long,Task>? report = null, Func<string,long,int,Task<PlaybackDescriptor>>? qualityResolver = null)
-    { this.detail = detail; this.resolve = resolve; this.season = season; this.favorites = favorites; this.queueTitle = queueTitle; this.report = report; this.qualityResolver = qualityResolver; }
+        Func<string, Task<SeasonInfo?>> season, Func<int, Task<FavoritePage>>? favorites = null, string queueTitle = "收藏夹", Func<long,long,long,Task>? report = null, Func<string,long,int,Task<PlaybackDescriptor>>? qualityResolver = null, IReadOnlyList<VideoItem>? initialQueue = null)
+    {
+        this.detail = detail; this.resolve = resolve; this.season = season; this.favorites = favorites; this.queueTitle = queueTitle; this.report = report; this.qualityResolver = qualityResolver;
+        if (initialQueue is not null)
+        {
+            foreach (var item in initialQueue)
+                if (!string.IsNullOrWhiteSpace(item.Bvid) && queueKeys.Add(item.Bvid))
+                    queue.Add(item);
+        }
+    }
 
-    public static PlaybackSession ForApi(ApiClient api, int quality, long? folderId = null, string? folderTitle = null)
+    public static PlaybackSession ForApi(ApiClient api, int quality, long? folderId = null, string? folderTitle = null, IReadOnlyList<VideoItem>? initialQueue = null)
     {
         int selected = quality;
         async Task<PlaybackDescriptor> Resolve(string bvid,long cid,int qn) {
@@ -56,7 +64,7 @@ public sealed class PlaybackSession
             (bvid,cid) => Resolve(bvid,cid,selected),
             async bvid => { var r = await api.GetSeasonAsync(bvid); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取合集失败"); return r.data; },
             folderId.HasValue ? async pn => { var r = await api.GetFavResourcesAsync(folderId.Value,pn); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取收藏夹失败"); return new FavoritePage(r.items ?? new(),r.hasMore); } : null,
-            folderTitle ?? "收藏夹",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },Resolve);
+            folderTitle ?? "播放列表",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },Resolve, initialQueue);
     }
 
     public async Task<PlaybackDescriptor> SwitchAudioModeAsync(string bvid, long reportedCid, bool audioOnly, long position)
@@ -122,11 +130,14 @@ public sealed class PlaybackSession
         await gate.WaitAsync();
         try
         {
-            if (favorites is not null)
+            if (favorites is not null || queue.Count > 0)
             {
-                await FetchPageAsync();
-                await EnsureQueueIndexAsync(0);
-                if (queue.Count == 0) throw new InvalidOperationException("收藏夹没有可播放的视频");
+                if (favorites is not null && queue.Count == 0)
+                {
+                    await FetchPageAsync();
+                    await EnsureQueueIndexAsync(0);
+                }
+                if (queue.Count == 0) throw new InvalidOperationException("列表中没有可播放的视频");
                 Exception? lastError = null;
                 int maxTries = Math.Min(queue.Count, 5);
                 for (int i = 0; i < maxTries; i++)
@@ -134,7 +145,7 @@ public sealed class PlaybackSession
                     try { return await SwitchAsync(queue[i].Bvid, null, true, i); }
                     catch (Exception ex) { lastError = ex; }
                 }
-                throw lastError ?? new InvalidOperationException("收藏夹中没有可解析播放的视频");
+                throw lastError ?? new InvalidOperationException("列表中没有可解析播放的视频");
             }
             if (string.IsNullOrWhiteSpace(bvid)) throw new InvalidOperationException("缺少视频编号");
             return await SwitchAsync(bvid, null, false, 0);
@@ -183,10 +194,19 @@ public sealed class PlaybackSession
             // Complete an API-truncated season before exposing its selection list.
             if (current.Season is { } s && s.EpCount > s.Episodes.Count && completedSeasonBvid != current.Bvid)
             { current.Season = await season(current.Bvid) ?? current.Season; completedSeasonBvid = current.Bvid; }
-            var groups = new List<NavigationGroup> { new("parts", "当前视频 · 分 P", Parts.Select((p, i) => new NavigationItem(i, $"P{p.Page} · {p.DisplayTitle}", p.Cid == cid, current.Pic, current.Owner, p.Duration)).ToList()) };
-            if (current.Season is { } seasonInfo && seasonInfo.Episodes.Count > 0)
-                groups.Add(new("season", "UP 主合集 · " + seasonInfo.Title, seasonInfo.Episodes.Select((e, i) => new NavigationItem(i, $"{i + 1}. {e.Title}", e.Bvid == current.Bvid, string.IsNullOrEmpty(e.Cover) && e.Bvid == current.Bvid ? current.Pic : e.Cover, current.Owner, e.DurationText)).ToList()));
-            if (inQueue) groups.Add(new("queue", "收藏夹队列 · " + queueTitle, queue.Select((v, i) => new NavigationItem(i, $"{i + 1}. {v.Title}", i == queueIndex, string.IsNullOrEmpty(v.Cover) && v.Bvid == current.Bvid ? current.Pic : v.Cover, v.Author, v.Duration)).ToList(), queueMore));
+            var groups = new List<NavigationGroup>();
+            if (inQueue)
+            {
+                groups.Add(new("queue", "播放队列 · " + queueTitle, queue.Select((v, i) => new NavigationItem(i, $"{i + 1}. {v.Title}", i == queueIndex, string.IsNullOrEmpty(v.Cover) && v.Bvid == current.Bvid ? current.Pic : v.Cover, v.Author, v.Duration)).ToList(), queueMore));
+                if (Parts.Count > 1)
+                    groups.Add(new("parts", "当前视频 · 分 P", Parts.Select((p, i) => new NavigationItem(i, $"P{p.Page} · {p.DisplayTitle}", p.Cid == cid, current.Pic, current.Owner, p.Duration)).ToList()));
+            }
+            else
+            {
+                groups.Add(new("parts", "当前视频 · 分 P", Parts.Select((p, i) => new NavigationItem(i, $"P{p.Page} · {p.DisplayTitle}", p.Cid == cid, current.Pic, current.Owner, p.Duration)).ToList()));
+                if (current.Season is { } seasonInfo && seasonInfo.Episodes.Count > 0)
+                    groups.Add(new("season", "UP 主合集 · " + seasonInfo.Title, seasonInfo.Episodes.Select((e, i) => new NavigationItem(i, $"{i + 1}. {e.Title}", e.Bvid == current.Bvid, string.IsNullOrEmpty(e.Cover) && e.Bvid == current.Bvid ? current.Pic : e.Cover, current.Owner, e.DurationText)).ToList()));
+            }
             return new(current.Title, current.Bvid, cid, inQueue, groups, Label);
         }
         finally { gate.Release(); }
@@ -382,9 +402,14 @@ public sealed class PlaybackBridge : IDisposable
                     : new List<SubtitleCue>();
                 result = new SubtitleCuePayload(track.lan, track.label, cues);
             }
-            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/sponsor") {
-                var state = await session.StateAsync(); var segments = await SponsorBlockService.Instance.GetSegmentsAsync(state.currentBvid,state.currentCid,stop.Token);
-                result = segments.Select(s => new { start = s.StartSec, end = s.EndSec, category = s.Category, label = SponsorCategories.LabelOf(s.Category), color = SponsorCategories.ColorOf(s.Category), uuid = s.Uuid }).ToArray();
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/online-viewers") {
+                var state = await session.StateAsync();
+                if (api is not null && !string.IsNullOrWhiteSpace(state.currentBvid) && state.currentCid > 0) {
+                    var (ok, total) = await api.GetOnlineViewersAsync(state.currentBvid, state.currentCid, stop.Token);
+                    result = new { ok, bvid = state.currentBvid, cid = state.currentCid, total = ok ? (total ?? "") : "" };
+                } else {
+                    result = new { ok = false, bvid = state.currentBvid, cid = state.currentCid, total = "" };
+                }
             }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/volume") {
                 if (r.ContentLength64 < 0 || r.ContentLength64 > 512) throw new ArgumentException("音量请求长度错误");
@@ -565,12 +590,14 @@ public sealed class PlaybackBridge : IDisposable
                     content = x.Content, likeCount = x.LikeCount, isLiked = x.IsLiked, isDisliked = x.IsDisliked, replyCount = x.ReplyCount,
                     emotes = x.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
                     pictures = x.Pictures.ToArray(),
+                    atNameToMid = x.AtNameToMid,
                     replies = x.Replies.Select(sub => new {
                         rpid = sub.Rpid, mid = sub.Mid, parentRpid = sub.ParentRpid, userName = sub.UserName, userFace = sub.UserFace, levelText = sub.LevelText,
                         isUp = sub.IsUp, isPinned = false, canDelete = sub.CanDelete, rcTime = sub.RcTime, location = sub.Location,
                         content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, isDisliked = sub.IsDisliked, replyCount = 0,
                         emotes = sub.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
-                        pictures = sub.Pictures.ToArray()
+                        pictures = sub.Pictures.ToArray(),
+                        atNameToMid = sub.AtNameToMid
                     }).ToArray()
                 };
                 result = new { aid = v.data.Aid, total = c.total, hasLogin = SessionManager.Instance.HasLogin, items = c.items.Select(MapComment).ToArray() };
@@ -590,7 +617,8 @@ public sealed class PlaybackBridge : IDisposable
                         isUp = sub.IsUp, isPinned = false, canDelete = sub.CanDelete, rcTime = sub.RcTime, location = sub.Location,
                         content = sub.Content, likeCount = sub.LikeCount, isLiked = sub.IsLiked, isDisliked = sub.IsDisliked, replyCount = 0,
                         emotes = sub.Emotes.ToDictionary(kv => kv.Key, kv => new { url = kv.Value.Url, size = kv.Value.Size }),
-                        pictures = sub.Pictures.ToArray()
+                        pictures = sub.Pictures.ToArray(),
+                        atNameToMid = sub.AtNameToMid
                     }).ToArray()
                 };
             }
