@@ -3,7 +3,7 @@ using BiliDesk.Helpers;
 using BiliDesk.Models;
 
 namespace BiliDesk.Services;
-public sealed record DanmakuEntry(double time,string text,int mode,uint color);
+public sealed record DanmakuEntry(double time,string text,int mode,uint color,string? dmid = null);
 public sealed record DanmakuOptions(int areaPercent,int opacityPercent,int fontScalePercent,int speedLevel,bool colorful);
 public sealed record DanmakuPayload(long cid,List<DanmakuEntry> items,DanmakuOptions options);
 
@@ -36,7 +36,8 @@ public static class DanmakuService
                 seen.TryGetValue(item.Text,out int count); if (count >= 4) continue; seen[item.Text] = count + 1;
             }
             if (item.Text.Length > 300) continue;
-            result.Add(new(item.Time,item.Text,item.Mode,settings.DanmakuColorful ? item.Color : 0xFFFFFF));
+            result.Add(new(item.Time,item.Text,item.Mode,settings.DanmakuColorful ? item.Color : 0xFFFFFF,
+                item.Dmid > 0 ? item.Dmid.ToString(System.Globalization.CultureInfo.InvariantCulture) : null));
             if (result.Count >= 6000) break;
         }
         return result;

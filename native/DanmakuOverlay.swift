@@ -8,6 +8,7 @@ struct DanmakuEntry: Decodable {
     var mode: Int
     var color: UInt32
     var isOwn: Bool? = nil
+    var dmid: String? = nil
 }
 struct DanmakuOptions: Decodable, Equatable {
     var areaPercent: Int
@@ -118,6 +119,7 @@ final class DanmakuOverlay: NSView {
         let y: CGFloat
         let mode: Int
         let isOwn: Bool
+        var entry: DanmakuEntry? = nil
         let timestampSeek: (seconds: Double, label: String)?
     }
     private struct LiveGlyph {
@@ -160,6 +162,7 @@ final class DanmakuOverlay: NSView {
             if enabled {
                 startClock()
             } else {
+                endHover()
                 stopClock()
             }
             render(time: max(0, currentContentTime()), force: true)
@@ -171,9 +174,169 @@ final class DanmakuOverlay: NSView {
     override var isOpaque: Bool { false }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { } // No AppKit text repainting/trails; GPU sublayers own the captions.
+    var onAction: ((String, [String: Any]) async throws -> Void)?
+    var onToast: ((String) -> Void)?
+    private let pill = NSView()
+    private let likeButton = NSButton()
+    private var liked = Set<String>()
+    private var pending = Set<String>()
+    private var reportMenu: NSMenu?
+    private var hover: (index: Int, rect: NSRect)?
+    var hoverFrame: NSRect? { pill.isHidden ? nil : pill.frame }
+
+    private func setupPill() {
+        pill.wantsLayer = true
+        pill.layer?.backgroundColor = NSColor(white: 0.07, alpha: 0.88).cgColor
+        pill.layer?.cornerRadius = 17
+        pill.layer?.borderWidth = 0.75
+        pill.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        pill.isHidden = true
+        addSubview(pill)
+        for (index, button) in [likeButton, NSButton(), NSButton()].enumerated() {
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 12, weight: .medium)
+            button.title = [" 点赞", " 复制", " 举报"][index]
+            button.image = NSImage(systemSymbolName: ["hand.thumbsup", "doc.on.doc", "exclamationmark.triangle"][index], accessibilityDescription: nil)
+            button.imagePosition = .imageLeading
+            button.contentTintColor = .white
+            button.tag = index
+            button.target = self
+            button.action = #selector(performAction(_:))
+            pill.addSubview(button)
+        }
+    }
+
+    private func refreshLike() {
+        let id = hover.flatMap { glyphs[$0.index].entry?.dmid } ?? ""
+        let selected = liked.contains(id)
+        likeButton.isEnabled = !pending.contains(id)
+        likeButton.image = NSImage(systemSymbolName: selected ? "hand.thumbsup.fill" : "hand.thumbsup", accessibilityDescription: nil)
+        likeButton.contentTintColor = selected ? NSColor(srgbRed: 1, green: 0.42, blue: 0.61, alpha: 1) : .white
+    }
+
+    // Layer-local time includes previous hover delays, unlike the shared media clock.
+    private func captionRect(_ index: Int, at now: Double) -> NSRect? {
+        guard let caption = activeLayers[index], glyphs.indices.contains(index) else { return nil }
+        let g = glyphs[index]
+        let t = caption.speed == 0 ? caption.timeOffset : now - caption.beginTime
+        guard t >= g.start, t < g.end else { return nil }
+        return NSRect(x: x(g, time: t), y: g.y, width: g.width, height: g.height).insetBy(dx: -padding, dy: -padding)
+    }
+
+    func trackHover(_ point: NSPoint, bottomInset: CGFloat = 0) {
+        guard reportMenu == nil else { return }
+        let limit = bounds.height - bottomInset
+        guard enabled, !isLiveMode, bounds.contains(point), point.y < limit, limit >= 42 else {
+            endHover()
+            return
+        }
+        if let hover {
+            if hover.rect.contains(point) || pill.frame.insetBy(dx: 0, dy: -5).contains(point) { return }
+            endHover()
+        }
+        let now = currentContentTime()
+        for (index, caption) in activeLayers {
+            guard let rect = captionRect(index, at: now), rect.contains(point) else { continue }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            caption.timeOffset = now - caption.beginTime
+            caption.speed = 0
+            caption.zPosition = 1
+            CATransaction.commit()
+            hover = (index, rect)
+            let w = min(212, bounds.width)
+            let left = min(bounds.width - w, max(0, rect.intersection(bounds).midX - w / 2))
+            let top = rect.maxY + 38 <= limit ? rect.maxY + 4 : max(0, min(limit - 34, rect.minY - 38))
+            pill.frame = NSRect(x: left, y: top, width: w, height: 34)
+            for (i, button) in pill.subviews.enumerated() {
+                button.frame = NSRect(x: CGFloat(i) * w / 3, y: 0, width: w / 3, height: 34)
+            }
+            refreshLike()
+            pill.isHidden = false
+            return
+        }
+    }
+
+    func endHover() {
+        reportMenu?.cancelTracking()
+        reportMenu = nil
+        if let hover, let caption = activeLayers[hover.index] {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            caption.beginTime = currentContentTime() - caption.timeOffset
+            caption.timeOffset = 0
+            caption.speed = 1
+            caption.zPosition = 0
+            CATransaction.commit()
+        }
+        hover = nil
+        pill.isHidden = true
+    }
+
+    func resetHoverForSeek() {
+        clearActiveLayersOnly()
+        clock = -1
+    }
+
+    @objc private func performAction(_ sender: NSButton) {
+        guard let hover, let entry = glyphs[hover.index].entry else { return }
+        if sender.tag == 1 {
+            NSPasteboard.general.clearContents()
+            let copied = NSPasteboard.general.setString(entry.text, forType: .string)
+            onToast?(copied ? "已复制弹幕" : "复制失败")
+        } else if sender.tag == 0 {
+            submit(reason: nil)
+        } else {
+            let menu = NSMenu()
+            for (reason, title) in [(1,"违法违禁"), (2,"色情低俗"), (9,"刷屏"), (7,"引战"), (8,"剧透"), (6,"垃圾广告"), (4,"人身攻击")] {
+                let item = menu.addItem(withTitle: title, action: #selector(report(_:)), keyEquivalent: "")
+                item.tag = reason
+                item.target = self
+            }
+            reportMenu = menu
+            menu.popUp(positioning: nil, at: .zero, in: sender)
+            reportMenu = nil
+            endHover()
+        }
+    }
+
+    @objc private func report(_ item: NSMenuItem) { submit(reason: item.tag) }
+
+    private func submit(reason: Int?) {
+        guard let hover, let cid = source?.cid, let id = glyphs[hover.index].entry?.dmid,
+              let value = Int64(id), value > 0 else { onToast?("这条弹幕暂无 ID，暂时只能复制"); return }
+        guard let onAction else { onToast?("请先登录主程序"); return }
+        var body: [String: Any] = ["cid": cid, "dmid": id]
+        let adding = !liked.contains(id)
+        if let reason {
+            body["reason"] = reason
+            body["content"] = ""
+        } else {
+            guard pending.insert(id).inserted else { return }
+            body["op"] = adding ? 1 : 2
+            refreshLike()
+        }
+        Task {
+            defer {
+                if reason == nil { pending.remove(id); refreshLike() }
+            }
+            do {
+                try await onAction(reason == nil ? "danmaku-like" : "danmaku-report", body)
+                guard source?.cid == cid else { return }
+                if reason != nil { onToast?("举报已提交") }
+                else if adding { liked.insert(id); onToast?("已点赞") }
+                else { liked.remove(id); onToast?("已取消点赞") }
+            } catch {
+                if source?.cid == cid { onToast?(error.localizedDescription) }
+            }
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard enabled, !isLiveMode, onSeekTimestamp != nil else { return nil }
+        guard enabled, !isLiveMode else { return nil }
         let local = convert(point, from: superview)
+        if !pill.isHidden, pill.frame.contains(local) { return pill.hitTest(local) }
+        guard onSeekTimestamp != nil else { return nil }
         return hitTimestampGlyph(at: local) != nil ? self : nil
     }
 
@@ -189,10 +352,7 @@ final class DanmakuOverlay: NSView {
         for idx in activeLayers.keys {
             guard idx >= 0 && idx < glyphs.count else { continue }
             let g = glyphs[idx]
-            guard g.timestampSeek != nil, now >= g.start && now < g.end else { continue }
-            let gx = x(g, time: now)
-            let rect = NSRect(x: gx - padding, y: g.y - padding, width: g.width + padding * 2, height: g.height + padding * 2)
-            if rect.contains(local) { return g }
+            if g.timestampSeek != nil, captionRect(idx, at: now)?.contains(local) == true { return g }
         }
         return nil
     }
@@ -237,6 +397,7 @@ final class DanmakuOverlay: NSView {
         contentLayer.speed = 0
         contentLayer.timeOffset = 0
         layer?.addSublayer(contentLayer)
+        setupPill()
     }
     required init?(coder: NSCoder) { super.init(coder: coder) }
     deinit { syncTimer?.invalidate() }
@@ -346,12 +507,14 @@ final class DanmakuOverlay: NSView {
             } else if targetRate == 0 {
                 // Paused: follow manual scrubbing immediately
                 if abs(raw - contentLayer.timeOffset) > 0.05 {
+                    resetHoverForSeek()
                     setContentClock(time: raw, rate: 0)
                 }
             } else {
                 // Playing: let GPU clock glide freely; only resync on seek / buffer stall (> 0.30s)
                 let cur = currentContentTime()
                 if abs(raw - cur) > 0.30 {
+                    resetHoverForSeek()
                     setContentClock(time: raw, rate: targetRate)
                 }
             }
@@ -418,6 +581,7 @@ final class DanmakuOverlay: NSView {
     }
 
     private func clearActiveLayersOnly() {
+        endHover()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in activeLayers.values { layer.removeFromSuperlayer() }
@@ -521,6 +685,8 @@ final class DanmakuOverlay: NSView {
     }
 
     func clear() {
+        endHover()
+        liked.removeAll()
         isLiveMode = false
         liveGlyphs.removeAll()
         liveReservations.removeAll()
@@ -601,7 +767,7 @@ final class DanmakuOverlay: NSView {
             let end = entry.time + duration
             reservations[row] = Reservation(mode: kind, ready: entry.time + Double((width + 30) / max(1, speed)), end: end)
             let seekInfo: (Double, String)? = tsMatch.map { ($0.seconds, $0.label) }
-            glyphs.append(Glyph(start: entry.time, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind, isOwn: isOwn, timestampSeek: seekInfo))
+            glyphs.append(Glyph(start: entry.time, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind, isOwn: isOwn, entry: entry, timestampSeek: seekInfo))
             maxLifetime = max(maxLifetime, duration)
         }
     }
@@ -767,6 +933,10 @@ final class DanmakuOverlay: NSView {
                 }
                 index -= 1
             }
+        }
+        // Keep paused and delayed captions even after their original schedule expires.
+        for (index, caption) in activeLayers where enabled && (caption.speed == 0 || caption.beginTime > 0) {
+            if caption.speed == 0 || clock - caption.beginTime < glyphs[index].end { visible.insert(index) }
         }
         for index in Array(activeLayers.keys) where !visible.contains(index) {
             activeLayers.removeValue(forKey: index)?.removeFromSuperlayer()

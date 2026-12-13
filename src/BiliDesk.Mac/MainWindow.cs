@@ -2227,10 +2227,13 @@ public sealed class MainWindow : Window
                 chromeHideSeconds: Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds, 0.5, 8.0),
                 chromeTheme: PlaybackSession.ResolveChromeTheme());
             liveBridge = new LiveDanmakuBridge(api, roomId);
-            descriptor = liveBridge.Attach(descriptor);
+            descriptor = liveBridge.Attach(descriptor).WithPlayerBar();
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write }; if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             await using (var stream = new FileStream(path, options)) await JsonSerializer.SerializeAsync(stream, descriptor);
-            var start = new ProcessStartInfo(helper) { UseShellExecute = false, RedirectStandardError = true }; start.ArgumentList.Add(path);
+            var start = new ProcessStartInfo(helper) { UseShellExecute = false, RedirectStandardError = true };
+            start.ArgumentList.Add(path);
+            start.ArgumentList.Add("-AppleLanguages");
+            start.ArgumentList.Add("(zh-Hans)");
             var process = Process.Start(start) ?? throw new InvalidOperationException("播放器启动失败");
             AttachPlayerStderrLogger(process, $"live:{roomId}");
             PlayerProcessManager.Track(process);
@@ -2280,7 +2283,7 @@ public sealed class MainWindow : Window
                     });
                     return Task.CompletedTask;
                 });
-            descriptor = bridge.Attach(descriptor);
+            descriptor = bridge.Attach(descriptor).WithPlayerBar();
             string helper = Path.Combine(AppContext.BaseDirectory, "BiliDeskPlayer");
             if (!File.Exists(helper)) helper = Path.GetFullPath("native/build/BiliDeskPlayer");
             if (!File.Exists(helper)) throw new FileNotFoundException("播放器组件尚未构建，请运行构建脚本。");
@@ -2290,7 +2293,10 @@ public sealed class MainWindow : Window
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             await using (var stream = new FileStream(path, options))
                 await JsonSerializer.SerializeAsync(stream, descriptor);
-            var info = new ProcessStartInfo(helper) { UseShellExecute = false, RedirectStandardError = true }; info.ArgumentList.Add(path);
+            var info = new ProcessStartInfo(helper) { UseShellExecute = false, RedirectStandardError = true };
+            info.ArgumentList.Add(path);
+            info.ArgumentList.Add("-AppleLanguages");
+            info.ArgumentList.Add("(zh-Hans)");
             var process = Process.Start(info) ?? throw new InvalidOperationException("播放器启动失败");
             AttachPlayerStderrLogger(process, bvid ?? $"folder:{folderId}");
             PlayerProcessManager.Track(process);
@@ -2486,17 +2492,45 @@ public sealed class MainWindow : Window
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
             var found = await new MacUpdateService(http).CheckAsync(settings.MacUpdateRepository, settings.MacUpdateChannel);
             if (closed || !found.Available || found.Version == settings.SkippedVersion || found.ReleaseUrl is null) return;
-            var prompt = new Window { Title = "发现新版本", Width = 490, Height = 260, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            var body = new StackPanel { Margin = new Thickness(22), Spacing = 14 };
-            body.Children.Add(Text($"发现 BiliDesk for Mac {found.Version}", 18, true));
-            body.Children.Add(Text(found.Message, 13));
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var open = new Button { Content = "打开 GitHub 发布页" }; open.Classes.Add("accent-btn"); open.Click += (_, _) => { Process.Start(new ProcessStartInfo(found.ReleaseUrl) { UseShellExecute = true }); prompt.Close(); };
-            var later = new Button { Content = "以后再说" }; later.Click += (_, _) => prompt.Close();
+            var prompt = new Window { Title = "发现新版本", Width = 540, Height = 420, MinWidth = 440, MinHeight = 300, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            var header = new StackPanel { Spacing = 4 };
+            header.Children.Add(Text($"发现 BiliDesk for Mac {found.Version}", 18, true));
+            string metaLine = $"当前版本 {MacUpdateService.CurrentVersion}";
+            if (!string.IsNullOrWhiteSpace(found.PublishedAt) && DateTimeOffset.TryParse(found.PublishedAt, out var pub))
+                metaLine += $" · 发布于 {pub.ToLocalTime():yyyy-MM-dd HH:mm}";
+            header.Children.Add(Text(metaLine, 12));
+
+            string notesText = string.IsNullOrWhiteSpace(found.ReleaseNotes) ? found.Message : found.ReleaseNotes.Trim();
+            var notesBox = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 12),
+                Child = new ScrollViewer
+                {
+                    Content = new SelectableTextBlock
+                    {
+                        Text = notesText,
+                        FontSize = 13,
+                        TextWrapping = TextWrapping.Wrap,
+                        LineHeight = 20
+                    }
+                }
+            };
+            notesBox[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("CardBackground");
+            notesBox[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("SubtleBorderBrush");
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
             var skip = new Button { Content = "跳过此版本" }; skip.Click += (_, _) => { settings.SkippedVersion = found.Version; settings.Save(); prompt.Close(); };
-            btns.Children.Add(open); btns.Children.Add(later); btns.Children.Add(skip);
-            body.Children.Add(btns);
-            prompt.Content = MacTheme.WrapDialog(prompt, new ScrollViewer { Content = body }, "发现新版本");
+            var later = new Button { Content = "以后再说" }; later.Click += (_, _) => prompt.Close();
+            var open = new Button { Content = "打开 GitHub 发布页" }; open.Classes.Add("accent-btn"); open.Click += (_, _) => { Process.Start(new ProcessStartInfo(found.ReleaseUrl) { UseShellExecute = true }); prompt.Close(); };
+            btns.Children.Add(skip); btns.Children.Add(later); btns.Children.Add(open);
+
+            var layout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Margin = new Thickness(22, 18), RowSpacing = 12 };
+            layout.Children.Add(header);
+            Grid.SetRow(notesBox, 1); layout.Children.Add(notesBox);
+            Grid.SetRow(btns, 2); layout.Children.Add(btns);
+            prompt.Content = MacTheme.WrapDialog(prompt, layout, "更新公告");
             await prompt.ShowDialog(this);
         }
         catch (Exception ex) { CoreDiagnostics.ReportError(ex); }

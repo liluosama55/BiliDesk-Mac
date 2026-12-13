@@ -117,7 +117,19 @@ public sealed class VideoDetailsWindow : Window
         }));
         send.Children.Add(Action("取消回复对象", () => { ClearReply(); return Task.CompletedTask; }));
         commentBody.Children.Add(send); commentBody.Children.Add(comments);
-        tabs.ItemsSource = new[] { new TabItem { Header = "简介", Content = new ScrollViewer { Content = info } }, new TabItem { Header = "评论", Content = new ScrollViewer { Content = commentBody } }, new TabItem { Header = "相关推荐", Content = new ScrollViewer { Content = related } } };
+        var commentScroll = new ScrollViewer { Content = commentBody };
+        commentScroll.ScrollChanged += async (_, _) =>
+        {
+            if (!alive || commentsBusy || !commentsHasMore || detail is null || commentIds.Count == 0) return;
+            if (commentScroll.Extent.Height <= commentScroll.Viewport.Height + 1) return;
+            double remaining = commentScroll.Extent.Height - (commentScroll.Offset.Y + commentScroll.Viewport.Height);
+            if (remaining <= 160)
+            {
+                commentPage++;
+                await LoadComments();
+            }
+        };
+        tabs.ItemsSource = new[] { new TabItem { Header = "简介", Content = new ScrollViewer { Content = info } }, new TabItem { Header = "评论", Content = commentScroll }, new TabItem { Header = "相关推荐", Content = new ScrollViewer { Content = related } } };
         tabs.SelectionChanged += async (_,_) => { if (detail is null) return; if (tabs.SelectedIndex == 1 && comments.Children.Count == 0) await LoadComments(); if (tabs.SelectedIndex == 2 && !relatedLoaded) await LoadRelated(); };
         root.Children.Add(tabs); Content = MacTheme.WrapDialog(this, root, "视频详情与互动"); Opened += async (_,_) => await Load(); Closed += (_,_) => alive = false;
     }
@@ -198,13 +210,15 @@ public sealed class VideoDetailsWindow : Window
         catch (Exception ex) { relatedLoaded = false; if (alive) status.Text = ex.Message; }
     }
     private void ClearReply() { replyRoot = replyParent = 0; replying.Text = ""; entry.Watermark = "评论内容，点击发送才提交"; }
+    private bool commentsHasMore = true;
     private async Task LoadComments()
     {
         if (commentsBusy || detail is null) return; commentsBusy = true;
         try { var r = await api.GetCommentsAsync(detail.Aid,20,mode,commentPage); if (!alive) return; Ensure(r.ok,r.err);
-            if (commentPage == 1) { comments.Children.Clear(); commentIds.Clear(); }
+            if (commentPage == 1) { comments.Children.Clear(); commentIds.Clear(); commentsHasMore = true; }
             int added = 0; foreach (var item in r.items) if (commentIds.Add(item.Rpid)) { comments.Children.Add(CommentRow(item,item.Rpid)); added++; }
-            status.Text = $"共 {r.total} 条评论 · 已展示 {commentIds.Count}" + (added == 0 && commentPage > 1 ? " · 本页无新评论" : "");
+            commentsHasMore = added > 0 && (r.total <= 0 || commentIds.Count < r.total);
+            status.Text = $"共 {r.total} 条评论 · 已展示 {commentIds.Count}" + (!commentsHasMore && commentIds.Count > 0 ? " · 已加载全部" : added == 0 && commentPage > 1 ? " · 本页无新评论" : "");
         } catch (Exception ex) { if (alive) status.Text = ex.Message; } finally { commentsBusy = false; }
     }
     private Control CommentRow(CommentItem item,long root)

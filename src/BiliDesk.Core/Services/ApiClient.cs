@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -3869,7 +3870,7 @@ public class ApiClient : IDisposable
     ///     数字不对会让整个入口看着像坏的。
     /// </summary>
     public async Task<(bool ok, string? err, List<CommentItem> items, long total)> GetCommentsAsync(
-        long aid, int count = 20, int mode = 3, int page = 1, int type = 1)
+        long aid, int count = 20, int mode = 3, int page = 1, int type = 1, Action<bool>? onHasMore = null)
     {
         var result = new List<CommentItem>();
         var total = 0L;
@@ -3898,6 +3899,8 @@ public class ApiClient : IDisposable
                 cursor.ValueKind == JsonValueKind.Object)
             {
                 total = GetLongSafe(cursor, "all_count");
+                if (cursor.TryGetProperty("is_end", out var end) && end.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    onHasMore?.Invoke(!end.GetBoolean());
                 if (cursor.TryGetProperty("pagination_reply",out var pagination) && pagination.ValueKind == JsonValueKind.Object) {
                     var nextOffset = GetStr(pagination,"next_offset"); if (nextOffset.Length > 0) _commentOffsets[(aid,type,mode,Math.Max(1,page)+1)] = nextOffset;
                 }
@@ -3932,7 +3935,7 @@ public class ApiClient : IDisposable
             // 热门排序只剩置顶评论且 total > 1 时自动回退到时间排序
             if (mode == 3 && page == 1 && normalCount == 0 && total > result.Count)
             {
-                return await GetCommentsAsync(aid, count, mode: 2, page: 1, type: type);
+                return await GetCommentsAsync(aid, count, mode: 2, page: 1, type: type, onHasMore: onHasMore);
             }
         }
         catch (Exception ex)
@@ -4812,6 +4815,26 @@ public class ApiClient : IDisposable
                 ["plat"] = "1"
             },
             referer: $"https://www.bilibili.com/video/{bvid}/");
+    }
+
+    public async Task<(bool ok, string? err)> ThumbUpDanmakuAsync(long cid, long dmid, int op)
+    {
+        if (cid <= 0 || dmid <= 0 || op is not (1 or 2)) return (false, "弹幕点赞参数无效");
+        return await PostFormAsync("https://api.bilibili.com/x/v2/dm/thumbup/add", new()
+        {
+            ["oid"] = cid.ToString(), ["dmid"] = dmid.ToString(),
+            ["op"] = op.ToString(), ["platform"] = "web_player"
+        }, referer: "https://www.bilibili.com/");
+    }
+
+    public async Task<(bool ok, string? err)> ReportDanmakuAsync(long cid, long dmid, int reason, string content)
+    {
+        if (cid <= 0 || dmid <= 0 || reason is < 1 or > 12) return (false, "弹幕举报参数无效");
+        return await PostFormAsync("https://api.bilibili.com/x/dm/report/add", new()
+        {
+            ["cid"] = cid.ToString(), ["dmid"] = dmid.ToString(),
+            ["reason"] = reason.ToString(), ["content"] = content
+        }, referer: "https://www.bilibili.com/");
     }
 
     /// <summary>在云端观看历史中按关键词检索（扫描最近若干页，按标题 / UP 主 / BV 号匹配）</summary>
@@ -6469,9 +6492,18 @@ public class ApiClient : IDisposable
 
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com/");
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        byte[] bytes;
+        try
+        {
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException { StatusCode: null } or AuthenticationException or IOException)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new HttpRequestException("字幕服务器（aisubtitle.hdslb.com）TLS 连接被重置，请检查网络或代理分流规则（建议将该域名走代理）", ex);
+        }
         using var doc = JsonDocument.Parse(bytes);
         if (!doc.RootElement.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.Array) return cues;
 

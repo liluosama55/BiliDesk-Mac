@@ -4,6 +4,21 @@ import AVFoundation
 import Foundation
 import ImageIO
 
+UserDefaults.standard.register(defaults: ["AppleLanguages": ["zh-Hans"]])
+
+private func playerArguments(_ arguments: [String]) -> [String] {
+    var remaining = arguments.makeIterator()
+    var result: [String] = []
+    while let argument = remaining.next() {
+        if argument == "-AppleLanguages" {
+            _ = remaining.next()
+        } else {
+            result.append(argument)
+        }
+    }
+    return result
+}
+
 struct Descriptor: Decodable {
     var title: String?
     var videoUrl: String
@@ -34,6 +49,12 @@ struct Descriptor: Decodable {
     var audioOnly: Bool?
     var autoOpenComments: Bool?
     var chromeTheme: String?
+    var playerUiStyle: String?
+    var playerBarCenterItems: [String]?
+    var playerBarRightItems: [String]?
+    var playerBarShowCenterLabels: Bool?
+    var classicBarItems: [String]?
+    var classicBarShowLabels: Bool?
 }
 struct SponsorSegmentItem: Decodable {
     var uuid: String
@@ -177,20 +198,375 @@ final class VerticallyCenteredTextFieldCell: NSTextFieldCell {
 }
 
 final class HorizontalToolbarScrollView: NSScrollView {
+    private let fade = CAGradientLayer()
+
+    override func reflectScrolledClipView(_ clip: NSClipView) {
+        super.reflectScrolledClipView(clip)
+        guard let layer, let documentView else { return }
+        let remaining = documentView.bounds.width - clip.bounds.width
+        guard remaining > 0 else { layer.mask = nil; return }
+        let clear = NSColor.clear.cgColor
+        let solid = NSColor.black.cgColor
+        let edge = NSNumber(value: Double(min(0.35, 32 / max(1, bounds.width))))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fade.frame = bounds
+        fade.startPoint = CGPoint(x: 0, y: 0.5)
+        fade.endPoint = CGPoint(x: 1, y: 0.5)
+        fade.locations = [0, edge, NSNumber(value: 1 - edge.doubleValue), 1]
+        fade.colors = [clip.bounds.minX > 0 ? clear : solid, solid, solid,
+                       clip.bounds.minX < remaining ? clear : solid]
+        layer.mask = fade
+        CATransaction.commit()
+    }
+
     override func scrollWheel(with event: NSEvent) {
-        let dx = event.scrollingDeltaX
-        let dy = event.scrollingDeltaY
-        if abs(dx) >= abs(dy) {
-            super.scrollWheel(with: event)
-            return
-        }
         guard let doc = documentView else { return }
         let maxX = max(0, doc.bounds.width - contentView.bounds.width)
         guard maxX > 0 else { return }
-        let delta = event.hasPreciseScrollingDeltas ? dy : dy * 18
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let delta = (abs(dx) >= abs(dy) ? dx : dy) * (event.hasPreciseScrollingDeltas ? 1 : 18)
         let nextX = min(maxX, max(0, contentView.bounds.origin.x - delta))
         contentView.scroll(to: NSPoint(x: nextX, y: 0))
         reflectScrolledClipView(contentView)
+    }
+}
+
+final class BottomGradientBackdropView: NSView {
+    private let gradientLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        gradientLayer.colors = [
+            NSColor.black.withAlphaComponent(0.88).cgColor,
+            NSColor.black.withAlphaComponent(0.60).cgColor,
+            NSColor.black.withAlphaComponent(0.22).cgColor,
+            NSColor.clear.cgColor
+        ]
+        gradientLayer.locations = [0.0, 0.42, 0.76, 1.0]
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        layer?.addSublayer(gradientLayer)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+final class BiliProgressBarView: NSView {
+    var progress: Double = 0 { didSet { if !isScrubbing { needsDisplay = true } } }
+    var buffered: Double = 0 { didSet { needsDisplay = true } }
+    var sponsorRanges: [(start: Double, end: Double)] = [] { didSet { needsDisplay = true } }
+    var chapterMarks: [Double] = [] { didSet { needsDisplay = true } }
+    private(set) var isScrubbing = false
+    var onBeginScrub: (() -> Void)?
+
+    func cancelScrubbing() {
+        isScrubbing = false
+        isHovering = false
+        hoverFraction = nil
+        onHover?(nil, .zero)
+        needsDisplay = true
+    }
+    private var isHovering = false
+    private var hoverFraction: Double?
+    private var trackingArea: NSTrackingArea?
+
+    var onSeek: ((Double, Bool) -> Void)?
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .slider }
+    override func accessibilityLabel() -> String? { "播放进度" }
+    override func accessibilityMinValue() -> Any? { NSNumber(value: 0) }
+    override func accessibilityMaxValue() -> Any? { NSNumber(value: 1) }
+    override func accessibilityValue() -> Any? { NSNumber(value: progress) }
+    override func accessibilityPerformIncrement() -> Bool { accessibilityStep(0.01) }
+    override func accessibilityPerformDecrement() -> Bool { accessibilityStep(-0.01) }
+
+    private func accessibilityStep(_ delta: Double) -> Bool {
+        guard !isScrubbing, !isHidden, let onSeek else { return false }
+        let next = min(1, max(0, progress + delta))
+        guard next != progress else { return false }
+        onBeginScrub?()
+        progress = next
+        onSeek(next, true)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+        return true
+    }
+    var onHover: ((Double?, NSPoint) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func fraction(for event: NSEvent) -> Double {
+        let pt = convert(event.locationInWindow, from: nil)
+        let w = max(1, bounds.width)
+        return min(1, max(0, Double(pt.x / w)))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovering = true
+        let f = fraction(for: event)
+        hoverFraction = f
+        onHover?(f, event.locationInWindow)
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        isHovering = true
+        let f = fraction(for: event)
+        hoverFraction = f
+        onHover?(f, event.locationInWindow)
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovering = false
+        hoverFraction = nil
+        if !isScrubbing { onHover?(nil, .zero) }
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onBeginScrub?()
+        isScrubbing = true
+        let f = fraction(for: event)
+        progress = f
+        hoverFraction = f
+        onSeek?(f, false)
+        onHover?(f, event.locationInWindow)
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isScrubbing else { return }
+        let f = fraction(for: event)
+        progress = f
+        hoverFraction = f
+        onSeek?(f, false)
+        onHover?(f, event.locationInWindow)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isScrubbing else { return }
+        let f = fraction(for: event)
+        progress = f
+        isScrubbing = false
+        onSeek?(f, true)
+        let pt = convert(event.locationInWindow, from: nil)
+        if !bounds.contains(pt) {
+            isHovering = false
+            hoverFraction = nil
+            onHover?(nil, .zero)
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = bounds.width
+        guard w > 4 else { return }
+        let active = isHovering || isScrubbing
+        let trackH: CGFloat = active ? 5.0 : 3.0
+        let trackY = floor((bounds.height - trackH) / 2)
+        let r = trackH / 2
+        let trackRect = NSRect(x: 0, y: trackY, width: w, height: trackH)
+
+        // Base track
+        NSColor.white.withAlphaComponent(0.24).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: r, yRadius: r).fill()
+
+        // Buffered range
+        let bufClamped = min(1, max(0, buffered))
+        if bufClamped > 0.001 {
+            let bufRect = NSRect(x: 0, y: trackY, width: w * CGFloat(bufClamped), height: trackH)
+            NSColor.white.withAlphaComponent(0.42).setFill()
+            NSBezierPath(roundedRect: bufRect, xRadius: r, yRadius: r).fill()
+        }
+
+        // SponsorBlock segments
+        if !sponsorRanges.isEmpty {
+            NSColor(srgbRed: 0.18, green: 0.80, blue: 0.44, alpha: 0.78).setFill()
+            for seg in sponsorRanges {
+                let s = min(1, max(0, seg.start))
+                let e = min(1, max(s, seg.end))
+                let segW = max(2, w * CGFloat(e - s))
+                NSRect(x: w * CGFloat(s), y: trackY, width: segW, height: trackH).fill()
+            }
+        }
+
+        // Played progress (Bilibili Pink)
+        let pink = NSColor(srgbRed: 0.984, green: 0.447, blue: 0.600, alpha: 1.0)
+        let progClamped = min(1, max(0, progress))
+        if progClamped > 0.0005 {
+            let progRect = NSRect(x: 0, y: trackY, width: w * CGFloat(progClamped), height: trackH)
+            pink.setFill()
+            NSBezierPath(roundedRect: progRect, xRadius: r, yRadius: r).fill()
+        }
+
+        // Chapter ticks
+        if !chapterMarks.isEmpty {
+            NSColor.black.withAlphaComponent(0.55).setFill()
+            for mark in chapterMarks where mark > 0.005 && mark < 0.995 {
+                NSRect(x: round(w * CGFloat(mark)) - 0.75, y: trackY, width: 1.5, height: trackH).fill()
+            }
+        }
+
+        // Hover vertical indicator
+        if let hf = hoverFraction, active {
+            let hx = min(w - 1, max(1, w * CGFloat(hf)))
+            NSColor.white.withAlphaComponent(0.85).setFill()
+            NSRect(x: hx - 0.75, y: trackY - 2, width: 1.5, height: trackH + 4).fill()
+        }
+
+        // Scrubber thumb
+        if active {
+            let thumbD: CGFloat = isScrubbing ? 13 : 11
+            let cx = min(w - thumbD / 2, max(thumbD / 2, w * CGFloat(progClamped)))
+            let cy = bounds.height / 2
+            let thumbRect = NSRect(x: cx - thumbD / 2, y: cy - thumbD / 2, width: thumbD, height: thumbD)
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: thumbRect).fill()
+            pink.setStroke()
+            let ring = NSBezierPath(ovalIn: thumbRect.insetBy(dx: 0.75, dy: 0.75))
+            ring.lineWidth = 1.8
+            ring.stroke()
+        }
+    }
+}
+
+final class BiliVolumeSliderView: NSView {
+    var value: Float = 0.8 { didSet { needsDisplay = true } }
+    var isMuted: Bool = false { didSet { needsDisplay = true } }
+    private var isHovering = false
+    private(set) var isDragging = false
+    func cancelDrag() { isDragging = false; needsDisplay = true }
+    private var trackingArea: NSTrackingArea?
+    var onChange: ((Float, Bool) -> Void)?
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .slider }
+    override func accessibilityLabel() -> String? { "音量" }
+    override func accessibilityMinValue() -> Any? { NSNumber(value: 0) }
+    override func accessibilityMaxValue() -> Any? { NSNumber(value: 1) }
+    override func accessibilityValue() -> Any? { NSNumber(value: isMuted ? Float(0) : value) }
+    override func accessibilityPerformIncrement() -> Bool { accessibilityStep(0.05) }
+    override func accessibilityPerformDecrement() -> Bool { accessibilityStep(-0.05) }
+
+    private func accessibilityStep(_ delta: Float) -> Bool {
+        guard !isDragging, let onChange else { return false }
+        let current: Float = isMuted ? 0 : value
+        let next = min(1, max(0, current + delta))
+        guard next != current else { return false }
+        value = next
+        isMuted = next <= 0.001
+        onChange(next, true)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+        return true
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func level(for event: NSEvent) -> Float {
+        let pt = convert(event.locationInWindow, from: nil)
+        let pad: CGFloat = 5
+        let usable = max(1, bounds.width - pad * 2)
+        return Float(min(1, max(0, (pt.x - pad) / usable)))
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovering = false; needsDisplay = true }
+
+    override func mouseDown(with event: NSEvent) {
+        isDragging = true
+        let v = level(for: event)
+        value = v
+        isMuted = v <= 0.001
+        onChange?(v, false)
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let v = level(for: event)
+        value = v
+        isMuted = v <= 0.001
+        onChange?(v, false)
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        let v = level(for: event)
+        value = v
+        isMuted = v <= 0.001
+        isDragging = false
+        onChange?(v, true)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let pad: CGFloat = 5
+        let trackW = max(1, bounds.width - pad * 2)
+        let active = isHovering || isDragging
+        let trackH: CGFloat = active ? 4.0 : 3.0
+        let trackY = floor((bounds.height - trackH) / 2)
+        let r = trackH / 2
+
+        NSColor.white.withAlphaComponent(0.24).setFill()
+        NSBezierPath(roundedRect: NSRect(x: pad, y: trackY, width: trackW, height: trackH), xRadius: r, yRadius: r).fill()
+
+        let effective = isMuted ? 0 : min(1, max(0, value))
+        let fillW = trackW * CGFloat(effective)
+        let pink = NSColor(srgbRed: 0.984, green: 0.447, blue: 0.600, alpha: 1.0)
+        if fillW > 0.5 {
+            pink.setFill()
+            NSBezierPath(roundedRect: NSRect(x: pad, y: trackY, width: fillW, height: trackH), xRadius: r, yRadius: r).fill()
+        }
+
+        let thumbD: CGFloat = active ? 11 : 9
+        let cx = pad + fillW
+        let cy = bounds.height / 2
+        let thumbRect = NSRect(x: cx - thumbD / 2, y: cy - thumbD / 2, width: thumbD, height: thumbD)
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: thumbRect).fill()
     }
 }
 
@@ -224,10 +600,33 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var videoShotTask: Task<Void, Never>?
     var spriteCache: [Int: CGImage] = [:]
     var spriteLoading: Set<Int> = []
+    let iconHoverPill = NSView()
+    let iconHoverLabel = NSTextField(labelWithString: "")
+    private var buttonWidths: [NSButton: NSLayoutConstraint] = [:]
+    private var barTitles: [NSButton: String] = [:]
     let hoverPreviewPill = NSVisualEffectView()
     let hoverPreviewImage = NSImageView()
     let hoverPreviewLabel = NSTextField(labelWithString: "")
-    let toolbarContainer = NSVisualEffectView()
+    let bottomGradientBackdrop = BottomGradientBackdropView(frame: .zero)
+    let toolbarContainer = NSView()
+    let progressBar = BiliProgressBarView(frame: .zero)
+    let playPauseButton = NSButton(title: "", target: nil, action: nil)
+    let timeLabel = NSTextField(labelWithString: "00:00 / 00:00")
+    let volumeButton = NSButton(title: "", target: nil, action: nil)
+    let volumeSlider = BiliVolumeSliderView(frame: .zero)
+    var primaryLeftStack: NSStackView!
+    var primaryRightStack: NSStackView!
+    private var scrubGeneration: Int?
+    private var hoverTarget: (fraction: Double, windowPoint: NSPoint, sheet: Int?)?
+    private var subtitlesExplicitlyOff = false
+    private var nativeGroup: AVMediaSelectionGroup?
+    private var systemControls = false
+    private var isClassicUi: Bool { descriptor?.playerUiStyle?.lowercased() == "classic" }
+    private var showingClassicBar = false
+    private weak var systemControlsItem: NSMenuItem?
+    private weak var videoSingleClick: NSClickGestureRecognizer?
+    var pendingSingleClickWork: DispatchWorkItem?
+    var lastPlayIconPlaying: Bool?
     let toolbarScroll = HorizontalToolbarScrollView()
     var toolbar: NSStackView!
     var chromeHidden = false
@@ -299,7 +698,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     let volumeOsdLabel = NSTextField(labelWithString: "")
     var volumeOsdHideWork: DispatchWorkItem?
     var volumeSaveWork: DispatchWorkItem?
-    var volumeBeforeMute: Float = 0.8
+    var volumeBeforeMute: Float = 0
     var wheelVolumeAccum: CGFloat = 0
     let danmakuOverlay = DanmakuOverlay(frame: .zero)
     var danmakuTask: Task<Void, Never>?
@@ -308,7 +707,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var danmakuOptionsVersion = 0
     let subtitleOverlay = SubtitleOverlay(frame: .zero)
     var subtitleListTask: Task<Void, Never>?
-    var subtitleCueTask: Task<Void, Never>?
+    var primarySubtitleCueTask: Task<Void, Never>?
+    var secondarySubtitleCueTask: Task<Void, Never>?
     var onlineViewersTask: Task<Void, Never>?
     var sponsorTask: Task<Void, Never>?
     var sponsorSegments: [SponsorSegmentItem] = []
@@ -379,7 +779,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var verifiedListCounts: [String: Int] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let args = Array(CommandLine.arguments.dropFirst())
+        let args = playerArguments(Array(CommandLine.arguments.dropFirst()))
         queueSelfTest = args.first == "--self-test-queue"
         selectionSelfTest = args.first == "--self-test-select"
         fullListSelfTest = args.first == "--self-test-full-list"
@@ -412,6 +812,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     func load(_ descriptor: Descriptor, preload: Bool = false, preserveLiveDanmaku: Bool = false) {
         if selfTest { FileHandle.standardError.write(Data("load item: \(loadedItems + 1)\n".utf8)) }
         flushProgress(wait: true)
+        cancelInteractions()
+        nativeGroup = nil
+        let samePart = descriptor.bvid?.isEmpty == false && descriptor.bvid == self.descriptor?.bvid
+            && (descriptor.cid ?? 0) > 0 && descriptor.cid == self.descriptor?.cid
+        if !samePart { subtitlesExplicitlyOff = false }
         generation += 1
         let version = generation
         wasPlaying = false; resumed = false; lastProgressSent = Date()
@@ -431,7 +836,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if descriptor.liveDanmakuUrl != nil {
             playbackRate = 1.0
             player.defaultRate = 1.0
-            rateButton.title = "1×"
+            rateButton.title = "倍速"
             for item in rateMenu?.items ?? [] { item.state = item.tag == 100 ? .on : .off }
             rateMenuItem?.isHidden = true
         } else {
@@ -448,7 +853,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
         updateQualityMenu()
         if initialPlayback {
-            player.volume = Float(min(100,max(0,descriptor.volume ?? 80))) / 100
+            setVolume(selfTest ? 0 : Float(descriptor.volume ?? 80) / 100)
             playbackMode = descriptor.autoAdvance == true ? 2 : 0
             if let delay = descriptor.chromeHideSeconds, delay.isFinite {
                 chromeHideDelay = min(8.0, max(0.5, delay))
@@ -497,12 +902,27 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         } else if descriptor.liveDanmakuUrl != nil && (!danmakuLoaded || danmakuTask == nil) {
             reloadDanmaku()
         }
-        subtitleListTask?.cancel(); subtitleCueTask?.cancel()
-        subtitleOverlay.clear(); subtitleOverlay.enabled = false
-        subtitleTracks = []; activePrimarySubtitleLan = nil; activeSecondarySubtitleLan = nil; usingNativeCC = false
+        subtitleListTask?.cancel()
+        cancelSubtitleCueTasks()
+        usingNativeCC = false
+        if samePart {
+            // Quality/line switches replace the player item, not the subtitle timeline.
+            subtitleOverlay.update(time: .nan)
+        } else {
+            subtitleOverlay.clear()
+            subtitleOverlay.enabled = false
+            subtitleTracks = []
+            activePrimarySubtitleLan = nil
+            activeSecondarySubtitleLan = nil
+        }
         subtitleButton.isHidden = descriptor.bridgeUrl == nil
         updateSubtitleMenu()
         chapterTask?.cancel(); chapters = []; lastChapterIndex = -1; chapterButton.isHidden = true
+        progressBar.progress = 0
+        progressBar.buffered = 0
+        progressBar.sponsorRanges = []
+        progressBar.chapterMarks = []
+        lastPlayIconPlaying = nil
         videoShotTask?.cancel(); videoShot = nil; spriteCache = [:]; spriteLoading = []; hoverPreviewPill.isHidden = true
         layoutPlayer()
         if descriptor.bridgeUrl != nil {
@@ -595,6 +1015,15 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 }
                 loadedItems += 1
                 player.replaceCurrentItem(with: item)
+                Task { @MainActor [weak self, weak item] in
+                    guard let item, let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+                          let self, self.generation == version, self.player.currentItem === item else { return }
+                    self.nativeGroup = group
+                    if self.subtitleOverlay.enabled || self.subtitlesExplicitlyOff { item.select(nil, in: group) }
+                    self.usingNativeCC = item.currentMediaSelection.selectedMediaOption(in: group) != nil
+                    self.updateSubtitleMenu()
+                    self.layoutPlayer()
+                }
             } catch is CancellationError { }
               catch { if version == generation && !Task.isCancelled { fail(error.localizedDescription) } }
         }
@@ -605,10 +1034,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         button.isBordered = false
         button.bezelStyle = .regularSquare
         button.font = .systemFont(ofSize: 12, weight: .medium)
-        button.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+        button.contentTintColor = NSColor.white.withAlphaComponent(0.94)
         button.wantsLayer = true
-        button.layer?.cornerRadius = 8
-        button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        button.layer?.cornerRadius = 7
+        button.layer?.backgroundColor = NSColor.clear.cgColor
         if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
             button.image = img
             button.imagePosition = (title?.isEmpty == false) ? .imageLeading : .imageOnly
@@ -617,10 +1046,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if let tooltip { button.toolTip = tooltip }
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            button.heightAnchor.constraint(equalToConstant: 28),
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: (title?.isEmpty == false) ? 56 : 32)
-        ])
+        let minimum = button.widthAnchor.constraint(greaterThanOrEqualToConstant: button.title.isEmpty ? 28 : 48)
+        buttonWidths[button] = minimum
+        if symbol != nil { barTitles[button] = button.title }
+        NSLayoutConstraint.activate([button.heightAnchor.constraint(equalToConstant: 26), minimum])
     }
 
     func setStatus(_ message: String) {
@@ -640,29 +1069,31 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         danmakuButton.contentTintColor = on ? pink : NSColor.white.withAlphaComponent(0.75)
         danmakuButton.layer?.backgroundColor = on
             ? pink.withAlphaComponent(0.22).cgColor
-            : NSColor.white.withAlphaComponent(0.08).cgColor
+            : NSColor.clear.cgColor
         if let img = NSImage(systemSymbolName: on ? "text.bubble.fill" : "text.bubble", accessibilityDescription: "弹幕") {
             danmakuButton.image = img
         }
     }
 
     func updateSubtitleButtonStyle() {
+        let previousTitle = subtitleButton.title
         let on = subtitleOverlay.enabled || usingNativeCC
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
         subtitleButton.contentTintColor = on ? pink : NSColor.white.withAlphaComponent(subtitleTracks.isEmpty ? 0.55 : 0.92)
         subtitleButton.layer?.backgroundColor = on
             ? pink.withAlphaComponent(0.22).cgColor
-            : NSColor.white.withAlphaComponent(0.08).cgColor
+            : NSColor.clear.cgColor
         if let img = NSImage(systemSymbolName: on ? "captions.bubble.fill" : "captions.bubble", accessibilityDescription: "字幕") {
             subtitleButton.image = img
         }
         if activePrimarySubtitleLan != nil && activeSecondarySubtitleLan != nil {
-            subtitleButton.title = "双语"
+            setBarTitle(subtitleButton, "双语")
         } else if on {
-            subtitleButton.title = "字幕开"
+            setBarTitle(subtitleButton, "字幕开")
         } else {
-            subtitleButton.title = subtitleTracks.isEmpty ? "字幕" : "字幕(\(subtitleTracks.count))"
+            setBarTitle(subtitleButton, subtitleTracks.isEmpty ? "字幕" : "字幕(\(subtitleTracks.count))")
         }
+        if subtitleButton.title != previousTitle { layoutPlayer() }
     }
 
     func setupWindow() {
@@ -684,22 +1115,32 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         view.frame = content.bounds
         view.autoresizingMask = []
         view.player = player
-        view.controlsStyle = .floating
+        view.controlsStyle = .none
         // AVKit's button opens its own presentation window; use our system-window toggle instead.
         view.showsFullScreenToggleButton = false
         view.allowsPictureInPicturePlayback = true
         view.pictureInPictureDelegate = self
-        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(toggleFullScreen)); doubleClick.numberOfClicksRequired = 2; doubleClick.delaysPrimaryMouseButtonEvents = false; view.addGestureRecognizer(doubleClick)
+        let singleClick = NSClickGestureRecognizer(target: self, action: #selector(handleVideoSingleClick(_:))); singleClick.numberOfClicksRequired = 1; singleClick.delaysPrimaryMouseButtonEvents = false; view.addGestureRecognizer(singleClick)
+        videoSingleClick = singleClick
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(handleVideoDoubleClick)); doubleClick.numberOfClicksRequired = 2; doubleClick.delaysPrimaryMouseButtonEvents = false; view.addGestureRecognizer(doubleClick)
         content.addSubview(view)
         let overlayHost = view.contentOverlayView ?? view
         rotatedVideo.frame = overlayHost.bounds
         rotatedVideo.isHidden = true
         overlayHost.addSubview(rotatedVideo)
-        subtitleOverlay.frame = overlayHost.bounds
-        overlayHost.addSubview(subtitleOverlay)
         danmakuOverlay.frame = overlayHost.bounds
         overlayHost.addSubview(danmakuOverlay)
+        subtitleOverlay.frame = overlayHost.bounds
+        overlayHost.addSubview(subtitleOverlay, positioned: .above, relativeTo: danmakuOverlay)
         danmakuOverlay.attach(to: player)
+        danmakuOverlay.onToast = { [weak self] in self?.showBriefToast($0) }
+        danmakuOverlay.onAction = { [weak self] path, body in
+            guard let self else { throw CancellationError() }
+            let (data, _) = try await self.bridgeRequest(path: path, body: body)
+            struct Response: Decodable { let ok: Bool; let message: String }
+            let reply = try JSONDecoder().decode(Response.self, from: data)
+            if !reply.ok { throw PlayerError(message: reply.message.isEmpty ? "操作失败，请稍后再试" : reply.message) }
+        }
         danmakuOverlay.onSeekTimestamp = { [weak self] secs, label in
             self?.seekToTimestamp(secs, label: label)
         }
@@ -727,17 +1168,36 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         edgeToggle.toolTip = "展开侧栏"; edgeToggle.setButtonType(.momentaryPushIn)
         content.addSubview(edgeToggle)
 
+        styleCapsuleButton(playPauseButton, title: "", symbol: "play.fill", tooltip: "播放 / 暂停（Space）")
+        playPauseButton.target = self; playPauseButton.action = #selector(togglePlayPause)
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        timeLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+        timeLabel.lineBreakMode = .byTruncatingMiddle
+        timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        styleCapsuleButton(volumeButton, title: "音量", symbol: "speaker.wave.2.fill", tooltip: "静音 / 取消静音（M）")
+        volumeButton.target = self; volumeButton.action = #selector(volumeButtonClicked)
+        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            volumeSlider.widthAnchor.constraint(equalToConstant: 66),
+            volumeSlider.heightAnchor.constraint(equalToConstant: 24)
+        ])
+        volumeSlider.onChange = { [weak self] level, isFinal in
+            guard let self else { return }
+            self.setVolume(level)
+            if isFinal { self.scheduleVolumeSave() }
+        }
         styleCapsuleButton(selectButton, title: "选集", symbol: "list.bullet.rectangle", tooltip: "展开 / 收起选集与合集栏")
-        styleCapsuleButton(nextButton, title: "", symbol: "forward.end.fill", tooltip: "下一集")
+        styleCapsuleButton(nextButton, title: "下一集", symbol: "forward.end.fill", tooltip: "下一集")
         styleCapsuleButton(liveRefreshButton, title: "刷新", symbol: "arrow.clockwise", tooltip: "刷新直播画面与最新线路（R）")
         liveRefreshButton.isHidden = true
-        styleCapsuleButton(qualityButton, title: "画质", symbol: "sparkles.tv", tooltip: "切换清晰度")
-        styleCapsuleButton(rateButton, title: "1×", symbol: "gauge.with.dots.needle.67percent", tooltip: "调整播放倍速")
-        styleCapsuleButton(subtitleButton, title: "字幕", symbol: "captions.bubble", tooltip: "字幕轨道与双语设置（也支持播放器原生 CC 按钮）")
+        styleCapsuleButton(qualityButton, title: "画质", symbol: nil, tooltip: "切换清晰度")
+        styleCapsuleButton(rateButton, title: "倍速", symbol: nil, tooltip: "调整播放倍速")
+        styleCapsuleButton(subtitleButton, title: "字幕", symbol: "captions.bubble", tooltip: "字幕轨道与双语设置")
         styleCapsuleButton(chapterButton, title: "章节", symbol: "list.number", tooltip: "视频章节跳转")
         chapterButton.isHidden = true
         styleCapsuleButton(danmakuButton, title: "弹幕", symbol: "text.bubble.fill", tooltip: "开关弹幕（快捷键 B）")
-        styleCapsuleButton(danmakuSettingsButton, title: "", symbol: "slider.horizontal.3", tooltip: "调节弹幕区域 / 透明度 / 字号 / 速度（实时生效）")
+        styleCapsuleButton(danmakuSettingsButton, title: "弹幕设置", symbol: "slider.horizontal.3", tooltip: "调节弹幕区域 / 透明度 / 字号 / 速度（实时生效）")
         styleCapsuleButton(listenButton, title: "听视频", symbol: "headphones", tooltip: "切换纯音频听视频模式（节省视频流量）")
         let inputCell = VerticallyCenteredTextFieldCell(textCell: "")
         inputCell.isEditable = true
@@ -749,32 +1209,35 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         inputCell.drawsBackground = false
         inputCell.isBordered = false
         inputCell.isBezeled = false
-        inputCell.placeholderString = "发条弹幕… (按 D 输入)"
+        inputCell.placeholderString = "发个友善的弹幕见证当下 (按 D)"
         inputCell.font = .systemFont(ofSize: 12, weight: .regular)
         inputCell.textColor = .white
         danmakuInput.cell = inputCell
         danmakuInput.focusRingType = .none
         danmakuInput.wantsLayer = true
-        danmakuInput.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        danmakuInput.layer?.cornerRadius = 11
-        danmakuInput.layer?.borderWidth = 0.75
+        danmakuInput.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        danmakuInput.layer?.cornerRadius = 13
+        danmakuInput.layer?.borderWidth = 0.5
         danmakuInput.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
         danmakuInput.appearance = NSAppearance(named: .darkAqua)
         danmakuInput.translatesAutoresizingMaskIntoConstraints = false
-        danmakuInput.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        danmakuInput.widthAnchor.constraint(equalToConstant: 210).isActive = true
         danmakuInput.heightAnchor.constraint(equalToConstant: 26).isActive = true
         danmakuInput.target = self
         danmakuInput.action = #selector(sendDanmaku)
-        styleCapsuleButton(danmakuSendButton, title: "", symbol: "paperplane.fill", tooltip: "发送弹幕（Enter）")
+        styleCapsuleButton(danmakuSendButton, title: "发送", symbol: nil, tooltip: "发送弹幕（Enter）")
+        danmakuSendButton.layer?.backgroundColor = NSColor(srgbRed: 0.984, green: 0.447, blue: 0.600, alpha: 0.92).cgColor
+        danmakuSendButton.layer?.cornerRadius = 12
+        danmakuSendButton.contentTintColor = .white
         danmakuSendButton.target = self; danmakuSendButton.action = #selector(sendDanmaku)
-        styleCapsuleButton(rotateButton, title: "", symbol: "rotate.right", tooltip: "画面顺时针旋转 90°；连续点击恢复原方向")
-        styleCapsuleButton(sleepTimerButton, title: "", symbol: "timer", tooltip: "定时停止播放（支持倒计时 / 播完本集）")
-        styleCapsuleButton(floatButton, title: "", symbol: "pin", tooltip: "窗口置顶小窗（可带弹幕悬浮在最上层，快捷键 T）")
+        styleCapsuleButton(rotateButton, title: "旋转", symbol: "rotate.right", tooltip: "画面顺时针旋转 90°；连续点击恢复原方向")
+        styleCapsuleButton(sleepTimerButton, title: "定时", symbol: "timer", tooltip: "定时停止播放（支持倒计时 / 播完本集）")
+        styleCapsuleButton(floatButton, title: "置顶", symbol: "pin", tooltip: "窗口置顶小窗（可带弹幕悬浮在最上层，快捷键 T）")
         styleCapsuleButton(detailsButton, title: "简介", symbol: "info.circle", tooltip: "侧栏查看视频简介、三连互动与相关推荐（I）")
         styleCapsuleButton(commentsButton, title: "评论", symbol: "bubble.left.and.bubble.right", tooltip: "侧栏查看热评、楼中楼与空降时间点（C）")
         styleCapsuleButton(liveChatButton, title: "实时弹幕", symbol: "bubble.left.and.bubble.right.fill", tooltip: "从右侧展开 / 收起实时弹幕列表")
         liveChatButton.isHidden = true
-        styleCapsuleButton(fullScreenButton, title: "", symbol: "arrow.up.left.and.arrow.down.right", tooltip: "macOS 系统全屏（F）")
+        styleCapsuleButton(fullScreenButton, title: "全屏", symbol: "arrow.up.left.and.arrow.down.right", tooltip: "macOS 系统全屏（F）")
 
         selectButton.target = self; selectButton.action = #selector(showPicker)
         nextButton.target = self; nextButton.action = #selector(nextClicked)
@@ -794,22 +1257,46 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         liveChatButton.target = self; liveChatButton.action = #selector(toggleLiveDanmakuDrawer)
         fullScreenButton.target = self; fullScreenButton.action = #selector(toggleFullScreen)
 
-        toolbarContainer.material = .hudWindow
-        toolbarContainer.blendingMode = .withinWindow
-        toolbarContainer.state = .active
+        content.addSubview(bottomGradientBackdrop)
+
         toolbarContainer.appearance = NSAppearance(named: .darkAqua)
         toolbarContainer.wantsLayer = true
-        toolbarContainer.layer?.cornerRadius = 15
-        toolbarContainer.layer?.masksToBounds = true
-        toolbarContainer.layer?.borderWidth = 0.75
-        toolbarContainer.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        toolbarContainer.layer?.backgroundColor = NSColor.clear.cgColor
 
-        toolbar = NSStackView(views: [selectButton, nextButton, liveRefreshButton, qualityButton, rateButton, listenButton, subtitleButton, chapterButton, danmakuButton, danmakuSettingsButton, danmakuInput, danmakuSendButton, liveChatButton, detailsButton, commentsButton, sleepTimerButton, rotateButton, floatButton, fullScreenButton])
+        progressBar.onBeginScrub = { [weak self] in self?.scrubGeneration = self?.generation }
+        progressBar.onSeek = { [weak self] fraction, isFinal in
+            self?.handleProgressBarSeek(fraction: fraction, isFinal: isFinal)
+        }
+        progressBar.onHover = { [weak self] fraction, winPoint in
+            self?.handleProgressBarHover(fraction: fraction, windowPoint: winPoint)
+        }
+        toolbarContainer.addSubview(progressBar)
+
+        primaryLeftStack = NSStackView(views: [playPauseButton, nextButton, liveRefreshButton, timeLabel])
+        primaryLeftStack.orientation = .horizontal
+        primaryLeftStack.alignment = .centerY
+        primaryLeftStack.spacing = 6
+        // NSTextField extends two points past its trailing alignment edge.
+        primaryLeftStack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 2)
+        primaryLeftStack.translatesAutoresizingMaskIntoConstraints = true
+        toolbarContainer.addSubview(primaryLeftStack)
+
+        primaryRightStack = NSStackView()
+        primaryRightStack.orientation = .horizontal
+        primaryRightStack.alignment = .centerY
+        primaryRightStack.spacing = 5
+        primaryRightStack.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 2)
+        primaryRightStack.translatesAutoresizingMaskIntoConstraints = true
+        toolbarContainer.addSubview(primaryRightStack)
+
+        toolbar = NSStackView()
         toolbar.orientation = .horizontal
         toolbar.alignment = .centerY
         toolbar.spacing = 6
         toolbar.translatesAutoresizingMaskIntoConstraints = true
 
+        toolbar.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 0, right: 2)
+        toolbarScroll.wantsLayer = true
         toolbarScroll.drawsBackground = false
         toolbarScroll.hasHorizontalScroller = false
         toolbarScroll.hasVerticalScroller = false
@@ -862,6 +1349,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         hoverPreviewPill.addSubview(hoverPreviewLabel)
         hoverPreviewPill.frame = NSRect(x: 0, y: 0, width: 188, height: 129)
         content.addSubview(hoverPreviewPill)
+
+        iconHoverPill.wantsLayer = true
+        iconHoverPill.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.84).cgColor
+        iconHoverPill.layer?.cornerRadius = 7
+        iconHoverPill.isHidden = true
+        iconHoverLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        iconHoverLabel.textColor = .white
+        iconHoverLabel.alignment = .center
+        iconHoverLabel.lineBreakMode = .byTruncatingTail
+        iconHoverPill.addSubview(iconHoverLabel)
+        content.addSubview(iconHoverPill)
         setupExtraOverlays(in: content, overlayHost: overlayHost)
         NSLayoutConstraint.activate([
             statusPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -874,13 +1372,28 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         ])
 
         layoutPlayer()
+        toolbarContainer.addTrackingArea(NSTrackingArea(rect: .zero,
+            options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil))
         window.acceptsMouseMovedEvents = true
         activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
+            if event.type != .mouseMoved { self.iconHoverPill.isHidden = true }
+            // Cancel on the second press, even if the user holds it past the click deadline.
+            if event.type == .leftMouseDown && event.clickCount == 2 { self.cancelSingleClick() }
             if event.type == .mouseMoved || event.type == .scrollWheel {
                 guard let content = self.window.contentView else { return event }
-                let loc = event.locationInWindow
-                // Do not wake up AVPlayerView or bottom chrome when the pointer is outside the window.
+                let loc = content.convert(event.locationInWindow, from: nil)
+                if event.type == .mouseMoved {
+                    self.updateIconHover(at: loc)
+                    let dm = self.danmakuOverlay
+                    if self.descriptor?.liveDanmakuUrl == nil, self.view.frame.contains(loc),
+                       self.toolbarContainer.isHidden || !self.toolbarContainer.frame.contains(loc) {
+                        let inset = self.toolbarContainer.isHidden ? 0 : self.toolbarContainer.convert(self.toolbarContainer.bounds, to: dm).height + 16
+                        dm.trackHover(dm.convert(event.locationInWindow, from: nil), bottomInset: inset)
+                    } else {
+                        dm.endHover()
+                    }
+                }
                 if !content.bounds.contains(loc) {
                     self.hoverPreviewPill.isHidden = true
                     return event.type == .mouseMoved ? nil : event
@@ -890,9 +1403,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                     self.hoverPreviewPill.isHidden = true
                     return event
                 }
-                if event.type == .mouseMoved {
-                    self.updateHoverPreview(at: loc)
-                } else if event.type == .scrollWheel {
+                if event.type == .scrollWheel {
                     // Scroll wheel on video canvas adjusts volume smoothly (ignore horizontal/toolbar scrolling).
                     if !self.toolbarContainer.isHidden && self.toolbarContainer.frame.contains(loc) {
                         return event
@@ -920,6 +1431,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         appMenuItem.submenu = appMenu
         menu.addItem(appMenuItem)
         let playbackItem = NSMenuItem(title: "播放", action: nil, keyEquivalent: ""); let playbackMenu = NSMenu(title: "播放"); playbackItem.submenu = playbackMenu; menu.addItem(playbackItem)
+        let pip = playbackMenu.addItem(withTitle: "系统控制条（点击画中画按钮，再选此项恢复）", action: #selector(toggleSystemControls(_:)), keyEquivalent: "")
+        pip.target = self
+        systemControlsItem = pip
+        pip.state = (isClassicUi || systemControls) ? .on : .off
         let qualities = NSMenuItem(title: "画质",action:nil,keyEquivalent:""); let qMenu = NSMenu(title:"画质"); qualities.submenu = qMenu; playbackMenu.addItem(qualities); qualityMenu = qMenu
         let subtitlesItem = NSMenuItem(title: "字幕", action: nil, keyEquivalent: ""); let sMenu = NSMenu(title: "字幕"); subtitlesItem.submenu = sMenu; playbackMenu.addItem(subtitlesItem); subtitleMenu = sMenu
         let rates = NSMenuItem(title: "播放倍速", action: nil, keyEquivalent: ""); let rMenu = NSMenu(title: "播放倍速"); rates.submenu = rMenu; playbackMenu.addItem(rates); rateMenu = rMenu; rateMenuItem = rates
@@ -949,7 +1464,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
             switch event.keyCode {
             case 49:
-                if self.player.rate == 0 { self.player.play() } else { self.player.pause() }
+                if !event.isARepeat { self.togglePlayPause() }
             case 123:
                 if self.descriptor?.liveDanmakuUrl == nil { self.seek(by: -5) }
             case 124:
@@ -977,18 +1492,19 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             case 37: self.triggerQuickLikeHotkey() // L -> 点赞
             case 32: self.openCurrentUpSpaceHotkey() // U -> UP 主空间
             case 2: // D -> 聚焦弹幕输入框
-                if !self.danmakuInput.isHidden {
-                    self.showChromeAndScheduleHide()
+                self.showChromeAndScheduleHide()
+                if self.danmakuInput.window != nil && !self.danmakuInput.isHiddenOrHasHiddenAncestor {
+                    self.danmakuInput.scrollToVisible(self.danmakuInput.bounds)
                     self.window.makeFirstResponder(self.danmakuInput)
                 }
-            case 3: self.window.toggleFullScreen(nil)
+            case 3: self.toggleFullScreen()
             case 17: self.toggleFloating(nil) // T -> 窗口置顶
             case 15: // R -> 刷新直播间
                 if self.descriptor?.liveDanmakuUrl != nil { self.refreshLiveStream() }
             case 8: self.toggleDrawer(tab: 1) // C -> 评论
             case 34: self.toggleDrawer(tab: 0) // I -> 简介
             case 53:
-                if self.window.styleMask.contains(.fullScreen) { self.window.toggleFullScreen(nil) }
+                if self.window.styleMask.contains(.fullScreen) { self.toggleFullScreen() }
                 else if self.picker != nil { self.closePicker() }
                 else { return event }
             default: return event
@@ -1201,6 +1717,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 skippedSponsorUuids.insert(seg.uuid)
                 lastSponsorUndoOrigin = seconds
                 let target = CMTime(seconds: seg.end, preferredTimescale: 600)
+                danmakuOverlay.resetHoverForSeek()
                 player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
                 sponsorLabel.stringValue = "已跳过「\(seg.label)」"
                 sponsorPill.isHidden = false
@@ -1220,28 +1737,183 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         lastSponsorUndoOrigin = nil
         hideSponsorPill()
         let target = CMTime(seconds: max(0, origin), preferredTimescale: 600)
+        danmakuOverlay.resetHoverForSeek()
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         showBriefToast("已撤回跳过")
     }
 
-    private func adjustVolume(by delta: Float) {
-        let next = min(1.0, max(0.0, player.volume + delta))
-        if next > 0 { player.isMuted = false; volumeBeforeMute = next }
-        player.volume = next
+    private func setVolume(_ requested: Float) {
+        let level = min(1, max(0, requested))
+        if level <= 0.001 {
+            player.isMuted = true
+            player.volume = 0
+        } else {
+            player.volume = level
+            if player.volume > 0.001 { volumeBeforeMute = player.volume }
+            player.isMuted = false
+        }
+        updateVolumeControls()
+    }
+
+    fileprivate func adjustVolume(by delta: Float) {
+        setVolume((player.isMuted ? 0 : player.volume) + delta)
         showVolumeOsd()
         scheduleVolumeSave()
     }
 
     private func toggleMute() {
-        if player.isMuted || player.volume <= 0.001 {
-            player.isMuted = false
-            player.volume = max(0.1, volumeBeforeMute)
-        } else {
-            volumeBeforeMute = max(0.1, player.volume)
-            player.isMuted = true
-        }
+        let muted = player.isMuted || player.volume <= 0.001
+        if player.volume > 0.001 && !player.isMuted { volumeBeforeMute = player.volume }
+        setVolume(muted ? (volumeBeforeMute > 0.001 ? volumeBeforeMute : 0.1) : 0)
         showVolumeOsd()
         scheduleVolumeSave()
+    }
+
+    @objc private func volumeButtonClicked() { toggleMute() }
+
+    private func updateVolumeControls() {
+        let muted = player.isMuted || player.volume <= 0.001
+        volumeSlider.value = player.volume
+        volumeSlider.isMuted = muted
+        let symbol: String
+        if muted { symbol = "speaker.slash.fill" }
+        else if player.volume < 0.35 { symbol = "speaker.wave.1.fill" }
+        else if player.volume < 0.70 { symbol = "speaker.wave.2.fill" }
+        else { symbol = "speaker.wave.3.fill" }
+        volumeButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: muted ? "取消静音" : "静音")
+    }
+
+    @objc func togglePlayPause() {
+        if player.rate == 0 {
+            if descriptor?.liveDanmakuUrl == nil, let duration = player.currentItem?.duration.seconds,
+               duration.isFinite, duration > 0, duration - player.currentTime().seconds <= 0.35 {
+                danmakuOverlay.resetHoverForSeek()
+                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            player.play()
+        } else {
+            player.pause()
+        }
+        updatePlaybackControls(force: true)
+        showChromeAndScheduleHide()
+    }
+
+    @objc func handleVideoSingleClick(_ sender: NSClickGestureRecognizer) {
+        guard !isClassicUi, !systemControls, listenOverlay.isHidden else { return }
+        if let parent = danmakuOverlay.superview,
+           danmakuOverlay.hitTest(sender.location(in: parent)) != nil {
+            return
+        }
+        if (window.firstResponder as? NSTextView)?.isFieldEditor == true {
+            window.makeFirstResponder(nil)
+            return
+        }
+        pendingSingleClickWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingSingleClickWork = nil
+            self?.togglePlayPause()
+        }
+        pendingSingleClickWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
+    }
+
+    private func cancelSingleClick() {
+        pendingSingleClickWork?.cancel()
+        pendingSingleClickWork = nil
+    }
+
+    @objc func handleVideoDoubleClick() {
+        guard !systemControls, listenOverlay.isHidden else { return }
+        toggleFullScreen()
+    }
+
+    private func setTimeLabel(_ text: String) {
+        let previousWidth = timeLabel.intrinsicContentSize.width
+        timeLabel.stringValue = text
+        timeLabel.toolTip = text
+        if previousWidth != timeLabel.intrinsicContentSize.width { layoutPlayer() }
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+
+    private func handleProgressBarSeek(fraction: Double, isFinal: Bool) {
+        guard scrubGeneration == generation, isFinal || progressBar.isScrubbing else { return }
+        if isFinal { scrubGeneration = nil }
+        guard descriptor?.liveDanmakuUrl == nil,
+              let dur = player.currentItem?.duration.seconds,
+              dur.isFinite, dur > 0 else { return }
+        let targetSec = max(0, min(dur, fraction * dur))
+        setTimeLabel("\(formatDuration(targetSec)) / \(formatDuration(dur))")
+        showChromeAndScheduleHide()
+        if isFinal {
+            let cm = CMTime(seconds: targetSec, preferredTimescale: 600)
+            danmakuOverlay.resetHoverForSeek()
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+    }
+
+    private func handleProgressBarHover(fraction: Double?, windowPoint: NSPoint) {
+        hoverTarget = nil
+        guard !selfTest, let fraction, descriptor?.liveDanmakuUrl == nil,
+              let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 1 else {
+            hoverPreviewPill.isHidden = true
+            return
+        }
+        updateHoverPreview(fraction: fraction, windowPoint: windowPoint, duration: dur)
+    }
+
+    private func bufferedEnd(_ item: AVPlayerItem, at time: CMTime) -> Double {
+        let end = item.loadedTimeRanges.map { $0.timeRangeValue }
+            .first { CMTimeRangeContainsTime($0, time: time) }.map { CMTimeRangeGetEnd($0).seconds }
+        return end ?? 0
+    }
+
+    private func updatePlaybackControls(force: Bool = false) {
+        let isLiveMode = descriptor?.liveDanmakuUrl != nil
+        let playing = player.rate > 0
+        if force || lastPlayIconPlaying != playing {
+            lastPlayIconPlaying = playing
+            let sym = playing ? "pause.fill" : "play.fill"
+            playPauseButton.image = NSImage(systemSymbolName: sym, accessibilityDescription: playing ? "暂停" : "播放")
+        }
+        if isLiveMode {
+            progressBar.isHidden = true
+            setTimeLabel("● 直播中")
+            return
+        }
+        progressBar.isHidden = false
+        let cur = player.currentTime().seconds
+        let dur = player.currentItem?.duration.seconds ?? 0
+        if dur.isFinite && dur > 0 {
+            if !progressBar.isScrubbing {
+                let clampedCur = cur.isFinite ? max(0, min(dur, cur)) : 0
+                progressBar.progress = clampedCur / dur
+                setTimeLabel("\(formatDuration(clampedCur)) / \(formatDuration(dur))")
+            }
+            if let item = player.currentItem {
+                let bufEnd = bufferedEnd(item, at: player.currentTime())
+                if bufEnd.isFinite {
+                    progressBar.buffered = min(1, max(0, bufEnd / dur))
+                }
+            }
+            if progressBar.sponsorRanges.count != sponsorSegments.count {
+                progressBar.sponsorRanges = sponsorSegments.map { (max(0, min(1, $0.start / dur)), max(0, min(1, $0.end / dur))) }
+            }
+            if progressBar.chapterMarks.count != chapters.count {
+                progressBar.chapterMarks = chapters.map { max(0, min(1, Double($0.fromMs) / 1000.0 / dur)) }
+            }
+        } else if !progressBar.isScrubbing {
+            progressBar.progress = 0
+            progressBar.buffered = 0
+            setTimeLabel("00:00 / 00:00")
+        }
     }
 
     private func showVolumeOsd() {
@@ -1307,11 +1979,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
 
-    private func updateListenOverlay() {
+    fileprivate func updateListenOverlay() {
+        cancelSingleClick()
         listenOverlay.isHidden = !isAudioOnlyMode
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
         listenButton.contentTintColor = isAudioOnlyMode ? pink : .white
-        listenButton.title = isAudioOnlyMode ? "看视频" : "听视频"
+        setBarTitle(listenButton, isAudioOnlyMode ? "看视频" : "听视频")
         listenTitleLabel.stringValue = descriptor?.title ?? ""
         listenAnimTimer?.invalidate(); listenAnimTimer = nil
         if isAudioOnlyMode {
@@ -1451,11 +2124,21 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         danmakuPopover = pop
     }
 
+    private func cancelInteractions() {
+        iconHoverPill.isHidden = true
+        cancelSingleClick()
+        scrubGeneration = nil
+        progressBar.cancelScrubbing()
+        volumeSlider.cancelDrag()
+    }
+
     func windowDidResignKey(_ notification: Notification) {
+        cancelInteractions()
         finishRightArrowPress(commitShortSeek: false)
     }
 
     func updateQualityMenu() {
+        defer { layoutPlayer() }
         qualityMenu?.removeAllItems()
         let isLive = descriptor?.liveDanmakuUrl != nil
         guard descriptor?.bridgeUrl != nil || isLive else {
@@ -1686,20 +2369,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if let deadline = sleepDeadline {
             let rem = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
             let text = formatSleepRemaining(rem)
-            sleepTimerButton.title = text
-            sleepTimerButton.imagePosition = .imageLeading
+            setBarTitle(sleepTimerButton, text)
             sleepTimerButton.contentTintColor = pink
             sleepTimerButton.layer?.backgroundColor = pink.withAlphaComponent(0.22).cgColor
             sleepTimerButton.toolTip = "定时停止倒计时 \(text)（到期将\(sleepCloseWindow ? "关闭播放器" : "暂停播放")，点击修改或取消）"
         } else if sleepStopAfterCurrent {
-            sleepTimerButton.title = "播完停"
-            sleepTimerButton.imagePosition = .imageLeading
+            setBarTitle(sleepTimerButton, "播完停")
             sleepTimerButton.contentTintColor = pink
             sleepTimerButton.layer?.backgroundColor = pink.withAlphaComponent(0.22).cgColor
             sleepTimerButton.toolTip = "已设置：播完当前视频后\(sleepCloseWindow ? "关闭播放器" : "暂停播放")（点击修改或取消）"
         } else {
-            sleepTimerButton.title = ""
-            sleepTimerButton.imagePosition = .imageOnly
+            setBarTitle(sleepTimerButton, "定时")
             sleepTimerButton.contentTintColor = .white
             sleepTimerButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
             sleepTimerButton.toolTip = "定时停止播放（支持倒计时 / 播完本集）"
@@ -1720,7 +2400,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 self.lastChapterIndex = -1
                 self.chapterButton.isHidden = list.isEmpty
                 if !list.isEmpty {
-                    self.chapterButton.title = "章节(\(list.count))"
+                    self.setBarTitle(self.chapterButton, "章节(\(list.count))")
                     self.updateCurrentChapterLabel(seconds: self.player.currentTime().seconds)
                 }
                 self.layoutPlayer()
@@ -1735,13 +2415,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         for (i, ch) in chapters.enumerated() where ms >= ch.fromMs && ms < ch.toMs { idx = i; break }
         if idx == lastChapterIndex { return }
         lastChapterIndex = idx
+        defer { layoutPlayer() }
         if idx >= 0 {
             let name = chapters[idx].content
             let short = name.count > 10 ? String(name.prefix(10)) + "…" : name
-            chapterButton.title = short
+            setBarTitle(chapterButton, short)
             chapterButton.toolTip = "当前章节：\(chapters[idx].timeText) \(name)（点击切换）"
         } else {
-            chapterButton.title = "章节(\(chapters.count))"
+            setBarTitle(chapterButton, "章节(\(chapters.count))")
             chapterButton.toolTip = "视频章节跳转"
         }
     }
@@ -1765,6 +2446,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         guard idx >= 0 && idx < chapters.count else { return }
         let ch = chapters[idx]
         let sec = Double(ch.fromMs) / 1000.0
+        danmakuOverlay.resetHoverForSeek()
         player.seek(to: CMTime(seconds: sec, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         showBriefToast("跳转到章节：\(ch.timeText) \(ch.content)")
     }
@@ -1786,34 +2468,24 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
 
-    func updateHoverPreview(at loc: NSPoint) {
-        guard !selfTest, let shot = videoShot, let dur = player.currentItem?.duration.seconds, dur.isFinite, dur > 1 else {
-            hoverPreviewPill.isHidden = true; return
+    private func positionPreview(windowPoint: NSPoint, size: NSSize, vf: NSRect, dock: NSRect) {
+        guard let content = window.contentView, vf.width >= size.width + 24,
+              vf.height >= size.height + 16 else {
+            hoverPreviewPill.isHidden = true
+            hoverTarget = nil
+            return
         }
-        let vf = view.frame
-        let padX: CGFloat = 36
-        let minX = vf.minX + padX, maxX = vf.maxX - padX
-        guard maxX > minX, loc.x >= minX, loc.x <= maxX, loc.y >= 58, loc.y <= 128 else {
-            hoverPreviewPill.isHidden = true; return
-        }
-        let ratio = Double((loc.x - minX) / (maxX - minX))
-        let sec = max(0, min(dur, ratio * dur))
-        let secInt = Int(sec)
-        // Binary search last frame timestamp <= secInt
-        var lo = 0, hi = shot.indexSeconds.count - 1, frameIdx = 0
-        while lo <= hi {
-            let mid = (lo + hi) / 2
-            if shot.indexSeconds[mid] <= secInt { frameIdx = mid; lo = mid + 1 } else { hi = mid - 1 }
-        }
-        let perSheet = shot.xLen * shot.yLen
-        let sheetIdx = frameIdx / perSheet
-        guard sheetIdx >= 0 && sheetIdx < shot.imageUrls.count else { hoverPreviewPill.isHidden = true; return }
-        let localIdx = frameIdx % perSheet
-        let row = localIdx / shot.xLen
-        let col = localIdx % shot.xLen
+        let point = content.convert(windowPoint, from: nil)
+        let x = max(vf.minX + 12, min(vf.maxX - size.width - 12, point.x - size.width / 2))
+        let y = max(vf.minY + 8, min(vf.maxY - size.height - 8, dock.maxY + 6))
+        hoverPreviewPill.frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
+        hoverPreviewPill.isHidden = false
+    }
 
-        let h = secInt / 3600, m = (secInt % 3600) / 60, s = secInt % 60
-        let timeStr = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    func updateHoverPreview(fraction: Double, windowPoint: NSPoint, duration dur: Double) {
+        let sec = max(0, min(dur, fraction * dur))
+        let secInt = Int(sec)
+        let timeStr = formatDuration(sec)
         let ms = Int64(sec * 1000)
         if let ch = chapters.first(where: { ms >= $0.fromMs && ms < $0.toMs }) {
             hoverPreviewLabel.stringValue = "\(timeStr) · \(ch.content)"
@@ -1821,31 +2493,64 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             hoverPreviewLabel.stringValue = timeStr
         }
 
-        let pillW: CGFloat = 188, pillH: CGFloat = 129
-        let px = max(vf.minX + 12, min(vf.maxX - pillW - 12, loc.x - pillW / 2))
-        hoverPreviewPill.frame = NSRect(x: px, y: 132, width: pillW, height: pillH)
-        hoverPreviewPill.isHidden = false
-
-        if let cg = spriteCache[sheetIdx] {
-            let cropRect = CGRect(x: col * shot.xSize, y: row * shot.ySize, width: shot.xSize, height: shot.ySize)
-            if let cropped = cg.cropping(to: cropRect) {
-                hoverPreviewImage.image = NSImage(cgImage: cropped, size: NSSize(width: shot.xSize, height: shot.ySize))
+        if let shot = videoShot, !shot.indexSeconds.isEmpty {
+            // Binary search last frame timestamp <= secInt
+            var lo = 0, hi = shot.indexSeconds.count - 1, frameIdx = 0
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                if shot.indexSeconds[mid] <= secInt { frameIdx = mid; lo = mid + 1 } else { hi = mid - 1 }
             }
-        } else if !spriteLoading.contains(sheetIdx), let url = URL(string: shot.imageUrls[sheetIdx]) {
-            spriteLoading.insert(sheetIdx)
-            let version = generation
-            Task { [weak self] in
-                guard let self else { return }
-                defer { self.spriteLoading.remove(sheetIdx) }
-                var req = URLRequest(url: url); req.timeoutInterval = 8
-                req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-                if let (data, _) = try? await URLSession.shared.data(for: req),
-                   let img = NSImage(data: data),
-                   let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                   version == self.generation {
-                    self.spriteCache[sheetIdx] = cg
+            let perSheet = max(1, shot.xLen * shot.yLen)
+            let sheetIdx = frameIdx / perSheet
+            guard sheetIdx >= 0 && sheetIdx < shot.imageUrls.count else { hoverPreviewPill.isHidden = true; return }
+            let localIdx = frameIdx % perSheet
+            let row = localIdx / max(1, shot.xLen)
+            let col = localIdx % max(1, shot.xLen)
+
+            let pillW: CGFloat = 188, pillH: CGFloat = 129
+            hoverPreviewImage.isHidden = false
+            hoverPreviewImage.frame = NSRect(x: 6, y: 24, width: 176, height: 99)
+            hoverPreviewLabel.frame = NSRect(x: 6, y: 4, width: 176, height: 16)
+            hoverTarget = (fraction, windowPoint, sheetIdx)
+            positionPreview(windowPoint: windowPoint, size: NSSize(width: pillW, height: pillH),
+                            vf: view.frame, dock: toolbarContainer.frame)
+            hoverPreviewImage.image = nil
+            if let cg = spriteCache[sheetIdx] {
+                let cropRect = CGRect(x: col * shot.xSize, y: row * shot.ySize, width: shot.xSize, height: shot.ySize)
+                if let cropped = cg.cropping(to: cropRect) {
+                    hoverPreviewImage.image = NSImage(cgImage: cropped, size: NSSize(width: shot.xSize, height: shot.ySize))
+                }
+            } else if !spriteLoading.contains(sheetIdx), let url = URL(string: shot.imageUrls[sheetIdx]) {
+                spriteLoading.insert(sheetIdx)
+                let version = generation
+                Task { [weak self] in
+                    guard let self else { return }
+                    defer { if version == self.generation { self.spriteLoading.remove(sheetIdx) } }
+                    var req = URLRequest(url: url); req.timeoutInterval = 8
+                    req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                    if let (data, _) = try? await URLSession.shared.data(for: req),
+                       let img = NSImage(data: data),
+                       let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                       version == self.generation {
+                        if self.spriteCache.count >= 24, let key = self.spriteCache.keys.first {
+                            self.spriteCache.removeValue(forKey: key)
+                        }
+                        self.spriteCache[sheetIdx] = cg
+                        if let target = self.hoverTarget, target.sheet == sheetIdx, !self.hoverPreviewPill.isHidden {
+                            self.handleProgressBarHover(fraction: target.fraction, windowPoint: target.windowPoint)
+                        }
+                    }
                 }
             }
+        } else {
+            // Compact time-only preview pill when videoshot sprites are unavailable
+            hoverPreviewImage.isHidden = true
+            let textW = max(54, min(220, ceil(hoverPreviewLabel.fittingSize.width) + 20))
+            let pillH: CGFloat = 26
+            hoverPreviewLabel.frame = NSRect(x: 6, y: 5, width: textW - 12, height: 16)
+            hoverTarget = (fraction, windowPoint, nil)
+            positionPreview(windowPoint: windowPoint, size: NSSize(width: textW, height: pillH),
+                            vf: view.frame, dock: toolbarContainer.frame)
         }
     }
 
@@ -1878,18 +2583,27 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     func updateSubtitleMenu() {
         guard let menu = subtitleMenu else { return }
         menu.removeAllItems()
+        let off = NSMenuItem(title: "关闭字幕", action: #selector(disableSubtitles), keyEquivalent: "")
+        off.target = self
+        off.state = (!subtitleOverlay.enabled && !usingNativeCC) ? .on : .off
+        menu.addItem(off)
+        menu.addItem(NSMenuItem.separator())
+
+        if let group = nativeGroup, let item = player.currentItem {
+            let selected = item.currentMediaSelection.selectedMediaOption(in: group)
+            for (index, option) in group.options.enumerated() {
+                let entry = menu.addItem(withTitle: "系统 CC · \(index + 1) · \(option.displayName)", action: #selector(enableNativeCC(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = option
+                entry.state = selected == option ? .on : .off
+            }
+        }
         if subtitleTracks.isEmpty {
-            let hint = subtitleHasLogin ? "当前视频暂无 CC / AI 字幕" : "暂无字幕（登录 B 站账号可获取 AI/CC 字幕）"
+            let hint = subtitleHasLogin ? "暂无 B 站自定义字幕" : "登录 B 站账号可获取 AI/CC 字幕"
             let empty = NSMenuItem(title: hint, action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
-            let off = NSMenuItem(title: "关闭字幕", action: #selector(disableSubtitles), keyEquivalent: "")
-            off.target = self
-            off.state = (!subtitleOverlay.enabled && !usingNativeCC) ? .on : .off
-            menu.addItem(off)
-            menu.addItem(NSMenuItem.separator())
-
             let header = NSMenuItem(title: "主字幕（高清叠层）", action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
@@ -1922,12 +2636,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 dualItem.submenu = dualMenu
                 menu.addItem(dualItem)
             }
-
-            menu.addItem(NSMenuItem.separator())
-            let nativeItem = NSMenuItem(title: "使用系统原生 CC 渲染（支持画中画）", action: #selector(enableNativeCC), keyEquivalent: "")
-            nativeItem.target = self
-            nativeItem.state = usingNativeCC ? .on : .off
-            menu.addItem(nativeItem)
 
             menu.addItem(NSMenuItem.separator())
             let exportSrtItem = NSMenuItem(title: "导出当前字幕（SRT）…", action: #selector(exportSubtitleSrt), keyEquivalent: "")
@@ -2038,8 +2746,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         Task { [weak self] in
             guard let self else { return }
             do {
-                let encoded = targetLan.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? targetLan
-                let (data, _) = try await self.bridgeRequest(path: "subtitle-cues?lan=\(encoded)")
+                let (data, _) = try await self.bridgeRequest(path: self.subtitlePath(targetLan))
                 guard version == self.generation else { return }
                 let payload = try JSONDecoder().decode(SubtitleCuePayload.self, from: data)
                 presentSavePanel(payload.cues)
@@ -2050,37 +2757,41 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
     }
 
-    func setNativeLegibleSelection(enabled: Bool) {
-        guard let item = player.currentItem else { return }
-        Task { @MainActor in
-            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
-            if enabled, let opt = group.options.first {
-                item.select(opt, in: group)
-            } else {
-                item.select(nil, in: group)
-            }
-        }
+    private func clearNativeCC() {
+        if let group = nativeGroup { player.currentItem?.select(nil, in: group) }
+    }
+
+    private func cancelSubtitleCueTasks() {
+        primarySubtitleCueTask?.cancel()
+        secondarySubtitleCueTask?.cancel()
     }
 
     @objc func disableSubtitles() {
-        subtitleCueTask?.cancel()
+        subtitlesExplicitlyOff = true
+        cancelSubtitleCueTasks()
         activePrimarySubtitleLan = nil
         activeSecondarySubtitleLan = nil
         usingNativeCC = false
         subtitleOverlay.clear()
         subtitleOverlay.enabled = false
-        setNativeLegibleSelection(enabled: false)
+        clearNativeCC()
         updateSubtitleMenu()
     }
 
-    @objc func enableNativeCC() {
+    @objc func enableNativeCC(_ sender: NSMenuItem) {
+        guard let group = nativeGroup, let item = player.currentItem,
+              let option = sender.representedObject as? AVMediaSelectionOption,
+              group.options.contains(where: { $0 === option }) else { return }
+        cancelSubtitleCueTasks()
+        subtitleOverlay.clear()
         subtitleOverlay.enabled = false
         activePrimarySubtitleLan = nil
         activeSecondarySubtitleLan = nil
+        subtitlesExplicitlyOff = false
         usingNativeCC = true
-        setNativeLegibleSelection(enabled: true)
+        item.select(option, in: group)
         updateSubtitleMenu()
-        setStatus("已切换系统原生 CC 字幕（可在控制条 CC 图标切换语言与样式）")
+        setStatus("系统 CC：\(option.displayName)")
         skipToastUntil = Date().addingTimeInterval(2.5)
     }
 
@@ -2095,8 +2806,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
 
     @objc func clearSecondarySubtitle() {
+        secondarySubtitleCueTask?.cancel()
         activeSecondarySubtitleLan = nil
         subtitleOverlay.setSecondary(cues: [])
+        if activePrimarySubtitleLan == nil { subtitleOverlay.enabled = false }
         subtitleOverlay.update(time: player.currentTime().seconds)
         updateSubtitleMenu()
     }
@@ -2111,37 +2824,55 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         updateSubtitleMenu()
     }
 
+    private func subtitlePath(_ lan: String) -> String {
+        let encoded = lan.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? ""
+        return "subtitle?lan=\(encoded)"
+    }
+
+    fileprivate func applySubtitleTrack(_ payload: SubtitleCuePayload, isSecondary: Bool) {
+        guard !payload.cues.isEmpty else {
+            showBriefToast("该字幕轨道暂无内容")
+            return
+        }
+        subtitlesExplicitlyOff = false
+        usingNativeCC = false
+        clearNativeCC()
+        if isSecondary {
+            activeSecondarySubtitleLan = payload.lan
+            subtitleOverlay.setSecondary(cues: payload.cues)
+        } else {
+            activePrimarySubtitleLan = payload.lan
+            subtitleOverlay.setPrimary(cues: payload.cues)
+        }
+        subtitleOverlay.enabled = true
+        subtitleOverlay.update(time: player.currentTime().seconds)
+        updateSubtitleMenu()
+    }
+
     func loadSubtitleTrack(lan: String, isSecondary: Bool) {
         let version = generation
-        guard let encoded = lan.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return }
-        subtitleCueTask?.cancel()
-        subtitleCueTask = Task { [weak self] in
-            guard let self else { return }
+        let request = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
             do {
-                let (data, _) = try await self.bridgeRequest(path: "subtitle?lan=\(encoded)")
+                let (data, _) = try await self.bridgeRequest(path: self.subtitlePath(lan))
                 try Task.checkCancellation()
                 guard version == self.generation else { return }
                 let payload = try JSONDecoder().decode(SubtitleCuePayload.self, from: data)
-                self.usingNativeCC = false
-                self.setNativeLegibleSelection(enabled: false)
-                if isSecondary {
-                    self.activeSecondarySubtitleLan = payload.lan
-                    self.subtitleOverlay.setSecondary(cues: payload.cues)
-                } else {
-                    self.activePrimarySubtitleLan = payload.lan
-                    self.subtitleOverlay.setPrimary(cues: payload.cues)
-                }
-                self.subtitleOverlay.enabled = true
-                self.subtitleOverlay.update(time: self.player.currentTime().seconds)
-                self.updateSubtitleMenu()
-            } catch is CancellationError { }
-              catch {
-                guard version == self.generation else { return }
-                self.setStatus("字幕加载失败：\(error.localizedDescription)")
-                self.skipToastUntil = Date().addingTimeInterval(2.5)
-              }
+                self.applySubtitleTrack(payload, isSecondary: isSecondary)
+            } catch {
+                guard !Task.isCancelled, version == self.generation else { return }
+                self.showBriefToast("字幕加载失败：\(error.localizedDescription)")
+            }
+        }
+        if isSecondary {
+            secondarySubtitleCueTask?.cancel()
+            secondarySubtitleCueTask = request
+        } else {
+            primarySubtitleCueTask?.cancel()
+            primarySubtitleCueTask = request
         }
     }
+
     @objc func changeQuality(_ sender: NSMenuItem) {
         guard let d = descriptor, let bvid = d.bvid, let cid = d.cid,player.currentTime().seconds.isFinite else { return }
         navigate(path:"quality",body:["bvid":bvid,"cid":cid,"qn":sender.tag,"position":max(0,Int64(player.currentTime().seconds))])
@@ -2259,40 +2990,34 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         rotateButton.toolTip = "画面旋转 \(rotatedVideo.quarterTurns * 90)°；点击继续顺时针旋转"
         showChromeAndScheduleHide()
     }
-    @objc func toggleFullScreen() { window.toggleFullScreen(nil) }
+    @objc func toggleFullScreen() {
+        cancelSingleClick()
+        window.toggleFullScreen(nil)
+    }
 
-    private func avkitControlsVisible() -> Bool {
-        func find(_ parent: NSView) -> Bool {
-            for sub in parent.subviews {
-                let name = String(describing: type(of: sub))
-                if name.contains("ControlsContainer") || name.contains("FloatingPlaybackControls") {
-                    return !sub.isHidden && sub.alphaValue > 0.05
-                }
-                if find(sub) { return true }
-            }
-            return false
-        }
-        return find(view)
+    @objc func toggleSystemControls(_ sender: NSMenuItem) {
+        guard !isClassicUi else { return }
+        cancelInteractions()
+        systemControls.toggle()
+        sender.state = systemControls ? .on : .off
+        view.controlsStyle = systemControls ? .floating : .none
+        view.showsFullScreenToggleButton = false
+        showChromeAndScheduleHide()
+        layoutPlayer()
     }
 
     func showChromeAndScheduleHide() {
-        chromeTimer?.invalidate()
         if chromeHidden { chromeHidden = false; layoutPlayer() }
-        scheduleChromeHideCheck(deadline: Date().addingTimeInterval(max(chromeHideDelay, 4.5)), delay: chromeHideDelay)
-    }
-    private func scheduleChromeHideCheck(deadline: Date, delay: TimeInterval) {
         chromeTimer?.invalidate()
-        chromeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        chromeTimer = Timer.scheduledTimer(withTimeInterval: chromeHideDelay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // Do not remove a focused search field or interrupt a drag/menu interaction.
-                if (self.window.firstResponder as? NSTextView)?.isFieldEditor == true || NSEvent.pressedMouseButtons != 0 {
+                let mouse = self.toolbarContainer.convert(self.window.mouseLocationOutsideOfEventStream, from: nil)
+                if (self.window.isVisible && !self.toolbarContainer.isHidden && self.toolbarContainer.bounds.contains(mouse))
+                    || (self.window.firstResponder as? NSTextView)?.isFieldEditor == true
+                    || NSEvent.pressedMouseButtons != 0 || self.progressBar.isScrubbing || self.volumeSlider.isDragging {
                     self.showChromeAndScheduleHide(); return
-                }
-                // Wait briefly if AVPlayerView's own floating bar is still visible so both disappear together.
-                if !self.selfTest && Date() < deadline && self.avkitControlsVisible() {
-                    self.scheduleChromeHideCheck(deadline: deadline, delay: 0.15)
-                    return
                 }
                 self.chromeHidden = true; self.layoutPlayer()
             }
@@ -2312,7 +3037,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     @objc func changeRate(_ sender: NSMenuItem) {
         guard descriptor?.liveDanmakuUrl == nil else { return }
         playbackRate = Float(sender.tag) / 100; player.defaultRate = playbackRate; if player.rate != 0 { player.rate = playbackRate }
-        rateButton.title = sender.tag == 100 ? "1×" : "\(Double(sender.tag) / 100)×"
+        defer { layoutPlayer() }
+        rateButton.title = sender.tag == 100 ? "倍速" : "\(Double(sender.tag) / 100)×"
         for item in sender.menu?.items ?? [] { item.state = item === sender ? .on : .off }
     }
     @objc func changeMode(_ sender: NSMenuItem) { playbackMode = sender.tag; updateModeMenu() }
@@ -2330,23 +3056,279 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         floatButton.contentTintColor = on ? pink : .white
         floatButton.layer?.backgroundColor = on
             ? pink.withAlphaComponent(0.22).cgColor
-            : NSColor.white.withAlphaComponent(0.08).cgColor
+            : NSColor.clear.cgColor
         if let img = NSImage(systemSymbolName: on ? "pin.fill" : "pin", accessibilityDescription: on ? "取消置顶" : "窗口置顶") {
             floatButton.image = img
         }
         floatButton.toolTip = on ? "已置顶（点击或按 T 取消置顶）" : "窗口置顶小窗（可带弹幕悬浮在最上层，快捷键 T）"
     }
 
+    private static let defaultClassic = ["episodes", "next", "quality", "rate", "listen", "subtitle", "chapter",
+                                         "danmaku_toggle", "danmaku_settings", "danmaku_input", "details", "comments",
+                                         "sleep_timer", "rotate", "pin", "fullscreen"]
+    private static let defaultCenter = ["danmaku_toggle", "danmaku_settings", "danmaku_input", "listen",
+                                        "episodes", "details", "comments", "sleep_timer", "rotate"]
+    private static let defaultRight = ["quality", "rate", "subtitle", "chapter", "volume", "pin", "fullscreen"]
+    private lazy var barGroups: [String: [NSView]] = [
+        "danmaku_toggle": [danmakuButton], "danmaku_settings": [danmakuSettingsButton],
+        "danmaku_input": [danmakuInput, danmakuSendButton], "listen": [listenButton],
+        "episodes": [selectButton], "details": [detailsButton], "comments": [commentsButton],
+        "sleep_timer": [sleepTimerButton], "rotate": [rotateButton], "quality": [qualityButton],
+        "rate": [rateButton], "subtitle": [subtitleButton], "chapter": [chapterButton],
+        "volume": [volumeButton, volumeSlider], "pin": [floatButton], "fullscreen": [fullScreenButton]
+    ]
+    private var centerControls: [NSView] = []
+    private var rightControls: [NSView] = []
+
+    // Keep the current caption even while the button is icon-only.
+    fileprivate func setBarTitle(_ button: NSButton, _ caption: String) {
+        barTitles[button] = caption
+        applyBarTitle(button)
+    }
+
+    private func applyBarTitle(_ button: NSButton) {
+        guard let caption = barTitles[button] else { return }
+        let inCenter = centerControls.contains(button)
+        let showCenterLabels = descriptor?.playerBarShowCenterLabels ?? true
+        let labeled: Bool
+        if isClassicUi {
+            labeled = descriptor?.classicBarShowLabels ?? true
+        } else if button === liveRefreshButton {
+            labeled = true
+        } else {
+            labeled = inCenter ? showCenterLabels : (button === subtitleButton || button === chapterButton)
+        }
+        let title = labeled ? caption : ""
+        let position: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        if button.title != title { button.title = title }
+        if button.imagePosition != position { button.imagePosition = position }
+        let minimum: CGFloat = title.isEmpty ? 28 : 48
+        if buttonWidths[button]?.constant != minimum { buttonWidths[button]?.constant = minimum }
+    }
+
+    private func configureBar(live: Bool) {
+        if isClassicUi {
+            var middle: [NSView] = live ? [liveRefreshButton] : []
+            var seen = Set<String>()
+            for id in descriptor?.classicBarItems ?? Self.defaultClassic {
+                guard Self.defaultClassic.contains(id), seen.insert(id).inserted else { continue }
+                if id == "next" {
+                    middle.append(nextButton)
+                } else if let group = barGroups[id] {
+                    middle.append(contentsOf: group)
+                }
+            }
+            if live { middle.append(liveChatButton) }
+            installBar(middle: middle, trailing: [])
+            return
+        }
+        var seen = Set<String>()
+        func controls(_ ids: [String]) -> [NSView] {
+            ids.flatMap { seen.insert($0).inserted ? (barGroups[$0] ?? []) : [] }
+        }
+        // Old and partially populated descriptors: explicit IDs win over defaults.
+        let center = descriptor?.playerBarCenterItems.map(controls)
+        let right = descriptor?.playerBarRightItems.map(controls)
+        let middle = (center ?? controls(Self.defaultCenter)) + (live ? [liveChatButton] : [])
+        let trailing = right ?? controls(Self.defaultRight)
+        installBar(middle: middle, trailing: trailing)
+    }
+
+    private func installBar(middle: [NSView], trailing: [NSView]) {
+        if isClassicUi != showingClassicBar || middle != centerControls || trailing != rightControls {
+            for control in centerControls { toolbar.removeView(control) }
+            for control in rightControls { primaryRightStack.removeView(control) }
+            // Move shared buttons only after detaching them from the old stack.
+            if isClassicUi != showingClassicBar {
+                showingClassicBar = isClassicUi
+                if isClassicUi {
+                    primaryLeftStack.removeView(nextButton)
+                    primaryLeftStack.removeView(liveRefreshButton)
+                } else {
+                    primaryLeftStack.removeView(timeLabel)
+                    for control in [nextButton, liveRefreshButton, timeLabel] {
+                        primaryLeftStack.addArrangedSubview(control)
+                    }
+                }
+            }
+            centerControls = middle
+            rightControls = trailing
+            for control in middle { toolbar.addArrangedSubview(control) }
+            for control in trailing { primaryRightStack.addArrangedSubview(control) }
+            toolbarScroll.contentView.scroll(to: .zero)
+        }
+        if !isClassicUi {
+            applyBarTitle(nextButton)
+            applyBarTitle(liveRefreshButton)
+        }
+        // A label-only change must also apply when the button order stays the same.
+        for case let button as NSButton in middle + trailing { applyBarTitle(button) }
+    }
+
+    @objc func mouseEntered(_ event: NSEvent) {
+        guard let content = window.contentView else { return }
+        updateIconHover(at: content.convert(event.locationInWindow, from: nil))
+    }
+
+    @objc func mouseExited(_ event: NSEvent) {
+        danmakuOverlay.endHover()
+        iconHoverPill.isHidden = true
+    }
+
+    // Use the dock's hit test so clipped controls in the scrolling stack never match.
+    func updateIconHover(at point: NSPoint) {
+        guard let content = window.contentView, !toolbarContainer.isHidden,
+              view.frame.contains(point),
+              let button = toolbarContainer.hitTest(point) as? NSButton,
+              button.image != nil, button.imagePosition == .imageOnly, button.title.isEmpty else {
+            iconHoverPill.isHidden = true
+            return
+        }
+        let text: String
+        switch button {
+        case playPauseButton: text = "播放/暂停"
+        case nextButton: text = "下一集"
+        case sleepTimerButton: text = "定时停止"
+        case rotateButton: text = "画面旋转"
+        case floatButton: text = "窗口置顶"
+        case chapterButton: text = "章节"
+        case subtitleButton: text = "字幕"
+        default: text = barTitles[button] ?? ""
+        }
+        let limit = view.frame.insetBy(dx: 6, dy: 6)
+        guard !text.isEmpty, limit.width > 16, limit.height >= 26 else {
+            iconHoverPill.isHidden = true
+            return
+        }
+        let anchor = button.convert(button.bounds, to: content)
+        iconHoverLabel.stringValue = text
+        let width = min(limit.width, ceil(iconHoverLabel.intrinsicContentSize.width) + 16)
+        let x = min(max(limit.minX, anchor.midX - width / 2), limit.maxX - width)
+        let y = min(max(limit.minY, anchor.maxY + 6), limit.maxY - 26)
+        iconHoverPill.frame = NSRect(x: x, y: y, width: width, height: 26)
+        iconHoverLabel.frame = iconHoverPill.bounds.insetBy(dx: 8, dy: 5)
+        iconHoverPill.isHidden = false
+    }
+
+    private func layoutBar(width: CGFloat, height: CGFloat, hideDock: Bool) {
+        let live = descriptor?.liveDanmakuUrl != nil
+        let bridge = descriptor?.bridgeUrl != nil
+        let danmaku = descriptor?.danmakuAvailable == true
+        configureBar(live: live)
+        let left: [NSView] = [playPauseButton, nextButton, liveRefreshButton, timeLabel]
+        var visible = Set(isClassicUi ? centerControls : left + centerControls + rightControls)
+        let availability: [(NSView, Bool)] = [
+            (nextButton, bridge), (liveRefreshButton, live),
+            (danmakuButton, danmaku), (danmakuSettingsButton, danmaku),
+            (danmakuInput, danmaku && (live || bridge)), (danmakuSendButton, danmaku && (live || bridge)),
+            (listenButton, bridge), (selectButton, bridge), (detailsButton, bridge), (commentsButton, bridge),
+            (chapterButton, !chapters.isEmpty), (subtitleButton, bridge || nativeGroup?.options.isEmpty == false),
+            (rateButton, !live), (qualityButton, !isAudioOnlyMode && (bridge || live) && descriptor?.qualityOptions?.isEmpty == false)
+        ]
+        for (control, available) in availability where !available { visible.remove(control) }
+
+        // Measure detached children by intrinsic size, never by their previous frame.
+        func measure(_ views: [NSView], _ stack: NSStackView) -> CGFloat {
+            let items = views.filter { visible.contains($0) }
+            guard !items.isEmpty else { return 0 }
+            return items.reduce(stack.edgeInsets.left + stack.edgeInsets.right) { sum, control in
+                if control === volumeSlider { return sum + 66 }
+                if control === danmakuInput { return sum + 210 }
+                let minimum: CGFloat = (control as? NSButton)?.title.isEmpty == false ? 48 : 28
+                return sum + max(minimum, ceil(control.intrinsicContentSize.width))
+            } + CGFloat(items.count - 1) * stack.spacing
+        }
+        func applyVisibility() {
+            for control in left + barGroups.values.flatMap({ $0 }) + [liveChatButton] {
+                control.isHidden = !visible.contains(control)
+            }
+        }
+        func fitted(_ stack: NSStackView, _ controls: [NSView]) -> CGFloat {
+            guard controls.contains(where: visible.contains) else { return 0 }
+            stack.layoutSubtreeIfNeeded()
+            return max(measure(controls, stack), ceil(stack.fittingSize.width))
+        }
+        if isClassicUi {
+            applyVisibility()
+            let contentWidth = fitted(toolbar, centerControls)
+            guard contentWidth > 0 else {
+                toolbarContainer.isHidden = true
+                toolbarScroll.isHidden = true
+                return
+            }
+            let dockWidth = min(max(160, width - 24), contentWidth + 20)
+            toolbarContainer.frame = NSRect(x: (width - dockWidth) / 2, y: 14, width: dockWidth, height: 40)
+            toolbarScroll.isHidden = false
+            layoutScrollingBar(x: 10, y: 0, viewport: dockWidth - 20, height: 40, contentWidth: contentWidth)
+            return
+        }
+        let core: [NSView] = [volumeButton, floatButton, fullScreenButton]
+        let priority: [NSView] = [volumeSlider, chapterButton, subtitleButton, rateButton, qualityButton]
+        let extras = rightControls.reversed().filter { !core.contains($0) && !priority.contains($0) }
+        let candidates = priority.filter { rightControls.contains($0) } + extras
+            + [nextButton, liveRefreshButton] + core.filter { rightControls.contains($0) && $0 !== fullScreenButton }
+        func drop(_ control: NSView) {
+            visible.remove(control)
+            if control === danmakuInput || control === danmakuSendButton {
+                visible.remove(danmakuInput)
+                visible.remove(danmakuSendButton)
+            }
+        }
+        let budget = width - 10
+        for control in candidates where visible.contains(control) {
+            if measure(left, primaryLeftStack) + measure(rightControls, primaryRightStack) <= budget { break }
+            drop(control)
+        }
+        applyVisibility()
+        var leftW = fitted(primaryLeftStack, left)
+        var rightW = fitted(primaryRightStack, rightControls)
+        for control in candidates where visible.contains(control) {
+            if leftW + rightW <= budget { break }
+            drop(control)
+            applyVisibility()
+            leftW = fitted(primaryLeftStack, left)
+            rightW = fitted(primaryRightStack, rightControls)
+        }
+        leftW = min(leftW, max(0, budget - rightW))
+        primaryLeftStack.frame = NSRect(x: 2, y: 2, width: leftW, height: height)
+        primaryRightStack.isHidden = rightW == 0
+        primaryRightStack.frame = NSRect(x: width - rightW - 2, y: 2, width: rightW, height: height)
+
+        let start = primaryLeftStack.frame.maxX + 6
+        let gap = primaryRightStack.frame.minX - 6 - start
+        let show = gap >= 88 && width > 400 && centerControls.contains(where: visible.contains)
+        if hideDock || !visible.contains(danmakuInput) || (!show && centerControls.contains(danmakuInput)) {
+            if let editor = danmakuInput.currentEditor(), window.firstResponder === editor {
+                window.makeFirstResponder(nil)
+            }
+        }
+        toolbarScroll.isHidden = !show
+        guard show else { return }
+        let contentWidth = fitted(toolbar, centerControls)
+        let viewport = min(contentWidth, gap)
+        let x = start + (gap - viewport) / 2
+        layoutScrollingBar(x: x, y: 2, viewport: viewport, height: height, contentWidth: contentWidth)
+    }
+
+    private func layoutScrollingBar(x: CGFloat, y: CGFloat, viewport: CGFloat, height: CGFloat, contentWidth: CGFloat) {
+        let offset = min(max(0, toolbarScroll.contentView.bounds.minX), contentWidth - viewport)
+        toolbarScroll.frame = NSRect(x: x, y: y, width: viewport, height: height)
+        toolbar.frame = NSRect(x: 0, y: 0, width: contentWidth, height: height)
+        toolbar.layoutSubtreeIfNeeded()
+        toolbarScroll.contentView.scroll(to: NSPoint(x: offset, y: 0))
+        toolbarScroll.reflectScrolledClipView(toolbarScroll.contentView)
+    }
+
     func layoutPlayer(animated: Bool = false) {
         guard let content = window?.contentView else { return }
         let bounds = content.bounds
         let isLiveMode = descriptor?.liveDanmakuUrl != nil
-        let hasBridge = descriptor?.bridgeUrl != nil
         let drawerOpen = picker != nil
-        let width: CGFloat = drawerOpen
+        let preferredWidth: CGFloat = drawerOpen
             ? (isLiveMode ? min(360, max(300, bounds.width * 0.28)) : min(410, max(340, bounds.width * 0.31)))
             : 0
-        let videoWidth = max(300, bounds.width - width)
+        let width = min(preferredWidth, max(0, bounds.width - 300))
+        let videoWidth = bounds.width - width
         let targetViewFrame = NSRect(x: 0, y: 0, width: videoWidth, height: bounds.height)
         let targetSidebarFrame = NSRect(x: drawerOpen ? videoWidth : bounds.width, y: 0, width: drawerOpen ? width : max(320, sidebar.frame.width), height: bounds.height)
         let targetEdgeFrame = NSRect(x: videoWidth - 30, y: max(0, (bounds.height - 64) / 2), width: 26, height: 64)
@@ -2378,50 +3360,70 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             edgeToggle.frame = targetEdgeFrame
         }
 
-        toolbar?.isHidden = chromeHidden
-        toolbarContainer.isHidden = chromeHidden
-        let canSendDanmaku = (isLiveMode || hasBridge) && descriptor?.danmakuAvailable == true
-        danmakuSettingsButton.isHidden = descriptor?.danmakuAvailable != true
-        listenButton.isHidden = !hasBridge
-        danmakuInput.isHidden = !canSendDanmaku
-        danmakuSendButton.isHidden = !canSendDanmaku
-        liveChatButton.isHidden = !isLiveMode
+        let classic = isClassicUi
+        if classic != showingClassicBar {
+            cancelInteractions()
+            systemControls = false
+            systemControlsItem?.state = classic ? .on : .off
+            videoSingleClick?.isEnabled = !classic
+            view.controlsStyle = classic ? .floating : .none
+            view.showsFullScreenToggleButton = false
+            let layer = toolbarContainer.layer
+            layer?.cornerRadius = classic ? 15 : 0
+            layer?.borderWidth = classic ? 0.75 : 0
+            layer?.borderColor = classic ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
+            layer?.backgroundColor = classic
+                ? NSColor(srgbRed: 24/255, green: 26/255, blue: 32/255, alpha: 0.78).cgColor
+                : NSColor.clear.cgColor
+        }
+        let hideDock = chromeHidden || systemControls
+        primaryLeftStack.isHidden = classic
+        primaryRightStack.isHidden = classic
+        bottomGradientBackdrop.isHidden = classic || hideDock
+        toolbar?.isHidden = hideDock
+        toolbarContainer.isHidden = hideDock
+        iconHoverPill.isHidden = true
+        if classic || hideDock || isLiveMode { hoverPreviewPill.isHidden = true; hoverTarget = nil }
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
         let liveDrawerActive = isLiveMode && drawerOpen
         liveChatButton.contentTintColor = liveDrawerActive ? pink : NSColor.white.withAlphaComponent(0.92)
-        liveChatButton.layer?.backgroundColor = liveDrawerActive ? pink.withAlphaComponent(0.22).cgColor : NSColor.white.withAlphaComponent(0.08).cgColor
-        selectButton.isHidden = !hasBridge
-        nextButton.isHidden = !hasBridge
-        liveRefreshButton.isHidden = !isLiveMode
-        rateButton.isHidden = isLiveMode
-        detailsButton.isHidden = !hasBridge
-        commentsButton.isHidden = !hasBridge
-        rotateButton.isHidden = false
-        qualityButton.isHidden = isAudioOnlyMode || (descriptor?.qualityOptions?.isEmpty ?? true)
+        liveChatButton.layer?.backgroundColor = liveDrawerActive ? pink.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor
+        progressBar.isHidden = classic || isLiveMode
+
         listenOverlay.frame = view.bounds
         volumeOsd.frame = NSRect(x: floor((videoWidth - 136) / 2), y: floor((bounds.height - 46) / 2), width: 136, height: 46)
-        if let toolbar {
-            toolbar.layoutSubtreeIfNeeded()
-            let toolbarContentWidth = max(120, ceil(toolbar.fittingSize.width))
-            toolbar.frame = NSRect(x: 0, y: 0, width: toolbarContentWidth, height: 40)
-            let maxBarWidth = max(160, videoWidth - 24)
-            let barWidth = min(maxBarWidth, toolbarContentWidth + 20)
-            toolbarContainer.frame = NSRect(x: floor((videoWidth - barWidth) / 2), y: 14, width: barWidth, height: 40)
-            toolbarScroll.frame = NSRect(x: 10, y: 0, width: max(1, barWidth - 20), height: 40)
-            let maxScrollX = max(0, toolbarContentWidth - toolbarScroll.contentView.bounds.width)
-            if toolbarScroll.contentView.bounds.origin.x > maxScrollX {
-                toolbarScroll.contentView.scroll(to: NSPoint(x: maxScrollX, y: 0))
-                toolbarScroll.reflectScrolledClipView(toolbarScroll.contentView)
-            }
+
+        if classic {
+            layoutBar(width: videoWidth, height: 40, hideDock: hideDock)
+        } else {
+            let insetX: CGFloat = 10
+            let dockW = max(160, videoWidth - insetX * 2)
+            let progressH: CGFloat = isLiveMode ? 0 : 14
+            let primaryH: CGFloat = 40
+            let dockH = progressH + primaryH + 4
+            let gradientFrame = NSRect(x: 0, y: 0, width: videoWidth, height: dockH + 34)
+            let dockFrame = NSRect(x: insetX, y: 4, width: dockW, height: dockH)
+            bottomGradientBackdrop.frame = gradientFrame
+            toolbarContainer.frame = dockFrame
+            progressBar.frame = NSRect(x: 2, y: primaryH + 2, width: dockW - 4, height: progressH)
+            layoutBar(width: dockW, height: primaryH, hideDock: hideDock)
         }
-        subtitleOverlay.bottomInset = chromeHidden ? 30 : 76
+
+        if !hoverPreviewPill.isHidden, let target = hoverTarget {
+            positionPreview(windowPoint: target.windowPoint, size: hoverPreviewPill.frame.size,
+                            vf: targetViewFrame, dock: toolbarContainer.frame)
+        }
+        let overlayHost = view.contentOverlayView ?? view
+        subtitleOverlay.frame = overlayHost.bounds
+        subtitleOverlay.bottomInset = classic ? (chromeHidden ? 30 : 148)
+            : (systemControls ? 116 : (hideDock ? 30 : toolbarContainer.frame.height + 14))
         if isLiveMode {
             edgeToggle.isHidden = false
             edgeToggle.alphaValue = (chromeHidden && !drawerOpen) ? 0.55 : 1.0
             edgeToggle.image = NSImage(systemSymbolName: drawerOpen ? "chevron.right" : "chevron.left", accessibilityDescription: drawerOpen ? "收起实时弹幕" : "展开实时弹幕")
             edgeToggle.toolTip = drawerOpen ? "收起实时弹幕" : "向左展开实时弹幕"
         } else {
-            edgeToggle.isHidden = chromeHidden || !hasBridge
+            edgeToggle.isHidden = chromeHidden || descriptor?.bridgeUrl == nil
             edgeToggle.alphaValue = 1.0
             edgeToggle.image = NSImage(systemSymbolName: drawerOpen ? "chevron.right" : "chevron.left", accessibilityDescription: drawerOpen ? "收起侧栏" : "展开侧栏")
             edgeToggle.toolTip = drawerOpen ? "收起右侧栏" : "展开简介 / 评论 / 选集"
@@ -2602,6 +3604,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     func seekToTimestamp(_ seconds: Double, label: String) {
         let duration = player.currentItem?.duration.seconds ?? .infinity
         let target = max(0, min(seconds, duration.isFinite ? duration : seconds))
+        danmakuOverlay.resetHoverForSeek()
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         showBriefToast("已空降到 \(label)")
     }
@@ -2820,6 +3823,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
     @objc func nextClicked() { navigate(path: "next", body: [:]) }
     func navigate(path: String, body: [String: Any]) {
+        iconHoverPill.isHidden = true
         guard !navigationBusy else { return }
         flushProgress(wait: true)
         navigationBusy = true; updateButtons()
@@ -3282,6 +4286,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     func seek(by seconds: Double) {
         let duration = player.currentItem?.duration.seconds ?? .infinity
         let target = max(0, min(player.currentTime().seconds + seconds, duration.isFinite ? duration : .infinity))
+        danmakuOverlay.resetHoverForSeek()
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -3438,6 +4443,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if selfTest && Date().timeIntervalSince(startedAt) > 60 { fail("Self-test timed out after 60 seconds"); return }
         let time = player.currentTime()
         let nowPlaying = player.timeControlStatus == .playing && player.rate > 0
+        updatePlaybackControls()
         if (nowPlaying && Date().timeIntervalSince(lastProgressSent) >= 15) || (wasPlaying && !nowPlaying) { flushProgress() }
         wasPlaying = nowPlaying
         if let until = skipToastUntil, Date() > until { skipToastUntil = nil; if !playbackFailed { hideStatus() } }
@@ -3446,11 +4452,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         subtitleOverlay.update(time: time.seconds)
         updateCurrentChapterLabel(seconds: time.seconds)
         // If user turns on a subtitle track via AVPlayerView's native CC button, avoid double-rendering with our custom overlay.
-        if let item = player.currentItem, let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+        if let item = player.currentItem, let group = nativeGroup {
             let nativeSelected = item.currentMediaSelection.selectedMediaOption(in: group) != nil
             if nativeSelected && !usingNativeCC {
+                cancelSubtitleCueTasks()
                 usingNativeCC = true
                 if subtitleOverlay.enabled {
+                    subtitleOverlay.clear()
                     subtitleOverlay.enabled = false
                     activePrimarySubtitleLan = nil
                     activeSecondarySubtitleLan = nil
@@ -3477,7 +4485,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         }
         if !hasFrame && !preloading && !streamingAssets.isEmpty && Date().timeIntervalSince(startedAt) > 35 { fail("流式首帧等待超时"); return }
         if hasFrame, let item = player.currentItem {
-            let buffered = item.loadedTimeRanges.map { CMTimeRangeGetEnd($0.timeRangeValue).seconds - time.seconds }.max() ?? 0
+            let buffered = max(0, bufferedEnd(item, at: time) - time.seconds)
             if selfTest || buffered >= 30 || item.duration.seconds - time.seconds <= 1 { startBackgroundCache() }
         }
         if player.timeControlStatus == .playing {
@@ -3563,12 +4571,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         exit(code)
     }
     func cleanup() {
+        cancelInteractions()
+        nativeGroup = nil
         generation += 1
         danmakuGeneration += 1
         navigationTask?.cancel()
         danmakuTask?.cancel()
         subtitleListTask?.cancel()
-        subtitleCueTask?.cancel()
+        cancelSubtitleCueTasks()
         onlineViewersTask?.cancel()
         detailLoadTask?.cancel()
         pickerLoadTask?.cancel()
@@ -3691,8 +4701,12 @@ MainActor.assumeIsolated {
         delegate.selfTest = true
         delegate.setupWindow()
         var checks: [String: Bool] = [:]
+        let languageArgs = ["-AppleLanguages", "(zh-Hans)"]
+        checks["appleLanguagesArguments"] = playerArguments(["video.json"] + languageArgs) == ["video.json"]
+            && playerArguments(languageArgs + ["--self-test", "video.json"]) == ["--self-test", "video.json"]
         checks["avkitPresentationDisabled"] = !delegate.view.showsFullScreenToggleButton
         checks["systemFullscreenAction"] = delegate.fullScreenButton.action == #selector(PlayerApp.toggleFullScreen)
+        checks["pipAllowed"] = delegate.view.allowsPictureInPicturePlayback
         checks["pipDelegateWired"] = delegate.view.pictureInPictureDelegate === delegate
         checks["windowNotReleasedWhenClosed"] = !delegate.window.isReleasedWhenClosed
         delegate.playerViewWillStartPicture(inPicture: delegate.view)
@@ -3701,18 +4715,385 @@ MainActor.assumeIsolated {
         checks["nonPipAllowsLastWindowTerminate"] = delegate.applicationShouldTerminateAfterLastWindowClosed(application)
         delegate.danmakuOverlay.frame = NSRect(x: 0, y: 0, width: 1200, height: 730)
         delegate.danmakuOverlay.enabled = true
+        let dm = delegate.danmakuOverlay
+        let options = DanmakuOptions(areaPercent: 50, opacityPercent: 80, fontScalePercent: 100, speedLevel: 2, colorful: true)
+        let raw = Data(#"{"time":0,"text":"01:23 测试","mode":1,"color":16777215,"dmid":"9223372036854775806"}"#.utf8)
+        let entry = try! JSONDecoder().decode(DanmakuEntry.self, from: raw)
+        checks["vodDmidExact"] = entry.dmid == "9223372036854775806"
+        dm.load(DanmakuPayload(cid: 12, items: [entry, DanmakuEntry(time: 0, text: "继续滚动", mode: 1, color: 0xFFFFFF)], options: options))
+        dm.update(time: 3.5)
+        let point = NSPoint(x: 610, y: 25)
+        dm.trackHover(point)
+        checks["vodHover"] = dm.hoverFrame != nil && dm.drawnCount == 2
+        dm.update(time: 12)
+        if let frame = dm.hoverFrame {
+            let center = NSPoint(x: frame.midX, y: frame.midY)
+            dm.trackHover(center)
+            checks["vodOnlyHoveredSurvives"] = dm.drawnCount == 1 && dm.hoverFrame == frame
+            checks["vodCapsuleHit"] = dm.hitTest(dm.convert(center, to: dm.superview)) is NSButton
+            checks["vodTimestampHit"] = dm.hitTest(dm.convert(point, to: dm.superview)) === dm
+        }
+        dm.endHover()
+        dm.update(time: 13)
+        checks["vodResumes"] = dm.hoverFrame == nil && dm.drawnCount == 1
+        dm.resetHoverForSeek()
+        dm.update(time: 3.5)
+        dm.trackHover(point)
+        dm.enabled = false
+        checks["vodHiddenClears"] = dm.hoverFrame == nil && dm.drawnCount == 0
+        dm.enabled = true
+        checks["commentsThreshold"] = CommentsPanelView.shouldLoadMore(distance: 160, busy: false, hasMore: true, count: 1)
+            && !CommentsPanelView.shouldLoadMore(distance: 161, busy: false, hasMore: true, count: 1)
+            && !CommentsPanelView.shouldLoadMore(distance: 0, busy: true, hasMore: true, count: 1)
+            && !CommentsPanelView.shouldLoadMore(distance: 0, busy: false, hasMore: false, count: 1)
+            && !CommentsPanelView.shouldLoadMore(distance: 0, busy: false, hasMore: true, count: 0)
         delegate.danmakuOverlay.configureLive()
+        dm.trackHover(point)
+        checks["liveNoHover"] = dm.hoverFrame == nil
         delegate.danmakuOverlay.pushLive([LiveDanmakuItem(id: 1, text: "直播弹幕测试", mode: 1, color: 0xFFFFFF)], options: DanmakuOptions(areaPercent: 50, opacityPercent: 80, fontScalePercent: 100, speedLevel: 2, colorful: true))
         checks["liveDanmakuDrawn"] = delegate.danmakuOverlay.drawnCount == 1
         delegate.danmakuOverlay.clear()
+        let systemItem = NSMenuItem()
+        delegate.toggleSystemControls(systemItem)
+        checks["pipControlsAvailable"] = delegate.subtitleOverlay.bottomInset >= 116 && delegate.view.controlsStyle == .floating && delegate.toolbarContainer.isHidden
+        delegate.toggleSystemControls(systemItem)
+        checks["customControlsRestored"] = delegate.view.controlsStyle == .none && !delegate.toolbarContainer.isHidden
+        delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: "local", danmakuAvailable: true,
+                                         qualityOptions: [QualityOption(qn: 120, label: "4K 超高清")])
+        delegate.chapters = [ChapterEntry(content: "测试章节", fromMs: 0, toMs: 1000, timeText: "00:00", imageUrl: nil)]
+        delegate.setBarTitle(delegate.chapterButton, "测试较长的章节标题")
+        delegate.qualityButton.title = "4K 超高清"
         delegate.window.setContentSize(NSSize(width: 420, height: 260))
         delegate.layoutPlayer()
         checks["windowCanShrinkTo420"] = delegate.window.contentView!.bounds.width <= 421
             && delegate.toolbarContainer.frame.width <= 400
+        @MainActor func checkDock(_ suffix: String) {
+            delegate.window.contentView?.layoutSubtreeIfNeeded()
+            let bounds = delegate.toolbarContainer.bounds
+            let left = delegate.primaryLeftStack.frame
+            let right = delegate.primaryRightStack.frame
+            let bar = delegate.progressBar.frame
+            checks["singleRow" + suffix] = left.width > 0 && right.width > 0 && left.maxX <= right.minX
+                && left.midY == right.midY && bounds.contains(left) && bounds.contains(right)
+                && delegate.view.frame.contains(delegate.toolbarContainer.frame)
+            let live = delegate.descriptor?.liveDanmakuUrl != nil
+            checks["progressBar" + suffix] = live
+                ? delegate.progressBar.isHidden && bar.height == 0
+                : !delegate.progressBar.isHidden && bar.height > 0 && bar.width > 0 && bounds.contains(bar)
+                    && max(left.maxY, right.maxY) <= bar.minY
+            var stacks = [("Left", delegate.primaryLeftStack!), ("Right", delegate.primaryRightStack!)]
+            if !delegate.toolbarScroll.isHidden {
+                let middle = delegate.toolbarScroll.frame
+                checks["middle" + suffix] = bounds.contains(middle) && middle.midY == left.midY
+                    && left.maxX <= middle.minX && middle.maxX <= right.minX && (live || middle.maxY <= bar.minY)
+                stacks.append(("Center", delegate.toolbar!))
+            }
+            for (name, stack) in stacks {
+                let frames = stack.arrangedSubviews.filter { !$0.isHidden }.map { $0.convert($0.bounds, to: stack) }
+                checks["controls" + name + suffix] = !frames.isEmpty
+                    && frames.allSatisfy { !$0.isEmpty && stack.bounds.contains($0) }
+                    && zip(frames, frames.dropFirst()).allSatisfy { $0.maxX <= $1.minX }
+            }
+            checks["coreControls" + suffix] = [delegate.playPauseButton, delegate.volumeButton, delegate.floatButton,
+                delegate.fullScreenButton, delegate.timeLabel].allSatisfy { !$0.isHidden && $0.superview != nil }
+        }
+        checkDock("420")
+        delegate.picker = delegate.sidebar
+        delegate.timeLabel.stringValue = "10:12:34 / 11:23:45"
+        delegate.layoutPlayer()
+        checkDock("420Sidebar")
+        checks["compactDegradation"] = delegate.volumeSlider.isHidden && delegate.chapterButton.isHidden
+            && delegate.subtitleButton.isHidden && delegate.rateButton.isHidden && delegate.qualityButton.isHidden
+        delegate.descriptor = nil
+        delegate.chapters = []
+        delegate.closePicker()
+        let slider = delegate.volumeSlider
+        slider.onChange?(0, true)
+        delegate.volumeButton.performClick(nil)
+        checks["unmuteFallback"] = !delegate.player.isMuted && delegate.player.volume == 0.1
+        slider.onChange?(0.03, true)
+        delegate.volumeButton.performClick(nil)
+        let muted = delegate.player.isMuted && slider.isMuted && slider.value == 0
+        delegate.volumeButton.performClick(nil)
+        checks["lowVolumeRestore"] = muted && !delegate.player.isMuted && delegate.player.volume == 0.03
+        slider.onChange?(0, true)
+        let zeroMuted = delegate.player.isMuted && delegate.player.volume == 0
+        delegate.volumeButton.performClick(nil)
+        checks["sliderZeroRestore"] = zeroMuted && delegate.player.volume == 0.03
+        delegate.adjustVolume(by: -0.05)
+        let wheelMuted = delegate.player.isMuted && slider.isMuted
+        delegate.adjustVolume(by: 0.05)
+        checks["wheelMute"] = wheelMuted && !delegate.player.isMuted && slider.value == 0.05
+
+        let progress = BiliProgressBarView(frame: .zero)
+        progress.progress = 0.5
+        var begins = 0, seeks: [Double] = []
+        progress.onBeginScrub = { begins += 1 }
+        progress.onSeek = { if $1 { seeks.append($0) } }
+        @MainActor func sliderSemantics(_ control: NSView, _ label: String, _ value: NSNumber) -> Bool {
+            control.isAccessibilityElement() && control.accessibilityRole() == .slider
+                && control.accessibilityLabel() == label
+                && control.accessibilityMinValue() as? NSNumber == 0
+                && control.accessibilityMaxValue() as? NSNumber == 1
+                && control.accessibilityValue() as? NSNumber == value
+        }
+        checks["progressAX"] = sliderSemantics(progress, "播放进度", 0.5)
+            && progress.accessibilityPerformIncrement() && progress.accessibilityPerformDecrement()
+            && begins == 2 && seeks == [0.51, 0.5]
+        checks["volumeAX"] = sliderSemantics(slider, "音量", NSNumber(value: Float(0.05)))
+            && slider.accessibilityPerformIncrement() && delegate.player.volume == 0.1
+            && slider.accessibilityPerformDecrement() && delegate.player.volume == 0.05
+
+        let qualities = [QualityOption(qn: 120, label: "4K 超高清"), QualityOption(qn: 80, label: "1080P 高清")]
+        delegate.window.setContentSize(NSSize(width: 1280, height: 720))
+        delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: "local", danmakuAvailable: true,
+                                         qualityQn: 120, qualityOptions: qualities)
+        let title = "第一章：从准备工作到完整演示的详细步骤与注意事项"
+        delegate.chapters = [ChapterEntry(content: title, fromMs: 0, toMs: 60000, timeText: "00:00", imageUrl: nil)]
+        delegate.setBarTitle(delegate.chapterButton, title)
+        delegate.subtitleTracks = [SubtitleTrackSummary(lan: "zh", label: "中文", isAi: false)]
+        delegate.updateSubtitleButtonStyle()
+        delegate.updateQualityMenu()
+        checkDock("VOD")
+        checks["vodCombination"] = [delegate.qualityButton, delegate.chapterButton, delegate.subtitleButton,
+            delegate.danmakuInput, delegate.danmakuSendButton].allSatisfy { !$0.isHidden && $0.superview != nil }
+
+        let subtitles = delegate.subtitleOverlay
+        let layers = subtitles.superview?.subviews ?? []
+        checks["subtitleAboveDanmaku"] = layers.contains(delegate.danmakuOverlay)
+            && (layers.firstIndex(of: subtitles) ?? -1) > (layers.firstIndex(of: delegate.danmakuOverlay) ?? -1)
+        delegate.applySubtitleTrack(SubtitleCuePayload(lan: "zh", label: "中文", cues: []), isSecondary: false)
+        checks["emptySubtitleOff"] = !subtitles.enabled && delegate.activePrimarySubtitleLan == nil
+            && delegate.subtitleButton.title == "字幕(1)"
+        let longCue = SubtitleCue(from: 0, to: 25, content: "长字幕测试")
+        let shortCue = SubtitleCue(from: 3, to: 5, content: "短字幕")
+        delegate.applySubtitleTrack(SubtitleCuePayload(lan: "zh", label: "中文", cues: [longCue, shortCue]), isSecondary: false)
+        checkDock("SubtitleOn")
+        @MainActor func pillVisible(at time: Double) -> Bool {
+            subtitles.update(time: time)
+            subtitles.layoutSubtreeIfNeeded()
+            guard let frame = subtitles.visiblePillFrame else { return false }
+            return frame.width > 0 && frame.height > 0 && subtitles.bounds.contains(frame)
+        }
+        checks["subtitleFrame"] = !subtitles.frame.isEmpty && subtitles.frame == subtitles.superview?.bounds
+        checks["subtitlePill"] = delegate.subtitleButton.title == "字幕开" && pillVisible(at: 1)
+        checks["subtitleLong"] = pillVisible(at: 20)
+        subtitles.update(time: .nan)
+        checks["subtitleInvalidTime"] = subtitles.visiblePillFrame == nil
+        checks["subtitleResume"] = pillVisible(at: 20)
+        delegate.applySubtitleTrack(SubtitleCuePayload(lan: "en", label: "English", cues: [longCue]), isSecondary: true)
+        checks["subtitleDual"] = delegate.subtitleButton.title == "双语" && pillVisible(at: 20)
+        checkDock("SubtitleDual")
+        delegate.disableSubtitles()
+        checkDock("SubtitleOff")
+
+        let original = delegate.descriptor
+        @MainActor func hover(_ button: NSButton) {
+            delegate.window.contentView?.layoutSubtreeIfNeeded()
+            let frame = button.convert(button.bounds, to: delegate.window.contentView)
+            delegate.updateIconHover(at: NSPoint(x: frame.midX, y: frame.midY))
+        }
+        let toggle = delegate.danmakuButton
+        checks["centerLabelsDefault"] = toggle.title == "弹幕"
+        delegate.descriptor?.playerBarCenterItems = ["danmaku_toggle", "danmaku_settings", "listen",
+            "sleep_timer", "subtitle", "chapter", "pin", "fullscreen", "quality"]
+        delegate.descriptor?.playerBarRightItems = ["volume"]
+        delegate.descriptor?.playerBarShowCenterLabels = true
+        delegate.layoutPlayer()
+        hover(toggle)
+        checks["centerLabelsOn"] = toggle.title == "弹幕" && toggle.imagePosition == .imageLeading
+            && toggle.frame.width >= 48 && delegate.danmakuSettingsButton.title == "弹幕设置"
+            && delegate.floatButton.title == "置顶" && delegate.fullScreenButton.title == "全屏"
+            && delegate.iconHoverPill.isHidden
+        delegate.descriptor?.playerBarShowCenterLabels = false
+        delegate.layoutPlayer()
+        let webSize = delegate.window.contentView!.bounds.size
+        let webCenter = delegate.toolbar.arrangedSubviews
+        let webRight = delegate.primaryRightStack.arrangedSubviews
+        delegate.descriptor?.playerUiStyle = "classic"
+        delegate.window.setContentSize(NSSize(width: 420, height: 260))
+        delegate.layoutPlayer()
+        delegate.window.contentView?.layoutSubtreeIfNeeded()
+        let capsule = delegate.toolbarContainer.frame
+        checks["classicControls"] = delegate.view.controlsStyle == .floating
+            && delegate.progressBar.isHidden && delegate.primaryLeftStack.isHidden
+            && delegate.primaryRightStack.isHidden && delegate.bottomGradientBackdrop.isHidden
+            && delegate.subtitleOverlay.bottomInset == 148
+        checks["classicCapsule"] = !delegate.toolbarContainer.isHidden && !delegate.toolbarScroll.isHidden
+            && capsule.height == 40 && capsule.minY == 14 && capsule.width <= 400
+            && capsule.midX == delegate.view.frame.midX && delegate.toolbarContainer.layer?.cornerRadius == 15
+            && delegate.toolbar.frame.width > delegate.toolbarScroll.frame.width
+        hover(delegate.nextButton)
+        checks["classicLabels"] = delegate.selectButton.title == "选集" && toggle.title == "弹幕"
+            && delegate.listenButton.title == "听视频" && delegate.detailsButton.title == "简介"
+            && delegate.commentsButton.title == "评论" && delegate.iconHoverPill.isHidden
+            && delegate.nextButton.title == "下一集" && delegate.danmakuSettingsButton.title == "弹幕设置"
+            && delegate.floatButton.title == "置顶" && delegate.fullScreenButton.title == "全屏"
+        delegate.descriptor?.classicBarItems = ["pin", "danmaku_toggle", "pin", "volume", "next"]
+        delegate.descriptor?.classicBarShowLabels = false
+        delegate.layoutPlayer()
+        hover(toggle)
+        let compact = [delegate.floatButton, toggle, delegate.nextButton]
+        checks["classicOrder"] = delegate.toolbar.arrangedSubviews == compact && delegate.selectButton.isHidden
+        checks["classicCompact"] = compact.allSatisfy {
+            !$0.isHidden && $0.title.isEmpty && $0.imagePosition == .imageOnly && (28...34).contains($0.frame.width)
+        }
+        checks["classicHover"] = !delegate.iconHoverPill.isHidden && delegate.iconHoverLabel.stringValue == "弹幕"
+        delegate.descriptor?.classicBarShowLabels = true
+        delegate.layoutPlayer()
+        hover(toggle)
+        checks["classicLabelsRestored"] = toggle.title == "弹幕" && toggle.imagePosition == .imageLeading
+            && delegate.iconHoverPill.isHidden
+        delegate.descriptor?.classicBarItems = []
+        delegate.layoutPlayer()
+        checks["classicEmpty"] = delegate.toolbar.arrangedSubviews.isEmpty && delegate.toolbarContainer.isHidden
+        delegate.descriptor?.classicBarItems = nil
+        delegate.layoutPlayer()
+        delegate.toggleSystemControls(systemItem)
+        delegate.chromeHidden = true
+        delegate.layoutPlayer()
+        checks["classicHidden"] = delegate.view.controlsStyle == .floating
+            && delegate.toolbarContainer.isHidden && delegate.subtitleOverlay.bottomInset == 30
+        delegate.chromeHidden = false
+        delegate.descriptor?.playerUiStyle = "web"
+        delegate.window.setContentSize(webSize)
+        delegate.layoutPlayer()
+        checkDock("WebRestored")
+        checks["webRestored"] = delegate.view.controlsStyle == .none && !delegate.bottomGradientBackdrop.isHidden
+            && !delegate.primaryLeftStack.isHidden && !delegate.primaryRightStack.isHidden
+            && delegate.toolbarContainer.layer?.borderWidth == 0 && delegate.toolbarContainer.layer?.cornerRadius == 0
+            && delegate.toolbar.arrangedSubviews == webCenter && delegate.primaryRightStack.arrangedSubviews == webRight
+            && !delegate.toolbarScroll.isHidden && toggle.title.isEmpty && delegate.selectButton.isHidden
+        delegate.updateSubtitleButtonStyle()
+        delegate.updateListenOverlay()
+        delegate.updateCurrentChapterLabel(seconds: 1)
+        delegate.setSleepTimer(minutes: 15)
+        hover(toggle)
+        let icons = [toggle, delegate.danmakuSettingsButton, delegate.listenButton, delegate.sleepTimerButton,
+                     delegate.subtitleButton, delegate.chapterButton, delegate.floatButton, delegate.fullScreenButton]
+        checks["centerIconsCompact"] = icons.allSatisfy {
+            !$0.isHidden && $0.title.isEmpty && $0.imagePosition == .imageOnly && (28...34).contains($0.frame.width)
+        }
+        checks["iconHover"] = !delegate.iconHoverPill.isHidden && delegate.iconHoverLabel.stringValue == "弹幕"
+            && delegate.view.frame.contains(delegate.iconHoverPill.frame)
+            && delegate.iconHoverPill.frame.minY > toggle.convert(toggle.bounds, to: delegate.window.contentView).maxY
+        hover(delegate.qualityButton)
+        checks["textNoHover"] = !delegate.qualityButton.title.isEmpty && delegate.iconHoverPill.isHidden
+        hover(delegate.playPauseButton)
+        checks["leftIconHover"] = !delegate.iconHoverPill.isHidden && delegate.iconHoverLabel.stringValue == "播放/暂停"
+            && delegate.view.frame.contains(delegate.iconHoverPill.frame)
+        delegate.updateIconHover(at: .zero)
+        checks["iconHoverExit"] = delegate.iconHoverPill.isHidden
+        delegate.descriptor?.playerBarShowCenterLabels = true
+        delegate.layoutPlayer()
+        hover(delegate.volumeButton)
+        checks["rightIconHover"] = !delegate.iconHoverPill.isHidden && delegate.iconHoverLabel.stringValue == "音量"
+            && delegate.view.frame.contains(delegate.iconHoverPill.frame)
+        hover(toggle)
+        checks["centerLabelsRestored"] = toggle.frame.width >= 48 && toggle.title == "弹幕"
+            && !delegate.sleepTimerButton.title.isEmpty && delegate.chapterButton.title.hasPrefix("第一章")
+            && delegate.iconHoverPill.isHidden
+        delegate.cancelSleepTimer(showToast: false)
+        delegate.descriptor = original
+        delegate.descriptor?.playerBarCenterItems = ["quality", "volume"]
+        delegate.descriptor?.playerBarRightItems = ["fullscreen", "danmaku_input", "pin"]
+        delegate.layoutPlayer()
+        checkDock("Custom")
+        checks["customGroups"] = delegate.toolbar.arrangedSubviews == [delegate.qualityButton, delegate.volumeButton, delegate.volumeSlider]
+            && delegate.primaryRightStack.arrangedSubviews == [delegate.fullScreenButton, delegate.danmakuInput,
+                                                              delegate.danmakuSendButton, delegate.floatButton]
+            && delegate.rateButton.isHidden && delegate.commentsButton.isHidden
+        let wasMuted = delegate.player.isMuted
+        delegate.volumeButton.performClick(nil)
+        checks["movedVolumeClick"] = delegate.player.isMuted != wasMuted && slider.isMuted == delegate.player.isMuted
+        delegate.volumeButton.performClick(nil)
+        let midpoint = (delegate.primaryLeftStack.frame.maxX + delegate.primaryRightStack.frame.minX) / 2
+        checks["centered"] = abs(delegate.toolbarScroll.frame.midX - midpoint) < 1 && delegate.toolbarScroll.layer?.mask == nil
+        delegate.descriptor?.playerBarCenterItems = ["danmaku_input", "quality", "volume", "chapter", "rate",
+            "subtitle", "episodes", "listen", "details", "comments", "rotate", "sleep_timer", "danmaku_toggle"]
+        delegate.descriptor?.playerBarRightItems = ["pin", "fullscreen"]
+        delegate.window.setContentSize(NSSize(width: 800, height: 480))
+        delegate.layoutPlayer()
+        checkDock("Overflow")
+        let scroll = delegate.toolbarScroll
+        scroll.contentView.scroll(to: NSPoint(x: 80, y: 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        checks["overflow"] = !scroll.isHidden && delegate.toolbar.frame.width > scroll.frame.width
+            && scroll.contentView.bounds.minX > 0 && scroll.layer?.mask is CAGradientLayer
+        delegate.window.makeFirstResponder(delegate.danmakuInput)
+        let focused = delegate.danmakuInput.currentEditor() != nil
+        delegate.window.setContentSize(NSSize(width: 420, height: 260))
+        delegate.layoutPlayer()
+        checks["narrowCenter"] = scroll.isHidden && focused && delegate.danmakuInput.currentEditor() == nil
+        delegate.descriptor?.playerBarCenterItems = []
+        delegate.descriptor?.playerBarRightItems = []
+        delegate.window.setContentSize(NSSize(width: 1280, height: 720))
+        delegate.layoutPlayer()
+        checks["emptyGroups"] = scroll.isHidden && delegate.primaryRightStack.isHidden && delegate.volumeButton.isHidden
+        delegate.descriptor = original
+        delegate.layoutPlayer()
+
+        delegate.videoShot = VideoShotPayload(imageUrls: [""], indexSeconds: [0], xLen: 1, yLen: 1, xSize: 176, ySize: 99)
+        delegate.updateHoverPreview(fraction: 0.5, windowPoint: NSPoint(x: 1250, y: 80), duration: 60)
+        let before = delegate.hoverPreviewPill.frame
+        let minimum = delegate.window.minSize
+        delegate.window.minSize = .zero
+        delegate.window.setContentSize(NSSize(width: 600, height: 200))
+        delegate.layoutPlayer()
+        let after = delegate.hoverPreviewPill.frame
+        checks["thumbnailResize"] = !delegate.hoverPreviewPill.isHidden && after.maxX < before.maxX
+            && delegate.view.frame.insetBy(dx: 12, dy: 8).contains(after)
+            && after.maxY == delegate.view.frame.maxY - 8
+        delegate.window.minSize = minimum
+        delegate.videoShot = nil
+        delegate.updateHoverPreview(fraction: 0.5, windowPoint: .zero, duration: 60)
+        checks["textPreview"] = !delegate.hoverPreviewPill.isHidden
+            && delegate.view.frame.insetBy(dx: 12, dy: 8).contains(delegate.hoverPreviewPill.frame)
+
+        delegate.window.setContentSize(NSSize(width: 1180, height: 720))
+        delegate.chapters = []
+        delegate.subtitleTracks = []
+        delegate.updateSubtitleButtonStyle()
+        delegate.descriptor = Descriptor(videoUrl: "", danmakuAvailable: true, qualityQn: 80,
+                                         qualityOptions: qualities, liveDanmakuUrl: "local")
+        delegate.updateQualityMenu()
+        delegate.descriptor?.playerUiStyle = "classic"
+        delegate.descriptor?.classicBarItems = []
+        delegate.descriptor?.classicBarShowLabels = false
+        delegate.layoutPlayer()
+        checks["classicLive"] = delegate.toolbar.arrangedSubviews == [delegate.liveRefreshButton, delegate.liveChatButton]
+            && !delegate.liveRefreshButton.isHidden && !delegate.liveChatButton.isHidden
+        delegate.descriptor?.playerUiStyle = "web"
+        delegate.layoutPlayer()
+        checkDock("Live")
+        checks["liveChatLabel"] = delegate.liveChatButton.title == "实时弹幕"
+        checks["liveChatLast"] = delegate.toolbar.arrangedSubviews.last === delegate.liveChatButton
+        checks["liveCombination"] = !delegate.liveRefreshButton.isHidden && !delegate.liveChatButton.isHidden
+            && !delegate.danmakuInput.isHidden && delegate.hoverPreviewPill.isHidden
+        delegate.descriptor?.playerBarCenterItems = []
+        delegate.descriptor?.playerBarShowCenterLabels = false
+        delegate.layoutPlayer()
+        hover(delegate.liveChatButton)
+        checks["liveChatIcon"] = delegate.liveChatButton.title.isEmpty && !delegate.iconHoverPill.isHidden
+            && delegate.iconHoverLabel.stringValue == "实时弹幕"
+        delegate.toggleSystemControls(systemItem)
+        checks["hideDockClearsIconHover"] = delegate.toolbarContainer.isHidden && delegate.iconHoverPill.isHidden
+        delegate.toggleSystemControls(systemItem)
+        checks["liveChatOnly"] = !delegate.toolbarScroll.isHidden && delegate.toolbar.arrangedSubviews == [delegate.liveChatButton]
+        delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: "local", qualityOptions: qualities, audioOnly: true)
+        delegate.isAudioOnlyMode = true
+        delegate.updateListenOverlay()
+        delegate.updateQualityMenu()
+        checkDock("Audio")
+        checks["audioCombination"] = !delegate.listenOverlay.isHidden && delegate.qualityButton.isHidden
+            && !delegate.listenButton.isHidden && delegate.listenButton.title == "看视频"
+        delegate.descriptor = nil
+        delegate.isAudioOnlyMode = false
+        delegate.updateListenOverlay()
         delegate.setSleepTimer(minutes: 15)
         let sleepActive = delegate.sleepDeadline != nil && !delegate.sleepTimerButton.title.isEmpty
         delegate.cancelSleepTimer(showToast: false)
-        checks["sleepTimerWorks"] = sleepActive && delegate.sleepDeadline == nil && delegate.sleepTimerButton.title.isEmpty
+        checks["sleepTimerWorks"] = sleepActive && delegate.sleepDeadline == nil && delegate.sleepTimerButton.title == "定时"
         let tsView = TimestampTextView(text: "空降 01:23 和 1:02:35", maxSeconds: 7200, onSeek: nil)
         checks["timestampTextSafe"] = tsView.string.contains("01:23")
         for turn in 1...4 {
@@ -3725,6 +5106,7 @@ MainActor.assumeIsolated {
             delegate.window.setContentSize(fullscreen ? NSSize(width: 1920, height: 1080) : NSSize(width: 1180, height: 720))
             delegate.picker = delegate.sidebar
             delegate.showChromeAndScheduleHide(); delegate.layoutPlayer()
+            checkDock("Sidebar\(fullscreen)")
             checks["sidebarVisible\(fullscreen)"] = !delegate.sidebar.isHidden
             RunLoop.main.run(until: Date().addingTimeInterval(delegate.chromeHideDelay + 0.25))
             checks["idleHidden\(fullscreen)"] = delegate.chromeHidden && delegate.toolbar.isHidden

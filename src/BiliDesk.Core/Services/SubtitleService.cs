@@ -31,6 +31,7 @@ public static class SubtitleService
         if (string.IsNullOrWhiteSpace(url)) return new();
         if (cueCache.TryGetValue(url, out var cached)) return cached;
         var cues = await api.DownloadSubtitleCuesAsync(url, ct).ConfigureAwait(false);
+        cues = cues.Where(IsDisplayable).ToList();
         if (cueCache.Count >= 64) cueCache.Clear();
         if (cues.Count > 0) cueCache[url] = cues;
         return cues;
@@ -64,14 +65,17 @@ public static class SubtitleService
         return string.IsNullOrEmpty(norm) ? "und" : norm;
     }
 
+    private static bool IsDisplayable(SubtitleCue cue) =>
+        double.IsFinite(cue.from) && double.IsFinite(cue.to) && cue.from >= 0 && cue.to > cue.from
+        && !string.IsNullOrWhiteSpace(cue.content);
+
     public static string ToWebVtt(IReadOnlyList<SubtitleCue> cues)
     {
         var sb = new StringBuilder("WEBVTT\n\n");
         foreach (var cue in cues)
         {
-            if (!double.IsFinite(cue.from) || !double.IsFinite(cue.to) || cue.to <= cue.from || cue.from < 0) continue;
-            var text = (cue.content ?? "").Trim();
-            if (text.Length == 0) continue;
+            if (!IsDisplayable(cue)) continue;
+            var text = cue.content.Trim();
             text = text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
             sb.Append(FormatVttTime(cue.from))
               .Append(" --> ")

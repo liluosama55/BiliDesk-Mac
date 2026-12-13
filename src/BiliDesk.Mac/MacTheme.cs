@@ -197,9 +197,13 @@ public static class MacTheme
         comboStyle.Setters.Add(new Setter(TemplatedControl.BorderBrushProperty, new DynamicResourceExtension("SubtleBorderBrush")));
         app.Styles.Add(comboStyle);
 
-        var windowFontStyle = new Style(x => x.OfType<Window>());
-        windowFontStyle.Setters.Add(new Setter(Avalonia.Controls.Documents.TextElement.FontFamilyProperty, new DynamicResourceExtension("AppFontFamily")));
-        app.Styles.Add(windowFontStyle);
+        var templatedFontStyle = new Style(x => x.OfType<TemplatedControl>());
+        templatedFontStyle.Setters.Add(new Setter(TemplatedControl.FontFamilyProperty, new DynamicResourceExtension("AppFontFamily")));
+        app.Styles.Add(templatedFontStyle);
+
+        var textBlockFontStyle = new Style(x => x.OfType<TextBlock>());
+        textBlockFontStyle.Setters.Add(new Setter(TextBlock.FontFamilyProperty, new DynamicResourceExtension("AppFontFamily")));
+        app.Styles.Add(textBlockFontStyle);
 
         ApplyFont();
     }
@@ -208,7 +212,16 @@ public static class MacTheme
     {
         if (Application.Current is not { } app) return;
         var name = SettingsStore.Instance.UiFontFamily?.Trim() ?? "";
-        app.Resources["AppFontFamily"] = string.IsNullOrEmpty(name) ? FontFamily.Default : new FontFamily(name);
+        var family = string.IsNullOrEmpty(name) ? FontFamily.Default : new FontFamily(name);
+        app.Resources["AppFontFamily"] = family;
+        app.Resources["ContentControlThemeFontFamily"] = family;
+        if (app.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            foreach (var w in desktop.Windows)
+            {
+                w.FontFamily = family;
+            }
+        }
     }
 
     public static Control Wrap(Control content)

@@ -167,6 +167,7 @@ struct CommentEntry: Decodable {
 }
 
 struct CommentsPagePayload: Decodable {
+    var hasMore: Bool? = nil
     var aid: Int64
     var total: Int64
     var hasLogin: Bool
@@ -991,6 +992,9 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private var replyParent: Int64 = 0
     private var pendingImages: [PendingCommentImage] = []
     private var busy = false
+    private var hasMore = false
+    private var requestGeneration = 0
+    private var lastScrollY: CGFloat = 0
     private var avatarTasks: [Task<Void, Never>] = []
 
     var loadImage: ((String) async -> NSImage?)!
@@ -1063,6 +1067,10 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
         scroll.documentView = content
+        let clipView = scroll.contentView
+        clipView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(commentsScrolled),
+            name: NSView.boundsDidChangeNotification, object: clipView)
 
         loadMoreBtn.target = self; loadMoreBtn.action = #selector(loadMore)
         configureCenteredPillButton(
@@ -1258,6 +1266,9 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
     func resetAndLoad() {
         clearReplyTarget()
+        requestGeneration += 1
+        busy = false
+        hasMore = false
         page = 1
         items = []
         seenIds.removeAll()
@@ -1276,7 +1287,23 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     @objc private func selectHot() { if mode != 3 { mode = 3; updateSortStyle(); resetAndLoad() } }
     @objc private func selectNew() { if mode != 2 { mode = 2; updateSortStyle(); resetAndLoad() } }
     @objc private func reloadComments() { resetAndLoad() }
-    @objc private func loadMore() { if !busy { page += 1; fetchPage(reset: false) } }
+    static func shouldLoadMore(distance: CGFloat, busy: Bool, hasMore: Bool, count: Int) -> Bool {
+        !busy && hasMore && count > 0 && distance <= 160
+    }
+
+    @objc private func commentsScrolled() {
+        let visible = scroll.contentView.documentVisibleRect
+        defer { lastScrollY = visible.minY }
+        guard visible.minY > lastScrollY, visible.height > 0,
+              Self.shouldLoadMore(distance: content.bounds.maxY - visible.maxY,
+                                  busy: busy, hasMore: hasMore, count: items.count) else { return }
+        loadMore()
+    }
+
+    @objc private func loadMore() {
+        guard !busy, hasMore, !items.isEmpty else { return }
+        fetchPage(reset: false)
+    }
 
     private func clearList(_ placeholder: String? = nil) {
         for t in avatarTasks { t.cancel() }; avatarTasks.removeAll()
@@ -1291,12 +1318,22 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private func fetchPage(reset: Bool) {
         guard !busy else { return }
         busy = true
-        let reqMode = mode; let reqPage = page
+        let reqMode = mode, reqPage = reset ? 1 : page + 1
+        let generation = requestGeneration
+        loadMoreBtn.isEnabled = false
+        loadMoreBtn.title = "正在加载…"
         Task {
-            defer { busy = false }
+            defer {
+                if generation == requestGeneration {
+                    busy = false
+                    loadMoreBtn.title = "加载更多评论"
+                    loadMoreBtn.isEnabled = hasMore
+                }
+            }
             do {
                 let payload = try await onFetchComments(reqMode, reqPage)
-                guard reqMode == self.mode else { return }
+                guard generation == requestGeneration else { return }
+                page = reqPage
                 total = payload.total
                 countLabel.stringValue = "评论 \(formatCompactCount(total))"
                 if reset {
@@ -1315,13 +1352,15 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
                     card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                     added += 1
                 }
+                hasMore = added > 0 && (payload.hasMore ?? (total > 0 ? Int64(items.count) < total : payload.items.count >= 20))
                 if items.isEmpty {
                     clearList("暂无评论，来抢个沙发吧")
-                } else if added > 0 {
+                } else if hasMore {
                     stack.addArrangedSubview(loadMoreBtn)
                     loadMoreBtn.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                 }
             } catch {
+                guard generation == requestGeneration else { return }
                 if reset { clearList("评论加载失败：\(error.localizedDescription)") }
                 else { onToast("加载更多失败：\(error.localizedDescription)") }
             }

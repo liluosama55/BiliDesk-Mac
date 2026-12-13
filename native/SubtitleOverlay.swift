@@ -36,12 +36,29 @@ final class SubtitleOverlay: NSView {
     private let secondaryLabel = NSTextField(wrappingLabelWithString: "")
     private var bottomConstraint: NSLayoutConstraint!
 
-    private var primaryCues: [SubtitleCue] = []
-    private var secondaryCues: [SubtitleCue] = []
+    // A prefix maximum lets the backward scan stop only when all earlier cues have ended.
+    private struct Timeline {
+        let cues: [SubtitleCue]
+        let latestEnd: [Double]
+
+        init(_ input: [SubtitleCue] = []) {
+            let sorted = input.sorted { $0.from < $1.from }
+            cues = sorted
+            var end = -Double.infinity
+            latestEnd = sorted.map { cue in
+                end = max(end, cue.to)
+                return end
+            }
+        }
+    }
+
+    private var primaryCues = Timeline()
+    private var secondaryCues = Timeline()
+    var visiblePillFrame: NSRect? { isHidden || pill.isHidden ? nil : pill.frame }
     private var lastPrimaryText = ""
     private var lastSecondaryText = ""
 
-    var currentPrimaryCues: [SubtitleCue] { primaryCues }
+    var currentPrimaryCues: [SubtitleCue] { primaryCues.cues }
 
     var enabled = false {
         didSet {
@@ -103,7 +120,8 @@ final class SubtitleOverlay: NSView {
             label.drawsBackground = false
             label.isEditable = false
             label.isSelectable = false
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+            label.setContentCompressionResistancePriority(.required, for: .vertical)
             stack.addArrangedSubview(label)
         }
         secondaryLabel.isHidden = true
@@ -127,6 +145,15 @@ final class SubtitleOverlay: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layout() {
+        let width = max(120, bounds.width * 0.84 - 32)
+        for label in [primaryLabel, secondaryLabel] where label.preferredMaxLayoutWidth != width {
+            label.preferredMaxLayoutWidth = width
+            label.invalidateIntrinsicContentSize()
+        }
+        super.layout()
+    }
 
     private func applyTypography() {
         let basePrimary = max(14, round(21 * fontScale))
@@ -153,18 +180,18 @@ final class SubtitleOverlay: NSView {
     }
 
     func setPrimary(cues: [SubtitleCue]) {
-        primaryCues = cues.sorted { $0.from < $1.from }
+        primaryCues = Timeline(cues)
         lastPrimaryText = "\u{0}" // force refresh
     }
 
     func setSecondary(cues: [SubtitleCue]) {
-        secondaryCues = cues.sorted { $0.from < $1.from }
+        secondaryCues = Timeline(cues)
         lastSecondaryText = "\u{0}"
     }
 
     func clear() {
-        primaryCues = []
-        secondaryCues = []
+        primaryCues = Timeline()
+        secondaryCues = Timeline()
         lastPrimaryText = ""
         lastSecondaryText = ""
         pill.isHidden = true
@@ -172,6 +199,8 @@ final class SubtitleOverlay: NSView {
 
     func update(time: Double) {
         guard enabled, time.isFinite, time >= 0 else {
+            lastPrimaryText = ""
+            lastSecondaryText = ""
             if !pill.isHidden { pill.isHidden = true }
             return
         }
@@ -203,6 +232,9 @@ final class SubtitleOverlay: NSView {
                 color: NSColor(calibratedRed: 0.96, green: 0.89, blue: 0.72, alpha: 0.96)
             )
         }
+        primaryLabel.invalidateIntrinsicContentSize()
+        secondaryLabel.invalidateIntrinsicContentSize()
+        needsLayout = true
     }
 
     private func styled(_ text: String, font: NSFont, color: NSColor) -> NSAttributedString {
@@ -228,7 +260,8 @@ final class SubtitleOverlay: NSView {
         return NSAttributedString(string: text, attributes: attrs)
     }
 
-    private func activeText(in cues: [SubtitleCue], at time: Double) -> String {
+    private func activeText(in timeline: Timeline, at time: Double) -> String {
+        let cues = timeline.cues
         guard !cues.isEmpty else { return "" }
         // Binary search for the last cue whose `from <= time`.
         var lo = 0
@@ -247,7 +280,7 @@ final class SubtitleOverlay: NSView {
         // Collect overlapping active cues around idx (usually 1).
         var lines: [String] = []
         var scan = idx
-        while scan >= 0 && time - cues[scan].from <= 15 {
+        while scan >= 0 && time < timeline.latestEnd[scan] {
             if cues[scan].from <= time && time < cues[scan].to {
                 lines.append(cues[scan].content)
             }

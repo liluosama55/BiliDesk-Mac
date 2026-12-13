@@ -4,12 +4,12 @@ using System.Text.RegularExpressions;
 
 namespace BiliDesk.Services;
 
-public sealed record MacUpdateResult(bool Available,string Version,string Message,string? ReleaseUrl = null);
+public sealed record MacUpdateResult(bool Available,string Version,string Message,string? ReleaseUrl = null,string? ReleaseNotes = null,string? PublishedAt = null);
 
 /// <summary>Anonymous release checks only. Never downloads or launches an installer.</summary>
 public sealed class MacUpdateService
 {
-    public const string CurrentVersion = "1.2.0";
+    public const string CurrentVersion = "1.2.1";
     private readonly HttpClient client;
     public MacUpdateService(HttpClient client) { this.client = client; }
     public async Task<MacUpdateResult> CheckAsync(string repository,string channel,CancellationToken cancellation = default)
@@ -34,7 +34,9 @@ public sealed class MacUpdateService
             if (!hasMac) continue;
             if (!Version.TryParse(version.TrimStart('v','V').Split('-')[0],out var offered) || !Version.TryParse(currentVersion.TrimStart('v','V').Split('-')[0],out var current)) continue;
             bool newer = offered > current;
-            return new(newer,version,newer ? $"发现 Mac 版本 {version}。请在发布页核对架构与校验值后安装。" : $"当前 Mac 版本 {currentVersion}，发布源暂无更新。",address);
+            string? releaseNotes = release.TryGetProperty("body",out var bodyProp) && bodyProp.ValueKind == JsonValueKind.String ? bodyProp.GetString() : null;
+            string? publishedAt = release.TryGetProperty("published_at",out var pubProp) && pubProp.ValueKind == JsonValueKind.String ? pubProp.GetString() : null;
+            return new(newer,version,newer ? $"发现 Mac 版本 {version}。请在发布页核对架构与校验值后安装。" : $"当前 Mac 版本 {currentVersion}，发布源暂无更新。",address,releaseNotes,publishedAt);
         }
         return new(false,"",sawRelease ? "发布源目前没有适配本机架构的 Mac 安装包；Windows 安装器已忽略。当前移植版继续正常使用。" : "发布源尚无该渠道的发布记录。当前移植版继续正常使用。");
     }

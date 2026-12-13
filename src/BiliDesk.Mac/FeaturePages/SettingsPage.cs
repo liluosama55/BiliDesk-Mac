@@ -456,7 +456,42 @@ public sealed class SettingsView : Grid
         var autoOpenComments = new ToggleSwitch { IsChecked = s.AutoOpenCommentsOnPlay, OnContent = "开", OffContent = "关" };
         autoOpenComments.IsCheckedChanged += (_, _) => { s.AutoOpenCommentsOnPlay = autoOpenComments.IsChecked == true; s.Save(); };
 
+        bool isClassicInitial = string.Equals(s.PlayerUiStyle, "classic", StringComparison.OrdinalIgnoreCase);
+        var uiStyleCombo = new ComboBox
+        {
+            ItemsSource = new[] { "新版网页端风格（单行一体化底栏）", "经典悬浮风格（原生 HUD + 底部胶囊）" },
+            SelectedIndex = isClassicInitial ? 1 : 0,
+            MinWidth = 250
+        };
+
+        var webCustomizerCard = PlayerBarCustomizer.CreateCard(s, _toast);
+        var classicInfoCard = PlayerBarCustomizer.CreateClassicCard(s, _toast);
+
+        void SyncUiStyleCards(bool classic)
+        {
+            webCustomizerCard.IsVisible = !classic;
+            classicInfoCard.IsVisible = classic;
+        }
+        SyncUiStyleCards(isClassicInitial);
+
+        uiStyleCombo.SelectionChanged += (_, _) =>
+        {
+            if (uiStyleCombo.SelectedIndex < 0) return;
+            bool classic = uiStyleCombo.SelectedIndex == 1;
+            string next = classic ? "classic" : "web";
+            if (!string.Equals(s.PlayerUiStyle, next, StringComparison.OrdinalIgnoreCase))
+            {
+                s.PlayerUiStyle = next;
+                s.Save();
+                _toast?.Invoke(classic
+                    ? "已切换为经典悬浮风格（旧版 UI，新开视频生效）"
+                    : "已切换为新版网页端风格（新开视频生效）");
+            }
+            SyncUiStyleCards(classic);
+        };
+
         root.Children.Add(SectionCard("视频播放",
+            SettingRow("播放器界面风格", "自由切换新版网页端一体化底栏或旧版经典悬浮 HUD，下方自动显示对应专属配置", uiStyleCombo),
             SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
             SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
             SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
@@ -464,6 +499,9 @@ public sealed class SettingsView : Grid
             SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
             SettingRow("打开视频时默认展开评论区", "开启后，每次进入视频播放器时自动打开右侧评论区", autoOpenComments),
             SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
+
+        root.Children.Add(webCustomizerCard);
+        root.Children.Add(classicInfoCard);
 
         // SponsorBlock (community BiliFlashDrop server)
         var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };

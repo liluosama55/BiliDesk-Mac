@@ -1157,6 +1157,44 @@ public class Session
     public string? Blsid { get; set; }
 }
 
+public static class ClassicBarDefaults
+{
+    public static readonly string[] DefaultItems =
+        ["episodes", "next", "quality", "rate", "listen", "subtitle", "chapter", "danmaku_toggle",
+         "danmaku_settings", "danmaku_input", "details", "comments", "sleep_timer", "rotate", "pin", "fullscreen"];
+    public static readonly IReadOnlySet<string> AllItemIds =
+        new HashSet<string>(DefaultItems, StringComparer.Ordinal);
+
+    public static List<string> Sanitize(List<string>? items)
+    {
+        if (items is null) return [.. DefaultItems];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        return items.Where(id => AllItemIds.Contains(id) && seen.Add(id)).ToList();
+    }
+}
+
+public static class PlayerBarDefaults
+{
+    public static readonly string[] DefaultCenterItems =
+        ["danmaku_toggle", "danmaku_settings", "danmaku_input", "listen", "episodes", "details", "comments", "sleep_timer", "rotate"];
+    public static readonly string[] DefaultRightItems =
+        ["quality", "rate", "subtitle", "chapter", "volume", "pin", "fullscreen"];
+    public static readonly IReadOnlySet<string> AllItemIds =
+        new HashSet<string>(DefaultCenterItems.Concat(DefaultRightItems), StringComparer.Ordinal);
+
+    public static (List<string> Center, List<string> Right) Sanitize(List<string>? center, List<string>? right)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        List<string> Clean(IEnumerable<string> items) =>
+            items.Where(id => AllItemIds.Contains(id) && seen.Add(id)).ToList();
+
+        // Explicit groups take precedence over defaults, including an explicit empty list.
+        var c = center is null ? null : Clean(center);
+        var r = right is null ? null : Clean(right);
+        return (c ?? Clean(DefaultCenterItems), r ?? Clean(DefaultRightItems));
+    }
+}
+
 /// <summary>应用设置</summary>
 public class AppSettings
 {
@@ -1167,6 +1205,12 @@ public class AppSettings
     /// ★ 与 Services/SettingsStore.cs 的同名属性是**读写契约**, 两处必须一致。
     /// </summary>
     public int PlayerVolume { get; set; } = 80;
+    public string PlayerUiStyle { get; set; } = "web"; // "web"（新版网页端一体化底栏）或 "classic"（旧版经典悬浮 HUD + 底部毛玻璃胶囊）
+    public List<string>? ClassicBarItems { get; set; }
+    public bool ClassicBarShowLabels { get; set; } = true;
+    public bool PlayerBarShowCenterLabels { get; set; } = true;
+    public List<string>? PlayerBarCenterItems { get; set; }
+    public List<string>? PlayerBarRightItems { get; set; }
     public double PlayerChromeHideSeconds { get; set; } = 1.8;
     /// <summary>播放器控制栏配色（跟随主题 / 始终深色 / 始终浅色）</summary>
     public PlayerChromeThemeMode PlayerChromeTheme { get; set; } = PlayerChromeThemeMode.FollowTheme;

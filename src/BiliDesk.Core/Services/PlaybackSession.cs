@@ -8,7 +8,26 @@ namespace BiliDesk.Services;
 
 public sealed record PlaybackQuality(int qn,string label);
 public sealed record PlaybackDescriptor(string title, string videoUrl, string? audioUrl, string referer, string userAgent,
-    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.8, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false, string chromeTheme = "dark");
+    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.8, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false, string chromeTheme = "dark",
+    List<string>? playerBarCenterItems = null, List<string>? playerBarRightItems = null,
+    bool playerBarShowCenterLabels = true, string playerUiStyle = "web",
+    List<string>? classicBarItems = null, bool classicBarShowLabels = true)
+{
+    public PlaybackDescriptor WithPlayerBar()
+    {
+        var settings = SettingsStore.Instance;
+        var (center, right) = PlayerBarDefaults.Sanitize(settings.PlayerBarCenterItems, settings.PlayerBarRightItems);
+        return this with
+        {
+            playerUiStyle = settings.PlayerUiStyle,
+            classicBarItems = ClassicBarDefaults.Sanitize(settings.ClassicBarItems),
+            classicBarShowLabels = settings.ClassicBarShowLabels,
+            playerBarCenterItems = center,
+            playerBarRightItems = right,
+            playerBarShowCenterLabels = settings.PlayerBarShowCenterLabels
+        };
+    }
+}
 public sealed record NavigationItem(int index, string title, bool current, string cover = "", string author = "", string duration = "");
 public sealed record NavigationGroup(string kind, string title, List<NavigationItem> items, bool hasMore = false);
 public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel);
@@ -73,7 +92,7 @@ public sealed class PlaybackSession
             var r = await api.GetPlayUrlAsync(bvid,cid,qn);
             if (!r.ok || string.IsNullOrEmpty(r.url)) throw new InvalidOperationException(r.err ?? "读取播放地址失败");
             selected = qn;
-            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay,chromeTheme:ResolveChromeTheme());
+            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay,chromeTheme:ResolveChromeTheme()).WithPlayerBar();
         }
         return new PlaybackSession(
             async bvid => { var r = await api.GetVideoAsync(bvid); return r.ok && r.data is not null ? r.data : throw new InvalidOperationException(r.err ?? "读取视频失败"); },
@@ -381,6 +400,27 @@ public sealed class PlaybackBridge : IDisposable
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/danmaku") {
                 if (danmaku is null) throw new InvalidOperationException("该播放会话未接入弹幕"); result = await danmaku();
             }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath is "/danmaku-like" or "/danmaku-report") {
+                if (api is null || r.ContentLength64 is < 1 or > 4096) throw new ArgumentException("无效的弹幕请求");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                var bytes = new byte[(int)r.ContentLength64];
+                await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var body = JsonDocument.Parse(bytes);
+                var root = body.RootElement;
+                static long Number(JsonElement obj, string key) =>
+                    obj.TryGetProperty(key, out var value) && long.TryParse(value.ToString(), out var n) ? n : 0;
+                long cid = Number(root, "cid"), dmid = Number(root, "dmid");
+                if (cid != (await session.StateAsync()).currentCid) {
+                    result = new { ok = false, message = "视频已切换" };
+                } else {
+                    var (ok, err) = r.Url.AbsolutePath == "/danmaku-like"
+                        ? await api.ThumbUpDanmakuAsync(cid, dmid, checked((int)Number(root, "op")))
+                        : await api.ReportDanmakuAsync(cid, dmid, checked((int)Number(root, "reason")),
+                            root.TryGetProperty("content", out var content) ? content.GetString() ?? "" : "");
+                    result = new { ok, message = err ?? "" };
+                }
+            }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/danmaku/send") {
                 if (api is null) throw new InvalidOperationException("未接入弹幕发送接口");
                 if (r.ContentLength64 < 0 || r.ContentLength64 > 4096) throw new ArgumentException("弹幕请求长度错误");
@@ -404,7 +444,7 @@ public sealed class PlaybackBridge : IDisposable
                 result = new SubtitleListPayload(state.currentBvid, state.currentCid, SessionManager.Instance.HasLogin,
                     tracks.Select(t => new SubtitleTrackSummary(t.lan, t.label, t.isAi)).ToList());
             }
-            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/subtitle") {
+            else if (r.HttpMethod == "GET" && (r.Url?.AbsolutePath is "/subtitle" or "/subtitle-cues")) {
                 var lan = r.QueryString["lan"] ?? "";
                 if (string.IsNullOrWhiteSpace(lan)) throw new ArgumentException("缺少字幕语言参数");
                 var state = await session.StateAsync();
@@ -627,7 +667,8 @@ public sealed class PlaybackBridge : IDisposable
                 var state = await session.StateAsync();
                 var v = await api.GetVideoAsync(state.currentBvid);
                 if (!v.ok || v.data is null) throw new InvalidOperationException(v.err ?? "读取视频失败");
-                var c = await api.GetCommentsAsync(v.data.Aid, 20, mode, pn);
+                bool? hasMore = null;
+                var c = await api.GetCommentsAsync(v.data.Aid, 20, mode, pn, onHasMore: more => hasMore = more);
                 if (!c.ok) throw new InvalidOperationException(c.err ?? "读取评论失败");
                 static object MapComment(CommentItem x) => new {
                     rpid = x.Rpid, mid = x.Mid, parentRpid = x.ParentRpid, userName = x.UserName, userFace = x.UserFace, levelText = x.LevelText,
@@ -645,7 +686,7 @@ public sealed class PlaybackBridge : IDisposable
                         atNameToMid = sub.AtNameToMid
                     }).ToArray()
                 };
-                result = new { aid = v.data.Aid, total = c.total, hasLogin = SessionManager.Instance.HasLogin, items = c.items.Select(MapComment).ToArray() };
+                result = new { aid = v.data.Aid, total = c.total, hasMore, hasLogin = SessionManager.Instance.HasLogin, items = c.items.Select(MapComment).ToArray() };
             }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/replies") {
                 if (api is null) throw new InvalidOperationException("未接入楼中楼接口");

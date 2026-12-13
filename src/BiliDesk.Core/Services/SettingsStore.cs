@@ -46,10 +46,10 @@ public sealed class SettingsStore : AppSettings
                 foreach (var property in typeof(AppSettings).GetProperties())
                     if (property.CanRead && property.CanWrite)
                         property.SetValue(this, property.GetValue(loaded));
-                Sanitize();
             }
         }
         catch (Exception error) { CoreDiagnostics.ReportError(error); }
+        finally { Sanitize(); }
     }
 
     public void Sanitize()
@@ -57,6 +57,10 @@ public sealed class SettingsStore : AppSettings
         UiScalePercent = Math.Clamp(UiScalePercent, 80, 150);
         UiLineHeightPercent = Math.Clamp(UiLineHeightPercent, 85, 140);
         CardColumns = CardColumns is 0 ? 0 : Math.Clamp(CardColumns, 2, 8);
+        PlayerUiStyle = string.Equals(PlayerUiStyle?.Trim(), "classic", StringComparison.OrdinalIgnoreCase) ? "classic" : "web";
+        ClassicBarItems = ClassicBarDefaults.Sanitize(ClassicBarItems);
+        (PlayerBarCenterItems, PlayerBarRightItems) =
+            PlayerBarDefaults.Sanitize(PlayerBarCenterItems, PlayerBarRightItems);
         PlayerVolume = Math.Clamp(PlayerVolume, 0, 100);
         PlayerChromeHideSeconds = Math.Round(Math.Clamp(PlayerChromeHideSeconds, 0.5, 8.0), 1);
         MacCapsuleScalePercent = Math.Clamp(MacCapsuleScalePercent, 75, 140);
@@ -76,7 +80,7 @@ public sealed class SettingsStore : AppSettings
         AccentColor ??= "";
         UiFontFamily = (UiFontFamily ?? "").Trim();
         MacUpdateChannel = MacUpdateChannel == "preview" ? "preview" : "stable";
-        if (string.IsNullOrWhiteSpace(MacUpdateRepository)) MacUpdateRepository = "ABING1111/BiliDesk";
+        if (string.IsNullOrWhiteSpace(MacUpdateRepository)) MacUpdateRepository = "liluosama55/BiliDesk-Mac";
     }
 
     public void Save()

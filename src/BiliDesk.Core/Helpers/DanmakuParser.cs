@@ -87,6 +87,12 @@ public ref struct ProtoReader
         }
     }
 
+    public long ReadInt64(int wireType)
+    {
+        if (wireType != 0) { Skip(wireType); return 0; }
+        return (long)ReadRawVarint();
+    }
+
     public int ReadInt32(int wireType)
     {
         if (wireType != 0) { Skip(wireType); return 0; }
@@ -137,6 +143,7 @@ public ref struct ProtoReader
 /// </summary>
 public readonly struct RawDanmaku
 {
+    public readonly long Dmid;
     public readonly double Time;   // 出现时间(秒)
     public readonly string Text;   // 内容
     public readonly int Mode;      // 1/2/3 滚动, 4 底部, 5 顶部, 6 逆向, 7 高级, 8 代码, 9 BAS
@@ -147,8 +154,9 @@ public readonly struct RawDanmaku
     /// </summary>
     public readonly uint Color;
 
-    public RawDanmaku(double time, string text, int mode, uint color = 0xFFFFFF)
+    public RawDanmaku(double time, string text, int mode, uint color = 0xFFFFFF, long dmid = 0)
     {
+        Dmid = dmid;
         Time = time;
         Text = text;
         Mode = mode;
@@ -209,6 +217,7 @@ public static class DanmakuParser
 
     private static RawDanmaku ParseElem(ReadOnlySpan<byte> elemBytes)
     {
+        long dmid = 0;
         var progressMs = 0;
         var mode = 1;
         var content = "";
@@ -219,6 +228,13 @@ public static class DanmakuParser
         {
             switch (field)
             {
+                case 1:
+                    var id = reader.ReadInt64(wire);
+                    if (id > 0) dmid = id;
+                    break;
+                case 12:
+                    if (long.TryParse(reader.ReadString(wire), out var idStr) && dmid <= 0) dmid = idStr;
+                    break;
                 case 2: progressMs = reader.ReadInt32(wire); break;
                 case 3: mode = reader.ReadInt32(wire); break;
                 case 5: color = reader.ReadUInt32(wire); break;
@@ -235,6 +251,6 @@ public static class DanmakuParser
         // 不处理的话会被渲染端的位运算切成一个随机的青/蓝, 所以统一按白色收编。
         if (color > 0xFFFFFF) color = 0xFFFFFF;
 
-        return new RawDanmaku(progressMs / 1000.0, content, mode, color);
+        return new RawDanmaku(progressMs / 1000.0, content, mode, color, dmid);
     }
 }
