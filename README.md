@@ -1,6 +1,7 @@
 # BiliDesk for Mac
 
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
+> 每三天对齐一次上游仓库，同时修复一些我自己测试出来的bug和优化体验
 
 **v1.2.0 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
