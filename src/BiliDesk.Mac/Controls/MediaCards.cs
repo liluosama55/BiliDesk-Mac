@@ -35,13 +35,14 @@ public sealed record VideoCardActions(
 /// </summary>
 public sealed class VideoCardControl : Border
 {
-    public static Func<string, Task<VideoShotInfo?>>? PreviewShotFetcher;
+    public static Func<string, CancellationToken, Task<VideoShotInfo?>>? PreviewShotFetcher;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Bitmap> SpriteSheetCache = new(StringComparer.Ordinal);
 
     public VideoItem Item { get; }
     private readonly Border _coverFrame;
     private readonly Image _image;
     private readonly Image _previewImage;
+    private readonly Border _previewBackdrop;
     private readonly Border _previewBar;
     private readonly Grid _badgesOverlay;
     private CancellationTokenSource? _hoverCts;
@@ -204,9 +205,18 @@ public sealed class VideoCardControl : Border
 
         _previewImage = new Image
         {
-            Stretch = Stretch.UniformToFill,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
             IsVisible = false,
             IsHitTestVisible = false
+        };
+        _previewBackdrop = new Border
+        {
+            Background = Brush.Parse("#FF0B0E14"),
+            IsVisible = false,
+            IsHitTestVisible = false,
+            Child = _previewImage
         };
         _previewBar = new Border
         {
@@ -221,7 +231,7 @@ public sealed class VideoCardControl : Border
         var coverGrid = new Grid { ClipToBounds = true };
         coverGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
         coverGrid.Children.Add(_image);
-        coverGrid.Children.Add(_previewImage);
+        coverGrid.Children.Add(_previewBackdrop);
         coverGrid.Children.Add(_previewBar);
         coverGrid.Children.Add(_badgesOverlay);
         if (item.HasWatchProgress)
@@ -391,14 +401,14 @@ public sealed class VideoCardControl : Border
                 _watchLaterBtn.Opacity = 1;
                 _watchLaterBtn.IsHitTestVisible = true;
             }
-            if (!item.IsLive && !_selectable && !string.IsNullOrWhiteSpace(item.Bvid) && PreviewShotFetcher is not null)
+            if (SettingsStore.Instance.EnableHoverPreview && !item.IsLive && !_selectable && !string.IsNullOrWhiteSpace(item.Bvid) && PreviewShotFetcher is not null)
             {
                 StartHoverPreview(item.Bvid);
             }
         };
         PointerMoved += (_, e) =>
         {
-            if (_previewImage.IsVisible && _previewShot is not null && _previewSheet is not null && _previewFrameCount > 0 && _coverFrame.Bounds.Width > 10)
+            if (SettingsStore.Instance.EnableHoverPreview && _previewImage.IsVisible && _previewShot is not null && _previewSheet is not null && _previewFrameCount > 0 && _coverFrame.Bounds.Width > 10)
             {
                 var pt = e.GetPosition(_coverFrame);
                 if (pt.Y >= 0 && pt.Y <= _coverFrame.Bounds.Height)
@@ -513,6 +523,7 @@ public sealed class VideoCardControl : Border
         StopHoverPreview();
         var cts = new CancellationTokenSource();
         _hoverCts = cts;
+        SettingsStore.Instance.HoverPreviewDisabled += StopHoverPreview;
         var ct = cts.Token;
 
         _ = Task.Run(async () =>
@@ -520,8 +531,8 @@ public sealed class VideoCardControl : Border
             try
             {
                 await Task.Delay(420, ct).ConfigureAwait(false);
-                if (ct.IsCancellationRequested || PreviewShotFetcher is null) return;
-                var shot = _previewShot ?? await PreviewShotFetcher(bvid).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || !SettingsStore.Instance.EnableHoverPreview || PreviewShotFetcher is null) return;
+                var shot = _previewShot ?? await PreviewShotFetcher(bvid, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || shot is null || !shot.IsUsable || shot.ImageUrls.Count == 0) return;
 
                 string sheetUrl = shot.ImageUrls[0];
@@ -556,6 +567,7 @@ public sealed class VideoCardControl : Border
                     _previewSheet = sheet;
                     _previewFrameCount = count;
                     _pointerScrubbing = false;
+                    _previewBackdrop.IsVisible = true;
                     _previewImage.IsVisible = true;
                     _previewBar.IsVisible = true;
                     ShowPreviewFrame(0, 0.05);
@@ -601,11 +613,13 @@ public sealed class VideoCardControl : Border
     {
         if (_hoverCts is not null)
         {
+            SettingsStore.Instance.HoverPreviewDisabled -= StopHoverPreview;
             try { _hoverCts.Cancel(); } catch { }
             _hoverCts.Dispose();
             _hoverCts = null;
         }
         _pointerScrubbing = false;
+        _previewBackdrop.IsVisible = false;
         _previewImage.IsVisible = false;
         _previewImage.Source = null;
         _previewBar.IsVisible = false;

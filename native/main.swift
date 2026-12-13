@@ -33,6 +33,21 @@ struct Descriptor: Decodable {
     var cover: String?
     var audioOnly: Bool?
     var autoOpenComments: Bool?
+    var chromeTheme: String?
+}
+struct SponsorSegmentItem: Decodable {
+    var uuid: String
+    var category: String
+    var label: String
+    var colorHex: String
+    var start: Double
+    var end: Double
+}
+struct SponsorSegmentsPayload: Decodable {
+    var enabled: Bool
+    var bvid: String?
+    var cid: Int64?
+    var segments: [SponsorSegmentItem]
 }
 struct QualityOption: Decodable { var qn: Int; var label: String }
 struct LivePlayInfoResponse: Decodable {
@@ -295,6 +310,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var subtitleListTask: Task<Void, Never>?
     var subtitleCueTask: Task<Void, Never>?
     var onlineViewersTask: Task<Void, Never>?
+    var sponsorTask: Task<Void, Never>?
+    var sponsorSegments: [SponsorSegmentItem] = []
+    var skippedSponsorUuids: Set<String> = []
+    var lastSponsorUndoOrigin: Double?
+    let sponsorPill = NSVisualEffectView()
+    let sponsorLabel = NSTextField(labelWithString: "")
+    let sponsorUndoButton = NSButton(title: "撤回", target: nil, action: nil)
+    var sponsorPillHideUntil: Date?
     var subtitleTracks: [SubtitleTrackSummary] = []
     var subtitleHasLogin = true
     var activePrimarySubtitleLan: String?
@@ -438,6 +461,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         window.title = descriptor.title ?? "BiliDesk Player"
         window.subtitle = descriptor.navigationLabel ?? ""
         navigationLabel.stringValue = descriptor.navigationLabel ?? ""
+        applyChromeTheme(descriptor.chromeTheme)
         setStatus("正在载入…")
         updateButtons()
         if initialPlayback && descriptor.autoOpenComments == true && descriptor.liveDanmakuUrl == nil && descriptor.bridgeUrl != nil && !selfTest {
@@ -448,8 +472,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         updateListenOverlay()
         onlineViewersTask?.cancel()
         detailPanel.setOnlineViewers(nil)
+        sponsorTask?.cancel()
+        sponsorSegments = []
+        skippedSponsorUuids = []
+        lastSponsorUndoOrigin = nil
+        hideSponsorPill()
         if descriptor.bridgeUrl != nil && descriptor.liveDanmakuUrl == nil && !selfTest {
             startOnlineViewersPolling(version: version)
+            reloadSponsorSegments(version: version)
         }
         if !preserveLiveDanmaku {
             danmakuGeneration += 1
@@ -670,6 +700,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         danmakuOverlay.frame = overlayHost.bounds
         overlayHost.addSubview(danmakuOverlay)
         danmakuOverlay.attach(to: player)
+        danmakuOverlay.onSeekTimestamp = { [weak self] secs, label in
+            self?.seekToTimestamp(secs, label: label)
+        }
 
         sidebar.isHidden = true
         sidebar.material = .hudWindow
@@ -1070,6 +1103,125 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             volumeOsdLabel.centerYAnchor.constraint(equalTo: volumeOsd.centerYAnchor)
         ])
         content.addSubview(volumeOsd)
+
+        // 3. SponsorBlock Skip + Undo Pill (top-left floating capsule)
+        sponsorPill.material = .hudWindow
+        sponsorPill.blendingMode = .withinWindow
+        sponsorPill.state = .active
+        sponsorPill.appearance = NSAppearance(named: .darkAqua)
+        sponsorPill.wantsLayer = true
+        sponsorPill.layer?.cornerRadius = 11
+        sponsorPill.layer?.masksToBounds = true
+        sponsorPill.layer?.borderWidth = 0.75
+        sponsorPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        sponsorPill.translatesAutoresizingMaskIntoConstraints = false
+        sponsorPill.isHidden = true
+
+        sponsorLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        sponsorLabel.textColor = .white
+        sponsorLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        sponsorUndoButton.target = self
+        sponsorUndoButton.action = #selector(undoLastSponsorSkip)
+        sponsorUndoButton.isBordered = false
+        sponsorUndoButton.wantsLayer = true
+        sponsorUndoButton.layer?.cornerRadius = 7
+        sponsorUndoButton.layer?.backgroundColor = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 0.85).cgColor
+        sponsorUndoButton.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        sponsorUndoButton.contentTintColor = .white
+        sponsorUndoButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let spStack = NSStackView(views: [sponsorLabel, sponsorUndoButton])
+        spStack.orientation = .horizontal
+        spStack.alignment = .centerY
+        spStack.spacing = 10
+        spStack.translatesAutoresizingMaskIntoConstraints = false
+        sponsorPill.addSubview(spStack)
+        content.addSubview(sponsorPill)
+        NSLayoutConstraint.activate([
+            sponsorUndoButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            sponsorUndoButton.heightAnchor.constraint(equalToConstant: 24),
+            spStack.topAnchor.constraint(equalTo: sponsorPill.topAnchor, constant: 7),
+            spStack.bottomAnchor.constraint(equalTo: sponsorPill.bottomAnchor, constant: -7),
+            spStack.leadingAnchor.constraint(equalTo: sponsorPill.leadingAnchor, constant: 12),
+            spStack.trailingAnchor.constraint(equalTo: sponsorPill.trailingAnchor, constant: -10),
+            sponsorPill.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            sponsorPill.topAnchor.constraint(equalTo: content.topAnchor, constant: 46)
+        ])
+    }
+
+    private func applyChromeTheme(_ mode: String?) {
+        let isLight: Bool
+        switch mode {
+        case "light":
+            isLight = true
+        case "system":
+            let match = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+            isLight = (match == .aqua)
+        default:
+            isLight = false
+        }
+        let targetAppearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
+        window.appearance = targetAppearance
+        toolbarContainer.appearance = targetAppearance
+        sidebar.appearance = targetAppearance
+        edgeToggle.appearance = targetAppearance
+        statusPill.appearance = targetAppearance
+        volumeOsd.appearance = targetAppearance
+        sponsorPill.appearance = targetAppearance
+        let backdrop = isLight
+            ? NSColor(srgbRed: 0.949, green: 0.941, blue: 0.922, alpha: 1.0) // #F2F0EB eye-friendly warm white
+            : NSColor.black
+        window.backgroundColor = backdrop
+        window.contentView?.layer?.backgroundColor = backdrop.cgColor
+    }
+
+    private func reloadSponsorSegments(version: Int) {
+        sponsorTask?.cancel()
+        sponsorTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (data, _) = try await self.bridgeRequest(path: "sponsor-segments")
+                try Task.checkCancellation()
+                guard version == self.generation else { return }
+                let payload = try JSONDecoder().decode(SponsorSegmentsPayload.self, from: data)
+                guard payload.enabled else { return }
+                self.sponsorSegments = payload.segments
+            } catch {
+                // Silent fallback: SponsorBlock never interrupts playback.
+            }
+        }
+    }
+
+    private func checkSponsorBlock(seconds: Double) {
+        guard seconds.isFinite, !sponsorSegments.isEmpty, player.rate > 0 else { return }
+        for seg in sponsorSegments {
+            if skippedSponsorUuids.contains(seg.uuid) { continue }
+            if seconds >= seg.start && seconds < seg.end - 0.35 {
+                skippedSponsorUuids.insert(seg.uuid)
+                lastSponsorUndoOrigin = seconds
+                let target = CMTime(seconds: seg.end, preferredTimescale: 600)
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                sponsorLabel.stringValue = "已跳过「\(seg.label)」"
+                sponsorPill.isHidden = false
+                sponsorPillHideUntil = Date().addingTimeInterval(5.5)
+                break
+            }
+        }
+    }
+
+    private func hideSponsorPill() {
+        sponsorPill.isHidden = true
+        sponsorPillHideUntil = nil
+    }
+
+    @objc private func undoLastSponsorSkip() {
+        guard let origin = lastSponsorUndoOrigin else { hideSponsorPill(); return }
+        lastSponsorUndoOrigin = nil
+        hideSponsorPill()
+        let target = CMTime(seconds: max(0, origin), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        showBriefToast("已撤回跳过")
     }
 
     private func adjustVolume(by delta: Float) {
@@ -3289,6 +3441,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if (nowPlaying && Date().timeIntervalSince(lastProgressSent) >= 15) || (wasPlaying && !nowPlaying) { flushProgress() }
         wasPlaying = nowPlaying
         if let until = skipToastUntil, Date() > until { skipToastUntil = nil; if !playbackFailed { hideStatus() } }
+        if let spUntil = sponsorPillHideUntil, Date() > spUntil { hideSponsorPill() }
+        if nowPlaying { checkSponsorBlock(seconds: time.seconds) }
         subtitleOverlay.update(time: time.seconds)
         updateCurrentChapterLabel(seconds: time.seconds)
         // If user turns on a subtitle track via AVPlayerView's native CC button, avoid double-rendering with our custom overlay.

@@ -463,7 +463,19 @@ public sealed partial class FeaturePages
                 VerticalAlignment = VerticalAlignment.Top
             };
             ToolTip.SetTip(moreBtn, "在浏览器中打开原动态");
-            moreBtn.Click += (_, _) => { if (!string.IsNullOrEmpty(post.JumpUrl)) OpenUrl(post.JumpUrl); };
+            moreBtn.Click += (_, _) =>
+            {
+                if (!string.IsNullOrEmpty(post.JumpUrl))
+                {
+                    var cvMatch = System.Text.RegularExpressions.Regex.Match(post.JumpUrl, @"/read/cv(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (cvMatch.Success)
+                    {
+                        ArticleWindow.Show(MainOwner, api, cvMatch.Groups[1].Value, onOpenSpace: m => _ = ShowSpaceDialog(m), onOpenVideo: bvid => play(new VideoItem { Bvid = bvid }), onOpenUrl: OpenUrl, onToast: report);
+                        return;
+                    }
+                    OpenUrl(post.JumpUrl);
+                }
+            };
             Grid.SetColumn(moreBtn, 2);
             hdr.Children.Add(moreBtn);
             cardStack.Children.Add(hdr);
@@ -673,15 +685,17 @@ public sealed partial class FeaturePages
                 {
                     var picWrap = new WrapPanel { Orientation = Orientation.Horizontal };
                     double tile = compact ? 86 : 128;
-                    foreach (var pUrl in post.Pictures.Take(9))
+                    var gallery = post.Pictures.Take(9).ToList();
+                    for (int pi = 0; pi < gallery.Count; pi++)
                     {
-                        var url = pUrl;
+                        int picIndex = pi;
+                        var url = gallery[pi];
                         var img = new Image { Width = tile, Height = tile, Stretch = Stretch.UniformToFill };
                         var tileBox = new Border { Width = tile, Height = tile, CornerRadius = new CornerRadius(8), ClipToBounds = true, Child = img };
                         tileBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
                         _ = LoadCoverAsync(url, img, scope);
                         var pBtn = new Button { Content = tileBox, Padding = new Thickness(0), Margin = new Thickness(0, 0, 6, 6), BorderThickness = new Thickness(0), Background = Brushes.Transparent };
-                        pBtn.Click += (_, _) => ImagePreviewWindow.Show(MainOwner, url, post.AuthorName + " · 动态图片");
+                        pBtn.Click += (_, _) => ImagePreviewWindow.ShowGallery(MainOwner, gallery, picIndex, post.AuthorName + " · 动态图片");
                         picWrap.Children.Add(pBtn);
                     }
                     cardStack.Children.Add(picWrap);

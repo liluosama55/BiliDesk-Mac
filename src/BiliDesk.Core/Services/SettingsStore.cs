@@ -23,6 +23,17 @@ public sealed class SettingsStore : AppSettings
     public event Action? LayoutChanged;
     public event Action? CdnChanged;
     public event Action? DownloadDirChanged;
+    public event Action? SponsorBlockChanged;
+    public event Action? PlayerChromeChanged;
+    public event Action? HoverPreviewDisabled;
+
+    public void SetHoverPreview(bool enabled)
+    {
+        if (EnableHoverPreview == enabled) return;
+        EnableHoverPreview = enabled;
+        if (!enabled) HoverPreviewDisabled?.Invoke();
+        Save();
+    }
 
     public void Load()
     {
@@ -56,7 +67,9 @@ public sealed class SettingsStore : AppSettings
         PreferredQualityQn = QualityPreference.Normalize(PreferredQualityQn);
         if (CdnOption.ById(CdnManualId) is null) CdnManualId = CdnOption.Fallback.Id;
         if (!Enum.IsDefined(typeof(AppTheme), ThemeMode)) ThemeMode = AppTheme.System;
+        if (!Enum.IsDefined(typeof(PlayerChromeThemeMode), PlayerChromeTheme)) PlayerChromeTheme = PlayerChromeThemeMode.FollowTheme;
         if (!Enum.IsDefined(typeof(CdnSelectMode), CdnMode)) CdnMode = CdnSelectMode.Auto;
+        SponsorBlockCategories ??= SponsorCategories.DefaultCsv;
         HiddenSidebarSections ??= new List<string>();
         RecentReplyEmotes ??= new List<string>();
         DanmakuBlockKeywords ??= "";
@@ -115,6 +128,8 @@ public sealed class SettingsStore : AppSettings
     public void NotifyDanmakuChanged() => DanmakuSettingsChanged?.Invoke();
     public void NotifyLayoutChanged() => LayoutChanged?.Invoke();
     public void NotifyDownloadDirChanged() => DownloadDirChanged?.Invoke();
+    public void NotifySponsorBlockChanged() => SponsorBlockChanged?.Invoke();
+    public void NotifyPlayerChromeChanged() => PlayerChromeChanged?.Invoke();
     public void NotifyCdnChanged()
     {
         CdnService.Instance.InvalidateCache();

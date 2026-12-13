@@ -297,6 +297,44 @@ public static class CoverLoader
         return await resp.Content.ReadAsByteArrayAsync(token);
     }
 
+    public static async Task<(byte[]? bytes, bool tooLarge)> FetchRawBytesBoundedAsync(string? url, int maxBytes, CancellationToken token = default)
+    {
+        var norm = NormalizeUrl(url);
+        if (norm.Length == 0 || !Uri.TryCreate(norm, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+            return (null, false);
+        string disk = DiskPath(norm);
+        if (File.Exists(disk))
+        {
+            try
+            {
+                var fi = new FileInfo(disk);
+                if (fi.Length > maxBytes) return (null, true);
+                var b = await File.ReadAllBytesAsync(disk, token);
+                if (b.Length > 0) return (b, false);
+            }
+            catch { }
+        }
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        req.Headers.UserAgent.ParseAdd(HttpDefaults.UserAgent);
+        req.Headers.Referrer = new Uri("https://www.bilibili.com/");
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+        if (!resp.IsSuccessStatusCode) return (null, false);
+        if (resp.Content.Headers.ContentLength is long cl && cl > maxBytes) return (null, true);
+        await using var stream = await resp.Content.ReadAsStreamAsync(token);
+        using var ms = new MemoryStream();
+        var buf = new byte[65536];
+        int total = 0;
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), token);
+            if (n == 0) break;
+            total += n;
+            if (total > maxBytes) return (null, true);
+            ms.Write(buf, 0, n);
+        }
+        return (ms.ToArray(), false);
+    }
+
     public static async Task<string?> SaveImageWithPickerAsync(Window owner, string? url, string suggestedBaseName)
     {
         var bytes = await FetchRawBytesAsync(url);

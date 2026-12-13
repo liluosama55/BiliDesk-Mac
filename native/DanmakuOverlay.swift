@@ -7,6 +7,7 @@ struct DanmakuEntry: Decodable {
     var text: String
     var mode: Int
     var color: UInt32
+    var isOwn: Bool? = nil
 }
 struct DanmakuOptions: Decodable, Equatable {
     var areaPercent: Int
@@ -116,6 +117,8 @@ final class DanmakuOverlay: NSView {
         let height: CGFloat
         let y: CGFloat
         let mode: Int
+        let isOwn: Bool
+        let timestampSeek: (seconds: Double, label: String)?
     }
     private struct LiveGlyph {
         let id: Int
@@ -129,7 +132,9 @@ final class DanmakuOverlay: NSView {
 
     private let contentLayer = CALayer()
     private var source: DanmakuPayload?
+    private var localOwnEntries: [DanmakuEntry] = []
     private var glyphs: [Glyph] = []
+    var onSeekTimestamp: ((Double, String) -> Void)?
     private var isLiveMode = false
     private var liveGlyphs: [LiveGlyph] = []
     private var liveReservations: [Reservation?] = []
@@ -166,7 +171,54 @@ final class DanmakuOverlay: NSView {
     override var isOpaque: Bool { false }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { } // No AppKit text repainting/trails; GPU sublayers own the captions.
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard enabled, !isLiveMode, onSeekTimestamp != nil else { return nil }
+        let local = convert(point, from: superview)
+        return hitTimestampGlyph(at: local) != nil ? self : nil
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if let hit = hitTimestampGlyph(at: local), let ts = hit.timestampSeek {
+            onSeekTimestamp?(ts.seconds, ts.label)
+        }
+    }
+
+    private func hitTimestampGlyph(at local: NSPoint) -> Glyph? {
+        let now = currentContentTime()
+        for idx in activeLayers.keys {
+            guard idx >= 0 && idx < glyphs.count else { continue }
+            let g = glyphs[idx]
+            guard g.timestampSeek != nil, now >= g.start && now < g.end else { continue }
+            let gx = x(g, time: now)
+            let rect = NSRect(x: gx - padding, y: g.y - padding, width: g.width + padding * 2, height: g.height + padding * 2)
+            if rect.contains(local) { return g }
+        }
+        return nil
+    }
+
+    private static let timestampRegex = try? NSRegularExpression(pattern: "(?<![0-9])(\\d{1,2})[:：](\\d{2})(?:[:：](\\d{2}))?(?![0-9])", options: [])
+
+    private static func parseFirstTimestamp(in text: String) -> (seconds: Double, label: String, range: NSRange)? {
+        guard let regex = timestampRegex else { return nil }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        for m in matches {
+            let a = Int(ns.substring(with: m.range(at: 1))) ?? -1
+            let b = Int(ns.substring(with: m.range(at: 2))) ?? -1
+            if m.range(at: 3).location != NSNotFound {
+                let c = Int(ns.substring(with: m.range(at: 3))) ?? -1
+                guard a >= 0, a <= 23, b >= 0, b < 60, c >= 0, c < 60 else { continue }
+                let secs = Double(a * 3600 + b * 60 + c)
+                return (secs, String(format: "%d:%02d:%02d", a, b, c), m.range)
+            } else {
+                guard a >= 0, a <= 180, b >= 0, b < 60 else { continue }
+                let secs = Double(a * 60 + b)
+                return (secs, String(format: "%02d:%02d", a, b), m.range)
+            }
+        }
+        return nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -313,7 +365,14 @@ final class DanmakuOverlay: NSView {
         isLiveMode = false
         liveGlyphs.removeAll()
         liveReservations.removeAll()
-        source = payload
+        var merged = payload
+        if !localOwnEntries.isEmpty {
+            for own in localOwnEntries {
+                let dup = merged.items.contains { abs($0.time - own.time) <= 1.5 && $0.text == own.text }
+                if !dup { merged.items.append(own) }
+            }
+        }
+        source = merged
         options = payload.options
         scheduledSize = .zero
         clock = -1
@@ -344,7 +403,7 @@ final class DanmakuOverlay: NSView {
                 let newDur = (g.mode == 4 || g.mode == 5) ? fixedDur : scrollDurationSeconds(for: g.width)
                 let newStart = now - p * newDur
                 let newEnd = newStart + newDur
-                let updated = Glyph(start: newStart, end: newEnd, text: g.text, width: g.width, height: g.height, y: g.y, mode: g.mode)
+                let updated = Glyph(start: newStart, end: newEnd, text: g.text, width: g.width, height: g.height, y: g.y, mode: g.mode, isOwn: g.isOwn, timestampSeek: g.timestampSeek)
                 return LiveGlyph(id: item.id, glyph: updated)
             }
         }
@@ -370,7 +429,8 @@ final class DanmakuOverlay: NSView {
 
     func addLocalVodDanmaku(text: String, time: Double, mode: Int = 1, color: UInt32 = 0xFFFFFF) {
         guard !isLiveMode, time.isFinite, !text.isEmpty else { return }
-        let entry = DanmakuEntry(time: max(0, time), text: text, mode: mode, color: color)
+        let entry = DanmakuEntry(time: max(0, time), text: text, mode: mode, color: color, isOwn: true)
+        localOwnEntries.append(entry)
         if var existing = source {
             existing.items.append(entry)
             source = existing
@@ -445,7 +505,7 @@ final class DanmakuOverlay: NSView {
             }) else { continue }
             let end = now + duration
             liveReservations[row] = Reservation(mode: kind, ready: now + Double((width + 30) / max(1, speed)), end: end)
-            let glyph = Glyph(start: now, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind)
+            let glyph = Glyph(start: now, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind, isOwn: false, timestampSeek: nil)
             let id = nextLiveId; nextLiveId += 1
             liveGlyphs.append(LiveGlyph(id: id, glyph: glyph))
         }
@@ -465,6 +525,7 @@ final class DanmakuOverlay: NSView {
         liveGlyphs.removeAll()
         liveReservations.removeAll()
         source = nil
+        localOwnEntries.removeAll()
         glyphs.removeAll()
         images.removeAll()
         imageBytes = 0
@@ -510,8 +571,27 @@ final class DanmakuOverlay: NSView {
             let rgb = options.colorful ? (entry.color & 0xFFFFFF) : 0xFFFFFF
             let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
             let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0, height: -1)
-            let text = NSAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
-            let width = ceil(text.size().width), height = ceil(text.size().height)
+            let isOwn = entry.isOwn == true
+            let tsMatch = Self.parseFirstTimestamp(in: entry.text)
+            let attr = NSMutableAttributedString()
+            if isOwn {
+                let badgeFont = NSFont.systemFont(ofSize: max(11, fontSize * 0.78), weight: .bold)
+                attr.append(NSAttributedString(string: "[我] ", attributes: [
+                    .font: badgeFont,
+                    .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.0, alpha: 1.0),
+                    .shadow: shadow
+                ]))
+            }
+            let bodyAttr = NSMutableAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
+            if let ts = tsMatch {
+                bodyAttr.addAttributes([
+                    .foregroundColor: NSColor(calibratedRed: 0.40, green: 0.85, blue: 1.0, alpha: 1.0),
+                    .underlineStyle: NSUnderlineStyle.single.rawValue
+                ], range: ts.range)
+            }
+            attr.append(bodyAttr)
+            let text: NSAttributedString = attr
+            let width = ceil(text.size().width) + (isOwn ? 10 : 0), height = ceil(text.size().height) + (isOwn ? 4 : 0)
             let duration = (kind == 4 || kind == 5) ? fixedDur : scrollDurationSeconds(for: width)
             let candidates = kind == 4 ? Array((rows - areaRows..<rows).reversed()) : Array(0..<areaRows)
             guard let row = candidates.first(where: { index in
@@ -520,7 +600,8 @@ final class DanmakuOverlay: NSView {
             }) else { continue }
             let end = entry.time + duration
             reservations[row] = Reservation(mode: kind, ready: entry.time + Double((width + 30) / max(1, speed)), end: end)
-            glyphs.append(Glyph(start: entry.time, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind))
+            let seekInfo: (Double, String)? = tsMatch.map { ($0.seconds, $0.label) }
+            glyphs.append(Glyph(start: entry.time, end: end, text: text, width: width, height: height, y: 14 + CGFloat(row) * line, mode: kind, isOwn: isOwn, timestampSeek: seekInfo))
             maxLifetime = max(maxLifetime, duration)
         }
     }
@@ -592,7 +673,20 @@ final class DanmakuOverlay: NSView {
         context.cgContext.clear(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
         context.cgContext.scaleBy(x: rasterScale, y: rasterScale)
         context.cgContext.setShouldAntialias(true)
-        g.text.draw(at: NSPoint(x: padding, y: padding))
+        if g.isOwn {
+            let box = CGRect(x: padding, y: padding, width: g.width, height: g.height)
+            let path = CGPath(roundedRect: box.insetBy(dx: 0.75, dy: 0.75), cornerWidth: 6, cornerHeight: 6, transform: nil)
+            context.cgContext.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+            context.cgContext.addPath(path)
+            context.cgContext.fillPath()
+            context.cgContext.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.0, alpha: 0.92).cgColor)
+            context.cgContext.setLineWidth(1.5)
+            context.cgContext.addPath(path)
+            context.cgContext.strokePath()
+            g.text.draw(at: NSPoint(x: padding + 5, y: padding + 2))
+        } else {
+            g.text.draw(at: NSPoint(x: padding, y: padding))
+        }
         NSGraphicsContext.restoreGraphicsState()
         guard let result = bitmap.cgImage else { return nil }
         let bytes = result.bytesPerRow * result.height

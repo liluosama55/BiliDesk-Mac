@@ -8,7 +8,7 @@ namespace BiliDesk.Services;
 
 public sealed record PlaybackQuality(int qn,string label);
 public sealed record PlaybackDescriptor(string title, string videoUrl, string? audioUrl, string referer, string userAgent,
-    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.5, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false);
+    string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.8, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false, string chromeTheme = "dark");
 public sealed record NavigationItem(int index, string title, bool current, string cover = "", string author = "", string duration = "");
 public sealed record NavigationGroup(string kind, string title, List<NavigationItem> items, bool hasMore = false);
 public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel);
@@ -50,6 +50,22 @@ public sealed class PlaybackSession
         }
     }
 
+    public static string ResolveChromeTheme()
+    {
+        var s = SettingsStore.Instance;
+        return s.PlayerChromeTheme switch
+        {
+            PlayerChromeThemeMode.Light => "light",
+            PlayerChromeThemeMode.Dark => "dark",
+            _ => s.ThemeMode switch
+            {
+                AppTheme.Light => "light",
+                AppTheme.Dark => "dark",
+                _ => "system"
+            }
+        };
+    }
+
     public static PlaybackSession ForApi(ApiClient api, int quality, long? folderId = null, string? folderTitle = null, IReadOnlyList<VideoItem>? initialQueue = null)
     {
         int selected = quality;
@@ -57,7 +73,7 @@ public sealed class PlaybackSession
             var r = await api.GetPlayUrlAsync(bvid,cid,qn);
             if (!r.ok || string.IsNullOrEmpty(r.url)) throw new InvalidOperationException(r.err ?? "读取播放地址失败");
             selected = qn;
-            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay);
+            return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay,chromeTheme:ResolveChromeTheme());
         }
         return new PlaybackSession(
             async bvid => { var r = await api.GetVideoAsync(bvid); return r.ok && r.data is not null ? r.data : throw new InvalidOperationException(r.err ?? "读取视频失败"); },
@@ -411,6 +427,29 @@ public sealed class PlaybackBridge : IDisposable
                     result = new { ok = false, bvid = state.currentBvid, cid = state.currentCid, total = "" };
                 }
             }
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/sponsor-segments") {
+                var state = await session.StateAsync();
+                var s = SettingsStore.Instance;
+                if (s.SponsorBlockEnabled && !string.IsNullOrWhiteSpace(state.currentBvid) && state.currentCid > 0) {
+                    var raw = await SponsorBlockService.Instance.GetRawAsync(state.currentBvid, state.currentCid, stop.Token);
+                    var selected = SponsorBlockService.Select(raw, state.currentCid, s.SponsorBlockCategories);
+                    result = new {
+                        enabled = true,
+                        bvid = state.currentBvid,
+                        cid = state.currentCid,
+                        segments = selected.Select(seg => new {
+                            uuid = seg.Uuid,
+                            category = seg.Category,
+                            label = seg.Label,
+                            colorHex = seg.ColorHex,
+                            start = seg.StartSec,
+                            end = seg.EndSec
+                        }).ToArray()
+                    };
+                } else {
+                    result = new { enabled = false, bvid = state.currentBvid, cid = state.currentCid, segments = Array.Empty<object>() };
+                }
+            }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/volume") {
                 if (r.ContentLength64 < 0 || r.ContentLength64 > 512) throw new ArgumentException("音量请求长度错误");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
@@ -538,6 +577,9 @@ public sealed class PlaybackBridge : IDisposable
                 bool liked = false, inLater = false, followed = false, favorited = false;
                 int userCoins = 0;
                 var relatedTask = api.GetRelatedAsync(d.Bvid);
+                var upCardTask = d.OwnerMid > 0
+                    ? api.GetUpCardStatsAsync(d.OwnerMid)
+                    : Task.FromResult((ok: false, err: (string?)null, follower: 0L, likes: 0L));
                 if (hasLogin) {
                     var lt = api.HasLikedAsync(d.Aid);
                     var ct = api.GetCoinCountAsync(d.Aid);
@@ -552,10 +594,13 @@ public sealed class PlaybackBridge : IDisposable
                     if (favt.Result.ok && favt.Result.folders is not null) favorited = favt.Result.folders.Any(f => f.HasVideo);
                 }
                 var rel = await relatedTask;
+                var upCard = await upCardTask;
                 var relatedList = (rel.ok ? rel.items : null) ?? new List<VideoItem>();
                 result = new {
                     bvid = d.Bvid, aid = d.Aid, title = d.Title, desc = d.Desc, cover = d.Pic,
                     owner = d.Owner, ownerMid = d.OwnerMid, ownerFace = d.OwnerFace,
+                    ownerFollower = upCard.ok ? upCard.follower : 0,
+                    ownerLikes = upCard.ok ? upCard.likes : 0,
                     viewCount = d.ViewCount, likeCount = d.LikeCount, coinCount = d.CoinCount,
                     favoriteCount = d.FavoriteCount, danmakuCount = d.DanmakuCount, pubdate = d.Pubdate,
                     hasLogin, liked, isCoined = userCoins > 0, userCoins, inWatchLater = inLater, followed, favorited,

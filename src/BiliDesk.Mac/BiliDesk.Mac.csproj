@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>WinExe</OutputType><TargetFramework>net8.0</TargetFramework>
+    <OutputType>WinExe</OutputType><TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>BiliDeskMac</AssemblyName><Version>1.1.5</Version>
+    <AssemblyName>BiliDeskMac</AssemblyName><Version>1.2.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Avalonia.Desktop" Version="11.3.8" />
@@ -11,4 +11,12 @@
     <ProjectReference Include="../BiliDesk.Core/BiliDesk.Core.csproj" />
     <EmbeddedResource Include="../../assets/app.png" LogicalName="BiliDeskMac.Tray.png" />
   </ItemGroup>
+  <!-- The bundle's real entry point must live in MacOS, not behind a shell exec. -->
+  <Target Name="CreateMacBundleHost" AfterTargets="Publish" Condition="'$(MacBundleHostPath)' != ''">
+    <CreateAppHost AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(MacBundleHostPath)"
+                   AppBinaryName="../Resources/bin/$(AssemblyName)$(TargetExt)"
+                   IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')"
+                   EnableMacOSCodeSign="true" />
+  </Target>
 </Project>

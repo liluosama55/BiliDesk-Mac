@@ -1167,7 +1167,13 @@ public class AppSettings
     /// ★ 与 Services/SettingsStore.cs 的同名属性是**读写契约**, 两处必须一致。
     /// </summary>
     public int PlayerVolume { get; set; } = 80;
-    public double PlayerChromeHideSeconds { get; set; } = 1.5;
+    public double PlayerChromeHideSeconds { get; set; } = 1.8;
+    /// <summary>播放器控制栏配色（跟随主题 / 始终深色 / 始终浅色）</summary>
+    public PlayerChromeThemeMode PlayerChromeTheme { get; set; } = PlayerChromeThemeMode.FollowTheme;
+    /// <summary>启用 SponsorBlock 社区赞助/恰饭片段自动跳过（默认关闭）</summary>
+    public bool SponsorBlockEnabled { get; set; }
+    /// <summary>SponsorBlock 启用的片段类别（逗号分隔）</summary>
+    public string SponsorBlockCategories { get; set; } = SponsorCategories.DefaultCsv;
 
     /// <summary>
     /// 上次用的搜索类别(见 <see cref="ContentKind"/>: 0=视频 1=直播间 2=番剧)。
@@ -1338,6 +1344,7 @@ public class AppSettings
     /// 属性初始化就是 true —— 老配置缺这个字段时会保持初始化值, 于是"默认打开"自动成立。
     /// </summary>
     public bool CloseToTray { get; set; } = true;
+    public bool EnableHoverPreview { get; set; } = true;
     /// <summary>Mac: synchronize viewing progress to cloud history while logged in.</summary>
     public bool MacReportCloudHistory { get; set; } = true;
     public bool MacShortVideoCache { get; set; } = true;
@@ -1608,4 +1615,64 @@ public sealed class BangumiDetail
 
     /// <summary>评分那一行的文案; 没有评分就整段不显示。</summary>
     public string ScoreText => string.IsNullOrEmpty(Score) ? "" : Score + " 分";
+}
+
+/// <summary>播放器控制栏与边带配色策略。</summary>
+public enum PlayerChromeThemeMode
+{
+    FollowTheme = 0,
+    Dark = 1,
+    Light = 2
+}
+
+/// <summary>SponsorBlock 跳过片段。</summary>
+public sealed class SponsorSegment
+{
+    public long Cid { get; set; }
+    public string Category { get; set; } = "";
+    public string ActionType { get; set; } = "";
+    public double StartSec { get; set; }
+    public double EndSec { get; set; }
+    public string Uuid { get; set; } = "";
+    public int Votes { get; set; }
+    public long StartMs => (long)Math.Round(StartSec * 1000);
+    public long EndMs => (long)Math.Round(EndSec * 1000);
+    public string Label => SponsorCategories.LabelOf(Category);
+    public string ColorHex => SponsorCategories.ColorHexOf(Category);
+}
+
+/// <summary>SponsorBlock 片段类别定义与默认勾选项。</summary>
+public static class SponsorCategories
+{
+    public sealed record CategoryInfo(string Key, string Label, string ColorHex);
+
+    public const string DefaultCsv = "sponsor,selfpromo,interaction";
+
+    public static readonly IReadOnlyList<CategoryInfo> All = new CategoryInfo[]
+    {
+        new("sponsor", "恰饭 / 赞助", "#00D400"),
+        new("selfpromo", "自我推广", "#FFFF00"),
+        new("interaction", "三连 / 互动提醒", "#CC00FF"),
+        new("intro", "片头 / 开场", "#00FFFF"),
+        new("outro", "片尾 / 鸣谢", "#0202ED"),
+        new("preview", "预告 / 回顾", "#008FD6"),
+        new("filler", "闲聊 / 离题", "#7300FF"),
+        new("music_offtopic", "非音乐部分", "#FF9900"),
+    };
+
+    public static string LabelOf(string key)
+    {
+        foreach (var item in All)
+            if (string.Equals(item.Key, key, StringComparison.OrdinalIgnoreCase))
+                return item.Label;
+        return string.IsNullOrWhiteSpace(key) ? "赞助片段" : key;
+    }
+
+    public static string ColorHexOf(string key)
+    {
+        foreach (var item in All)
+            if (string.Equals(item.Key, key, StringComparison.OrdinalIgnoreCase))
+                return item.ColorHex;
+        return "#00D400";
+    }
 }

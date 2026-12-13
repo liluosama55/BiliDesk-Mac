@@ -157,23 +157,44 @@ public sealed class LoadingRing : Control
 }
 
 /// <summary>In-app image preview lightbox with wheel zoom, drag pan, and save-as.</summary>
+/// <summary>
+/// 沉浸式图片查看器：支持 1280 预览先上屏并自动升级原图（32 MiB 保护）、
+/// 多图翻页（按钮/键盘/拖动）、邻图预取、滚轮缩放、平移、复制链接与保存本地。
+/// </summary>
 public sealed class ImagePreviewWindow : Window
 {
+    private const int MaxOriginalBytes = 32 * 1024 * 1024;
     private double _scale = 1.0;
     private double _tx, _ty;
     private bool _dragging;
     private Point _dragStart;
+    private Point _pressOrigin;
+    private readonly List<string> _urls;
+    private int _index;
+    private readonly string _baseTitle;
+    private CancellationTokenSource? _loadCts;
+
     private readonly Image _image = new() { Stretch = Stretch.Uniform };
     private readonly TextBlock _status = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
     private readonly LoadingRing _spinner = new(32) { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private readonly TranslateTransform _translate = new();
     private readonly ScaleTransform _scaleTransform = new(1, 1);
+    private readonly Button _prevBtn;
+    private readonly Button _nextBtn;
 
     public ImagePreviewWindow(string imageUrl, string title = "图片预览")
+        : this(new[] { imageUrl }, 0, title) { }
+
+    public ImagePreviewWindow(IReadOnlyList<string> imageUrls, int startIndex = 0, string title = "图片预览")
     {
-        Title = title;
-        Width = 900;
-        Height = 680;
+        _urls = imageUrls.Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
+        if (_urls.Count == 0) _urls.Add("");
+        _index = Math.Clamp(startIndex, 0, _urls.Count - 1);
+        _baseTitle = string.IsNullOrWhiteSpace(title) ? "图片预览" : title;
+
+        Title = FormatWindowTitle();
+        Width = 960;
+        Height = 720;
         MinWidth = 480;
         MinHeight = 360;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -183,9 +204,49 @@ public sealed class ImagePreviewWindow : Window
         _image.RenderTransform = new TransformGroup { Children = { _scaleTransform, _translate } };
         _image.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
 
+        _prevBtn = new Button
+        {
+            Content = "‹",
+            FontSize = 24,
+            Width = 42,
+            Height = 64,
+            CornerRadius = new CornerRadius(10),
+            Background = Brush.Parse("#8812151E"),
+            Foreground = Brushes.White,
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(14, 0, 0, 0),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsVisible = _urls.Count > 1
+        };
+        _prevBtn.Click += (_, _) => StepImage(-1);
+
+        _nextBtn = new Button
+        {
+            Content = "›",
+            FontSize = 24,
+            Width = 42,
+            Height = 64,
+            CornerRadius = new CornerRadius(10),
+            Background = Brush.Parse("#8812151E"),
+            Foreground = Brushes.White,
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 14, 0),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsVisible = _urls.Count > 1
+        };
+        _nextBtn.Click += (_, _) => StepImage(1);
+
         var stage = new Grid { ClipToBounds = true, Background = Brush.Parse("#E60D1017") };
         stage.Children.Add(_image);
         stage.Children.Add(_spinner);
+        stage.Children.Add(_prevBtn);
+        stage.Children.Add(_nextBtn);
 
         stage.PointerWheelChanged += (_, e) =>
         {
@@ -204,6 +265,7 @@ public sealed class ImagePreviewWindow : Window
             {
                 _dragging = true;
                 _dragStart = e.GetPosition(stage);
+                _pressOrigin = _dragStart;
                 stage.Cursor = new Cursor(StandardCursorType.Hand);
             }
         };
@@ -217,14 +279,32 @@ public sealed class ImagePreviewWindow : Window
             _translate.X = _tx;
             _translate.Y = _ty;
         };
-        stage.PointerReleased += (_, _) =>
+        stage.PointerReleased += (_, e) =>
         {
+            if (!_dragging) return;
             _dragging = false;
             stage.Cursor = Cursor.Default;
+            var endPos = e.GetPosition(stage);
+            double dx = endPos.X - _pressOrigin.X;
+            if (_urls.Count > 1 && Math.Abs(_scale - 1.0) < 0.05 && Math.Abs(dx) >= 70)
+            {
+                StepImage(dx < 0 ? 1 : -1);
+            }
         };
 
         var resetBtn = new Button { Content = "重置视图" };
-        resetBtn.Click += (_, _) => { _scale = 1; _tx = 0; _ty = 0; _scaleTransform.ScaleX = 1; _scaleTransform.ScaleY = 1; _translate.X = 0; _translate.Y = 0; _status.Text = "缩放 100%"; };
+        resetBtn.Click += (_, _) => ResetTransform();
+
+        var copyBtn = new Button { Content = "复制链接" };
+        copyBtn.Click += async (_, _) =>
+        {
+            var currentUrl = _urls[_index];
+            if (Clipboard is not null && !string.IsNullOrWhiteSpace(currentUrl))
+            {
+                await Clipboard.SetTextAsync(currentUrl);
+                _status.Text = "已复制图片链接";
+            }
+        };
 
         var saveBtn = new Button { Content = "保存到本地" };
         saveBtn.Classes.Add("accent-btn");
@@ -233,7 +313,7 @@ public sealed class ImagePreviewWindow : Window
             saveBtn.IsEnabled = false;
             try
             {
-                var saved = await CoverLoader.SaveImageWithPickerAsync(this, imageUrl, title);
+                var saved = await CoverLoader.SaveImageWithPickerAsync(this, _urls[_index], _baseTitle);
                 if (!string.IsNullOrEmpty(saved)) _status.Text = "已保存到：" + saved;
             }
             catch (Exception ex) { _status.Text = "保存失败：" + ex.Message; }
@@ -243,6 +323,7 @@ public sealed class ImagePreviewWindow : Window
         var bar = new DockPanel { Margin = new Thickness(16, 10), LastChildFill = true };
         var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         rightBtns.Children.Add(resetBtn);
+        rightBtns.Children.Add(copyBtn);
         rightBtns.Children.Add(saveBtn);
         DockPanel.SetDock(rightBtns, Dock.Right);
         bar.Children.Add(rightBtns);
@@ -253,31 +334,133 @@ public sealed class ImagePreviewWindow : Window
         Grid.SetRow(bar, 1);
         root.Children.Add(bar);
 
-        KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
-        Content = MacTheme.WrapDialog(this, root, title);
-
-        Opened += async (_, _) =>
+        KeyDown += (_, e) =>
         {
-            _spinner.IsActive = true;
-            _status.Text = "正在加载高清原图…";
-            var bmp = await CoverLoader.LoadBitmapAsync(imageUrl, decodeWidth: 0);
-            _spinner.IsActive = false;
-            if (bmp is not null)
+            if (e.Key == Key.Escape) Close();
+            else if (e.Key == Key.Left && _urls.Count > 1) { StepImage(-1); e.Handled = true; }
+            else if (e.Key == Key.Right && _urls.Count > 1) { StepImage(1); e.Handled = true; }
+        };
+        Closed += (_, _) => { _loadCts?.Cancel(); _loadCts?.Dispose(); };
+
+        Content = MacTheme.WrapDialog(this, root, Title);
+        Opened += (_, _) => _ = LoadCurrentAsync();
+    }
+
+    private string FormatWindowTitle()
+        => _urls.Count > 1 ? $"{_baseTitle} ({_index + 1}/{_urls.Count})" : _baseTitle;
+
+    private void ResetTransform()
+    {
+        _scale = 1;
+        _tx = 0;
+        _ty = 0;
+        _scaleTransform.ScaleX = 1;
+        _scaleTransform.ScaleY = 1;
+        _translate.X = 0;
+        _translate.Y = 0;
+    }
+
+    private void StepImage(int delta)
+    {
+        if (_urls.Count <= 1) return;
+        _index = (_index + delta + _urls.Count) % _urls.Count;
+        Title = FormatWindowTitle();
+        ResetTransform();
+        _ = LoadCurrentAsync();
+    }
+
+    private async Task LoadCurrentAsync()
+    {
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _loadCts = cts;
+        var ct = cts.Token;
+
+        var url = _urls[_index];
+        _prevBtn.IsEnabled = _urls.Count > 1;
+        _nextBtn.IsEnabled = _urls.Count > 1;
+        _image.Source = null;
+        _spinner.IsActive = true;
+        _status.Text = _urls.Count > 1 ? $"({_index + 1}/{_urls.Count}) 正在加载预览图…" : "正在加载预览图…";
+
+        // 1. Preview first (1280px) for instant display
+        var previewUrl = BiliDesk.Helpers.ArticleParser.MakeThumb(url, 1280);
+        Bitmap? previewBmp = null;
+        if (!string.Equals(previewUrl, url, StringComparison.Ordinal))
+        {
+            previewBmp = await CoverLoader.LoadBitmapAsync(previewUrl, decodeWidth: 1280, token: ct);
+            if (!ct.IsCancellationRequested && previewBmp is not null)
             {
-                _image.Source = bmp;
-                _status.Text = $"{bmp.PixelSize.Width}×{bmp.PixelSize.Height} · 滚轮缩放，拖动平移，右键关闭";
+                _image.Source = previewBmp;
+                _spinner.IsActive = false;
+                _status.Text = $"预览图 {previewBmp.PixelSize.Width}×{previewBmp.PixelSize.Height} · 正在加载原图…";
             }
-            else
+        }
+
+        // 2. Upgrade to original with bounded 32 MiB streaming cap
+        try
+        {
+            var (raw, tooLarge) = await CoverLoader.FetchRawBytesBoundedAsync(url, MaxOriginalBytes, ct);
+            if (ct.IsCancellationRequested) return;
+            if (tooLarge)
             {
+                _spinner.IsActive = false;
+                _status.Text = previewBmp is not null
+                    ? "原图超过 32 MB 保护上限，保持预览图显示"
+                    : "原图超过 32 MB 保护上限且无法加载预览图";
+            }
+            else if (raw is { Length: > 0 })
+            {
+                using var ms = new MemoryStream(raw);
+                var orig = new Bitmap(ms);
+                if (!ct.IsCancellationRequested)
+                {
+                    _image.Source = orig;
+                    _spinner.IsActive = false;
+                    var pageHint = _urls.Count > 1 ? $" ({_index + 1}/{_urls.Count} · ←/→翻页)" : "";
+                    _status.Text = $"原图 {orig.PixelSize.Width}×{orig.PixelSize.Height} · {raw.Length / 1024} KB{pageHint}";
+                }
+            }
+            else if (previewBmp is null)
+            {
+                _spinner.IsActive = false;
                 _status.Text = "图片加载失败";
             }
-        };
+        }
+        catch (OperationCanceledException) { }
+        catch
+        {
+            if (!ct.IsCancellationRequested && previewBmp is null)
+            {
+                _spinner.IsActive = false;
+                _status.Text = "图片加载失败";
+            }
+        }
+
+        // 3. Prefetch adjacent preview images silently
+        if (!ct.IsCancellationRequested && _urls.Count > 1)
+        {
+            int nextIdx = (_index + 1) % _urls.Count;
+            int prevIdx = (_index - 1 + _urls.Count) % _urls.Count;
+            _ = CoverLoader.LoadBitmapAsync(BiliDesk.Helpers.ArticleParser.MakeThumb(_urls[nextIdx], 1280), decodeWidth: 1280, token: ct);
+            if (prevIdx != nextIdx)
+                _ = CoverLoader.LoadBitmapAsync(BiliDesk.Helpers.ArticleParser.MakeThumb(_urls[prevIdx], 1280), decodeWidth: 1280, token: ct);
+        }
     }
 
     public static void Show(Window? owner, string imageUrl, string title = "图片预览")
     {
         if (string.IsNullOrWhiteSpace(imageUrl)) return;
         var win = new ImagePreviewWindow(imageUrl, title);
+        if (owner is not null) win.Show(owner);
+        else win.Show();
+    }
+
+    public static void ShowGallery(Window? owner, IReadOnlyList<string> imageUrls, int startIndex = 0, string title = "图片预览")
+    {
+        if (imageUrls is null || imageUrls.Count == 0) return;
+        var win = new ImagePreviewWindow(imageUrls, startIndex, title);
         if (owner is not null) win.Show(owner);
         else win.Show();
     }

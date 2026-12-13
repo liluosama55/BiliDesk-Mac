@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -79,10 +80,16 @@ public sealed class MainWindow : Window
     private Border? authorSearchDropdown;
     private WrapPanel? authorSearchHistoryWrap;
     private StackPanel? authorSearchHistorySection;
+    private StackPanel? authorSuggestSection;
+    private StackPanel? authorSuggestList;
+    private TextBlock? authorSuggestStatus;
+    private StackPanel? authorHotSection;
     private StackPanel? authorHotLeft;
     private StackPanel? authorHotRight;
     private TextBlock? authorHotStatus;
     private bool authorHotLoaded;
+    private CancellationTokenSource? suggestCts;
+    private int suggestGen;
     private readonly List<Button> authorScopeButtons = new();
     private Button? authorSubBackBtn;
     private Button? authorFollowingsChip;
@@ -193,6 +200,111 @@ public sealed class MainWindow : Window
         embeddedBody.Content = null;
     }
 
+    internal IActivatableLifetime? ActivationLifetime { get; init; }
+    internal MacStatusItem? StatusItem { get; set; }
+    internal bool CanHideToTray => StatusItem?.IsVisible == true;
+
+    internal void HideToTray()
+    {
+        if (CanHideToTray && !closed && IsVisible) Hide();
+    }
+
+    internal void ShowMainWindow()
+    {
+        if (closed) return;
+        ActivationLifetime?.TryLeaveBackground();
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    internal void InstallWindowMenus()
+    {
+        var root = new NativeMenu();
+        NativeMenu Submenu(string title)
+        {
+            var menu = new NativeMenu();
+            root.Items.Add(new NativeMenuItem(title) { Menu = menu });
+            return menu;
+        }
+
+        static NativeMenuItem Add(NativeMenu menu, string title, Action run, Key? key = null,
+            KeyModifiers extra = KeyModifiers.None)
+        {
+            var item = new NativeMenuItem(title);
+            if (key.HasValue) item.Gesture = new KeyGesture(key.Value, KeyModifiers.Meta | extra);
+            item.Click += (_, _) => run();
+            menu.Items.Add(item);
+            return item;
+        }
+
+        var file = Submenu("文件");
+        Add(file, "打开链接 / BV 号…", () => FocusSearch(openLink: true), Key.O);
+        Add(file, "刷新当前页", () => _ = LoadPageAsync(forceRefresh: true), Key.R);
+        file.Items.Add(new NativeMenuItemSeparator());
+        Add(file, "关闭窗口", Close, Key.W);
+
+        var edit = Submenu("编辑");
+        // Resolve focus again on invocation: a shortcut need not open the menu first.
+        void Edit(string title, Key key, Func<TextBox, bool> canRun, Action<TextBox> run,
+            KeyModifiers extra = KeyModifiers.None)
+        {
+            var item = Add(edit, title, () =>
+            {
+                if (FocusManager?.GetFocusedElement() is TextBox box && canRun(box)) run(box);
+            }, key, extra);
+            edit.NeedsUpdate += (_, _) =>
+                item.IsEnabled = FocusManager?.GetFocusedElement() is TextBox box && canRun(box);
+        }
+        Edit("撤销", Key.Z, b => !b.IsReadOnly && b.CanUndo, b => b.Undo());
+        Edit("重做", Key.Z, b => !b.IsReadOnly && b.CanRedo, b => b.Redo(), KeyModifiers.Shift);
+        edit.Items.Add(new NativeMenuItemSeparator());
+        Edit("剪切", Key.X, b => b.CanCut, b => b.Cut());
+        Edit("拷贝", Key.C, b => b.CanCopy, b => b.Copy());
+        Edit("粘贴", Key.V, b => b.CanPaste, b => b.Paste());
+        Edit("全选", Key.A, b => !string.IsNullOrEmpty(b.Text), b => b.SelectAll());
+
+        var view = Submenu("显示");
+        Add(view, "首页", () => _ = SwitchSectionAsync(lastHomeTab), Key.D1);
+        Add(view, "动态", () => _ = SwitchSectionAsync("动态"), Key.D2);
+        Add(view, "我的", () => _ = SwitchSectionAsync("我的"), Key.D3);
+        Add(view, "搜索", () => FocusSearch(openLink: false), Key.F);
+        view.Items.Add(new NativeMenuItemSeparator());
+        var fullscreen = Add(view, "进入全屏", () =>
+            WindowState = WindowState == WindowState.FullScreen ? WindowState.Normal : WindowState.FullScreen,
+            Key.F, KeyModifiers.Control);
+        view.NeedsUpdate += (_, _) =>
+            fullscreen.Header = WindowState == WindowState.FullScreen ? "退出全屏" : "进入全屏";
+
+        var window = Submenu("窗口");
+        Add(window, "最小化", () => WindowState = WindowState.Minimized, Key.M);
+        Add(window, "缩放", ToggleZoom);
+        window.Items.Add(new NativeMenuItemSeparator());
+        var hide = Add(window, "收进菜单栏", HideToTray);
+        window.NeedsUpdate += (_, _) => hide.IsEnabled = CanHideToTray;
+        Add(window, "显示主窗口", ShowMainWindow);
+
+        var help = Submenu("帮助");
+        Add(help, "问题反馈…", MacStatusItem.OpenFeedback);
+        Add(help, "访问 GitHub 项目主页", () => MacStatusItem.OpenExternalUrl(MacStatusItem.RepoUrl));
+        NativeMenu.SetMenu(this, root);
+    }
+
+    private void ToggleZoom() =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void FocusSearch(bool openLink)
+    {
+        CloseEmbedded();
+        if (authorSearchCard?.IsVisible != true) _ = SwitchSectionAsync(lastHomeTab);
+        // History searches bypass BiliInputRouter; always resolve links in video mode.
+        if (openLink) SetSearchKind(0);
+        if (authorSearchInput is not { } input) return;
+        if (input.IsFocused) ExpandAuthorSearch();
+        else input.Focus();
+        input.SelectAll();
+    }
+
     public MainWindow()
     {
         Title = "BiliDesk · Mac";
@@ -200,7 +312,7 @@ public sealed class MainWindow : Window
         MacTheme.StyleWindow(this, extendTitleBar: true);
         MacTheme.Changed += RefreshNavPalette;
         FilterService.Instance.Changed += ApplyFilterToCurrentWall;
-        VideoCardControl.PreviewShotFetcher = async bvid => (await api.GetVideoShotByBvidAsync(bvid)).info;
+        VideoCardControl.PreviewShotFetcher = async (bvid, ct) => (await api.GetVideoShotByBvidAsync(bvid, ct)).info;
 
         searchKindIndex = Math.Clamp(SettingsStore.Instance.LastSearchKind, 0, 3);
         FontFamily = new FontFamily("PingFang SC, -apple-system, Helvetica Neue, Arial");
@@ -407,7 +519,7 @@ public sealed class MainWindow : Window
             {
                 if (e.ClickCount == 2)
                 {
-                    WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                    ToggleZoom();
                     e.Handled = true;
                 }
                 else
@@ -970,6 +1082,7 @@ public sealed class MainWindow : Window
         };
         authorSearchInput.GotFocus += (_, _) => ExpandAuthorSearch();
         authorSearchInput.PointerPressed += (_, _) => ExpandAuthorSearch();
+        authorSearchInput.TextChanged += (_, _) => ScheduleSearchSuggestions(authorSearchInput.Text);
         authorSearchInput.KeyDown += async (_, e) =>
         {
             if (e.Key == Key.Enter)
@@ -1036,16 +1149,26 @@ public sealed class MainWindow : Window
         }
         dropInner.Children.Add(scopeRow);
 
+        // Real-time Search Suggestions section (visible when user types non-empty query)
+        authorSuggestSection = new StackPanel { Spacing = 6, IsVisible = false };
+        authorSuggestStatus = Text("", 12);
+        authorSuggestList = new StackPanel { Spacing = 2 };
+        authorSuggestSection.Children.Add(authorSuggestStatus);
+        authorSuggestSection.Children.Add(authorSuggestList);
+        dropInner.Children.Add(authorSuggestSection);
+
         // Hot Search section (2 columns: 1-5 left, 6-10 right)
-        dropInner.Children.Add(Text("热搜", 13, true));
+        authorHotSection = new StackPanel { Spacing = 8 };
+        authorHotSection.Children.Add(Text("热搜", 13, true));
         authorHotStatus = Text("正在获取热搜…", 12);
-        dropInner.Children.Add(authorHotStatus);
+        authorHotSection.Children.Add(authorHotStatus);
         authorHotLeft = new StackPanel { Spacing = 2 };
         authorHotRight = new StackPanel { Spacing = 2 };
         var hotCols = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 12 };
         hotCols.Children.Add(authorHotLeft);
         Grid.SetColumn(authorHotRight, 1); hotCols.Children.Add(authorHotRight);
-        dropInner.Children.Add(hotCols);
+        authorHotSection.Children.Add(hotCols);
+        dropInner.Children.Add(authorHotSection);
 
         // Search History section
         authorSearchHistorySection = new StackPanel { Spacing = 8, IsVisible = false };
@@ -1121,7 +1244,7 @@ public sealed class MainWindow : Window
                 1 => "搜索直播间 / 主播，或粘贴直播间号",
                 2 => "搜索番剧 / 影视",
                 3 => "搜索观看历史（按标题 / UP 主 / BV 号）",
-                _ => "搜索你感兴趣的视频"
+                _ => "搜索视频，或输入链接 / BV 号"
             };
         }
     }
@@ -1140,9 +1263,88 @@ public sealed class MainWindow : Window
 
     private void CollapseAuthorSearch()
     {
+        suggestCts?.Cancel();
         if (authorSearchScrim is not null) authorSearchScrim.IsVisible = false;
         if (authorSearchDropdown is not null) authorSearchDropdown.IsVisible = false;
         if (authorSearchRing is not null) authorSearchRing.IsVisible = false;
+    }
+
+    private void ScheduleSearchSuggestions(string? raw)
+    {
+        if (authorSuggestSection is null || authorSuggestList is null || authorSuggestStatus is null) return;
+        var term = (raw ?? "").Trim();
+        suggestGen++;
+        suggestCts?.Cancel();
+        suggestCts?.Dispose();
+        suggestCts = null;
+
+        if (string.IsNullOrEmpty(term) || searchKindIndex == 3)
+        {
+            authorSuggestSection.IsVisible = false;
+            authorSuggestList.Children.Clear();
+            if (authorHotSection is not null) authorHotSection.IsVisible = true;
+            return;
+        }
+
+        int gen = suggestGen;
+        var cts = new CancellationTokenSource();
+        var token = cts.Token;
+        suggestCts = cts;
+        if (authorHotSection is not null) authorHotSection.IsVisible = false;
+        authorSuggestSection.IsVisible = true;
+        authorSuggestStatus.Text = "正在联想…";
+        authorSuggestStatus.IsVisible = true;
+
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(300, token); }
+            catch (OperationCanceledException) { return; }
+            var res = await api.GetSearchSuggestionsAsync(term, token);
+            if (token.IsCancellationRequested) return;
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (token.IsCancellationRequested || gen != suggestGen || authorSuggestList is null || authorSuggestStatus is null) return;
+                authorSuggestList.Children.Clear();
+                if (!res.ok)
+                {
+                    authorSuggestStatus.Text = "搜索联想暂时无法加载";
+                    authorSuggestStatus.IsVisible = true;
+                    var retry = new Button { Content = "重试", Padding = new Thickness(10, 3), FontSize = 11.5 };
+                    retry.Classes.Add("glass-chip");
+                    retry.Click += (_, _) => ScheduleSearchSuggestions(term);
+                    authorSuggestList.Children.Add(retry);
+                    return;
+                }
+                var list = res.items ?? new List<string>();
+                if (list.Count == 0)
+                {
+                    authorSuggestStatus.Text = "暂无联想词，可直接回车搜索";
+                    authorSuggestStatus.IsVisible = true;
+                    return;
+                }
+                authorSuggestStatus.IsVisible = false;
+                foreach (var word in list)
+                {
+                    var w = word;
+                    var row = new Button
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Left,
+                        Padding = new Thickness(10, 6),
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        CornerRadius = new CornerRadius(7),
+                        Content = Text(w, 13)
+                    };
+                    row.Click += async (_, _) =>
+                    {
+                        if (authorSearchInput is not null) authorSearchInput.Text = w;
+                        await RunAuthorSearchAsync();
+                    };
+                    authorSuggestList.Children.Add(row);
+                }
+            });
+        }, cts.Token);
     }
 
     private async Task RunAuthorSearchAsync()
@@ -1411,6 +1613,7 @@ public sealed class MainWindow : Window
                 if (target.Kind == "video") { await OpenVideoAsync(target.Value); return; }
                 if (target.Kind == "live") { await StartLiveAsync(long.Parse(target.Value), "直播间 " + target.Value); return; }
                 if (target.Kind == "space") { await EnsureFeaturePages().ShowSpaceDialog(long.Parse(target.Value)); return; }
+                if (target.Kind == "article") { OpenArticle(target.Value); return; }
                 keyword = target.Value;
             }
             else keyword = value;
@@ -1418,6 +1621,27 @@ public sealed class MainWindow : Window
             section = "搜索"; page = 1; await LoadPageAsync(forceRefresh: true);
         }
         catch (Exception ex) { NotifyToast("解析搜索输入失败：" + ex.Message); }
+    }
+
+    private void OpenArticle(string articleId)
+    {
+        ArticleWindow.Show(
+            this,
+            api,
+            articleId,
+            onOpenSpace: mid => _ = EnsureFeaturePages().ShowSpaceDialog(mid),
+            onOpenVideo: bvid => _ = OpenVideoAsync(bvid),
+            onOpenUrl: url =>
+            {
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+                {
+                    NotifyToast("不支持打开非 HTTP/HTTPS 链接");
+                    return;
+                }
+                try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
+                catch (Exception ex) { NotifyToast("打开链接失败：" + ex.Message); }
+            },
+            onToast: NotifyToast);
     }
 
     private string playAllOrder = "asc"; // asc / desc / shuffle
@@ -1562,7 +1786,7 @@ public sealed class MainWindow : Window
                 api,
                 NotifyToast,
                 mid => _ = EnsureFeaturePages().ShowSpaceDialog(mid),
-                () => Hide());
+                CanHideToTray ? HideToTray : null);
             return;
         }
 
@@ -2000,7 +2224,8 @@ public sealed class MainWindow : Window
                 qualityQn: r.info.ActualQn,
                 qualityOptions: r.info.Qualities.Select(q => new PlaybackQuality(q.qn, q.label)).ToList(),
                 backupUrls: r.info.Lines.Skip(1).ToList(),
-                chromeHideSeconds: Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds, 0.5, 8.0));
+                chromeHideSeconds: Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds, 0.5, 8.0),
+                chromeTheme: PlaybackSession.ResolveChromeTheme());
             liveBridge = new LiveDanmakuBridge(api, roomId);
             descriptor = liveBridge.Attach(descriptor);
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write }; if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
@@ -2040,9 +2265,7 @@ public sealed class MainWindow : Window
                     Dispatcher.UIThread.Post(async () =>
                     {
                         if (closed) return;
-                        if (!IsVisible) Show();
-                        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-                        Activate();
+                        ShowMainWindow();
                         await EnsureFeaturePages().ShowSpaceDialog(mid);
                     });
                     return Task.CompletedTask;
@@ -2052,9 +2275,7 @@ public sealed class MainWindow : Window
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (closed) return;
-                        if (!IsVisible) Show();
-                        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-                        Activate();
+                        ShowMainWindow();
                         ShowDownloads(dlBvid);
                     });
                     return Task.CompletedTask;
@@ -2281,7 +2502,7 @@ public sealed class MainWindow : Window
         catch (Exception ex) { CoreDiagnostics.ReportError(ex); }
     }
 
-    private void ShowSettings() => _ = SwitchSectionAsync("设置");
+    internal void ShowSettings() => _ = SwitchSectionAsync("设置");
 
     private async Task CaptureIfRequestedAsync()
     {

@@ -79,7 +79,7 @@ public class ApiClient : IDisposable
     private async Task<(int code, string? msg, JsonElement? data)> GetJsonAsync(
         string url, Dictionary<string, string>? ps, bool sign = false, bool allowRetry = true,
         string? referer = null, bool fingerprint = true, string payloadKey = "data",
-        int riskRetries = RiskRetryMax)
+        int riskRetries = RiskRetryMax, CancellationToken ct = default)
     {
         ps ??= new Dictionary<string, string>();
         if (sign)
@@ -92,7 +92,7 @@ public class ApiClient : IDisposable
         var fullUrl = url + "?" + string.Join("&",
             ps.Select(kv => $"{kv.Key}={Enc(kv.Value)}"));
 
-        string text = "";
+        byte[]? rawBytes = null;
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, fullUrl);
@@ -105,13 +105,14 @@ public class ApiClient : IDisposable
             // Referer 逐请求设置: 部分接口(如空间)校验 Referer 域名
             req.Headers.TryAddWithoutValidation("Referer", referer ?? "https://www.bilibili.com/");
 
-            using var reqCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var resp = await _http.SendAsync(req, reqCts.Token);
-            text = await resp.Content.ReadAsStringAsync(reqCts.Token);
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, reqCts.Token);
+            rawBytes = await resp.Content.ReadAsByteArrayAsync(reqCts.Token);
             int code;
             string? msg;
             JsonElement? data;
-            using (var doc = JsonDocument.Parse(text))
+            using (var doc = JsonDocument.Parse(rawBytes))
             {
                 var root = doc.RootElement;
                 code = root.TryGetProperty("code", out var c) ? c.GetInt32() : -999;
@@ -186,7 +187,15 @@ public class ApiClient : IDisposable
         }
         catch (JsonException)
         {
-            _lastNonJsonBody = text;
+            if (rawBytes is { Length: > 0 })
+            {
+                int keep = Math.Min(rawBytes.Length, 4096);
+                _lastNonJsonBody = Encoding.UTF8.GetString(rawBytes, 0, keep);
+            }
+            else
+            {
+                _lastNonJsonBody = "";
+            }
             return (-2, "响应解析失败", null);
         }
     }
@@ -2533,80 +2542,116 @@ public class ApiClient : IDisposable
     };
 
     /// <summary>获取 UP 主空间信息。
-    /// acc/info 系列接口风控严格(未带完整设备指纹时返回 -403「访问权限不足」),
-    /// 因此采用多接口降级策略:
-    ///   1. WBI 签名的 /x/space/wbi/acc/info (信息最全)
-    ///   2. 公开的 /x/web-interface/card (网页卡片悬浮预览接口, 风控宽松, 附带粉丝/投稿数)
-    ///   3. 旧版 /x/space/acc/info
-    /// 全部失败才返回 ok=false。★ 2026-10-01 由裸 <c>Task&lt;SpaceInfo?&gt;</c> 改为 (ok, err, data):
-    /// 三个降级接口的 code 原本全被丢掉了, 调用方只知道"没取到", 排查风控时无从下手。</summary>
+    /// 固定三路并行拉取并合并:
+    ///   1. WBI 签名的 /x/space/wbi/acc/info (昵称/头像/签名/等级)
+    ///   2. 公开的 /x/web-interface/card (投稿数 archive_count / 粉丝数 / 关注数 card.attention / 等级兜底)
+    ///   3. 公开的 /x/relation/stat (权威的粉丝数 follower 与关注数 following)
+    /// 资料主体按 acc/info → card → 旧版 /x/space/acc/info 降级，全部失败才返回 ok=false。</summary>
     public async Task<(bool ok, string? err, SpaceInfo? data)> GetSpaceInfoAsync(long mid)
     {
         try
         {
             await EnsureBuvidAsync();
             var referer = $"https://space.bilibili.com/{mid}/";
+            var midParam = new Dictionary<string, string> { ["mid"] = mid.ToString() };
 
-            // 1. WBI 签名接口
-            var (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/space/wbi/acc/info",
-                new Dictionary<string, string> { ["mid"] = mid.ToString() },
+            // 三路并行: 任一失败都不影响其余信息
+            var infoTask = GetJsonAsync(
+                "https://api.bilibili.com/x/space/wbi/acc/info", midParam,
                 sign: true, referer: referer);
-            if (code == 0 && data != null)
+            var cardTask = GetJsonAsync(
+                "https://api.bilibili.com/x/web-interface/card", midParam,
+                referer: referer);
+            var statTask = GetJsonAsync(
+                "https://api.bilibili.com/x/relation/stat",
+                new Dictionary<string, string> { ["vmid"] = mid.ToString() },
+                referer: referer);
+
+            var (infoRes, cardRes, statRes) = (await infoTask, await cardTask, await statTask);
+
+            // ---------- 名片: 粉丝数 / 关注数兜底 / 投稿数 / 等级兜底 ----------
+            long follower = 0, followingCount = 0, videoCount = 0;
+            JsonElement? cardEl = null;
+            var cardOk = false;
+            if (cardRes.code == 0 && cardRes.data != null)
             {
-                var d = data.Value;
-                return (true, null, new SpaceInfo
+                var d = cardRes.data.Value;
+                if (d.TryGetProperty("card", out var card) && card.ValueKind == JsonValueKind.Object)
+                {
+                    cardEl = card.Clone();
+                    cardOk = true;
+                    // card.attention 为关注数 (顶层 data.following 是布尔值, 不能当数量)
+                    followingCount = GetLongLoose(card, "attention");
+                }
+                follower = GetLongLoose(d, "follower");
+                videoCount = GetLongLoose(d, "archive_count");
+            }
+
+            // ---------- relation/stat: 关注数 / 粉丝数 (权威值, 覆盖名片) ----------
+            if (statRes.code == 0 && statRes.data != null)
+            {
+                follower = GetLongLoose(statRes.data.Value, "follower");
+                followingCount = GetLongLoose(statRes.data.Value, "following");
+            }
+
+            // ---------- 资料主体: wbi/acc/info → card → 旧版 acc/info ----------
+            var cardLevel = 0;
+            if (cardEl is JsonElement levelCard && levelCard.TryGetProperty("level_info", out var cardLevelEl))
+                cardLevel = (int)GetLongLoose(cardLevelEl, "current_level");
+
+            SpaceInfo? info = null;
+            if (infoRes.code == 0 && infoRes.data != null)
+            {
+                var d = infoRes.data.Value;
+                info = new SpaceInfo
                 {
                     Name = GetStr(d, "name"),
                     Face = UrlUtil.Normalize(GetStr(d, "face")),
                     Sign = GetStr(d, "sign"),
                     Mid = mid,
-                    Level = GetInt(d, "level")
-                });
+                    Level = (int)GetLongLoose(d, "level")
+                };
             }
 
-            // 2. 公开名片接口(风控宽松, 含粉丝/关注/投稿数)
-            (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/web-interface/card",
-                new Dictionary<string, string> { ["mid"] = mid.ToString() },
-                referer: referer);
-            if (code == 0 && data != null)
+            if (info == null && cardOk && cardEl is JsonElement cardData)
             {
-                var d = data.Value;
-                if (d.TryGetProperty("card", out var card) && card.ValueKind == JsonValueKind.Object)
+                info = new SpaceInfo
                 {
-                    return (true, null, new SpaceInfo
+                    Name = GetStr(cardData, "name"),
+                    Face = UrlUtil.Normalize(GetStr(cardData, "face")),
+                    Sign = GetStr(cardData, "sign"),
+                    Mid = mid,
+                    Level = cardLevel
+                };
+            }
+
+            if (info == null)
+            {
+                var (code, _, data) = await GetJsonAsync(
+                    "https://api.bilibili.com/x/space/acc/info", midParam,
+                    referer: referer);
+                if (code == 0 && data != null)
+                {
+                    var d = data.Value;
+                    info = new SpaceInfo
                     {
-                        Name = GetStr(card, "name"),
-                        Face = UrlUtil.Normalize(GetStr(card, "face")),
-                        Sign = GetStr(card, "sign"),
+                        Name = GetStr(d, "name"),
+                        Face = UrlUtil.Normalize(GetStr(d, "face")),
+                        Sign = GetStr(d, "sign"),
                         Mid = mid,
-                        Level = card.TryGetProperty("level_info", out var li) ? GetInt(li, "current_level") : 0,
-                        Follower = GetLong(d, "follower"),
-                        Following = GetLong(d, "following"),
-                        VideoCount = GetLong(d, "archive_count")
-                    });
+                        Level = (int)GetLongLoose(d, "level")
+                    };
                 }
             }
 
-            // 3. 旧版接口兜底
-            (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/space/acc/info",
-                new Dictionary<string, string> { ["mid"] = mid.ToString() },
-                referer: referer);
-            if (code == 0 && data != null)
-            {
-                var d = data.Value;
-                return (true, null, new SpaceInfo
-                {
-                    Name = GetStr(d, "name"),
-                    Face = UrlUtil.Normalize(GetStr(d, "face")),
-                    Sign = GetStr(d, "sign"),
-                    Mid = mid,
-                    Level = GetInt(d, "level")
-                });
-            }
-            return (false, "三个空间接口都取不到该 UP 主的信息(可能是 mid 不存在或被风控)", null);
+            if (info == null)
+                return (false, "三个空间接口都取不到该 UP 主的信息(可能是 mid 不存在或被风控)", null);
+
+            if (info.Level <= 0 && cardLevel > 0) info.Level = cardLevel;
+            info.Follower = follower;
+            info.Following = followingCount;
+            info.VideoCount = videoCount;
+            return (true, null, info);
         }
         catch (Exception ex)
         {
@@ -6366,7 +6411,7 @@ public class ApiClient : IDisposable
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VideoShotInfo> _bvidShotCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>按 BV 号获取视频卡片悬停预览雪碧图（静音帧预览，不打断当前播放声音）。</summary>
-    public async Task<(bool ok, string? err, VideoShotInfo? info)> GetVideoShotByBvidAsync(string bvid)
+    public async Task<(bool ok, string? err, VideoShotInfo? info)> GetVideoShotByBvidAsync(string bvid, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(bvid)) return (false, "缺少 BV 号", null);
         if (_bvidShotCache.TryGetValue(bvid, out var cached)) return (true, null, cached);
@@ -6378,7 +6423,7 @@ public class ApiClient : IDisposable
                 {
                     ["bvid"] = bvid,
                     ["index"] = "1"
-                });
+                }, ct: ct);
             if (code != 0 || data is null) return (false, msg ?? "无视频快照", null);
             var d = data.Value;
             var urls = new List<string>();
@@ -6426,8 +6471,8 @@ public class ApiClient : IDisposable
         req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com/");
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(text);
+        var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(bytes);
         if (!doc.RootElement.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.Array) return cues;
 
         foreach (var item in body.EnumerateArray())
@@ -6441,6 +6486,297 @@ public class ApiClient : IDisposable
         }
         cues.Sort((a, b) => a.from.CompareTo(b.from));
         return cues;
+    }
+
+    // ---------------------------------------------------------------- 搜索联想词
+
+    public async Task<(bool ok, string? err, List<string>? items)> GetSearchSuggestionsAsync(string term, CancellationToken ct = default)
+    {
+        var q = (term ?? "").Trim();
+        if (string.IsNullOrEmpty(q) || q.Length > 60) return (true, null, new List<string>());
+        try
+        {
+            await EnsureBuvidAsync();
+            var ps = new Dictionary<string, string>
+            {
+                ["term"] = q,
+                ["highlight"] = "0",
+                ["spmid"] = "333.1365",
+                ["web_location"] = "333.1365"
+            };
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/web-interface/suggest", ps,
+                sign: true, referer: "https://search.bilibili.com/", ct: ct);
+
+            if (ct.IsCancellationRequested) return (false, "已取消", null);
+            if (code != 0 || data == null)
+            {
+                var psBare = new Dictionary<string, string>
+                {
+                    ["term"] = q,
+                    ["highlight"] = "0",
+                    ["spmid"] = "333.1365",
+                    ["web_location"] = "333.1365"
+                };
+                (code, msg, data) = await GetJsonAsync(
+                    "https://api.bilibili.com/x/web-interface/suggest", psBare,
+                    referer: "https://search.bilibili.com/", ct: ct);
+                if (code != 0 || data == null)
+                    return (false, msg ?? "获取联想词失败", null);
+            }
+
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (data.Value.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Object &&
+                res.TryGetProperty("tag", out var tags) && tags.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var tag in tags.EnumerateArray())
+                {
+                    if (tag.ValueKind != JsonValueKind.Object) continue;
+                    var raw = GetStr(tag, "term");
+                    if (string.IsNullOrWhiteSpace(raw)) raw = GetStr(tag, "value");
+                    var clean = raw.StripHtml().Trim();
+                    if (clean.Length > 0 && seen.Add(clean))
+                    {
+                        list.Add(clean);
+                        if (list.Count >= 10) break;
+                    }
+                }
+            }
+            return (true, null, list);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+    }
+
+    // ---------------------------------------------------------------- UP 主卡片统计（粉丝/获赞）
+
+    public async Task<(bool ok, string? err, long follower, long likes)> GetUpCardStatsAsync(long mid)
+    {
+        if (mid <= 0) return (false, "mid 无效", 0, 0);
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/web-interface/card",
+                new Dictionary<string, string> { ["mid"] = mid.ToString() },
+                referer: $"https://space.bilibili.com/{mid}/");
+            if (code != 0 || data == null)
+                return (false, msg ?? "获取 UP 主统计失败", 0, 0);
+
+            var d = data.Value;
+            return (true, null, GetLong(d, "follower"), GetLong(d, "like_num"));
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, 0, 0);
+        }
+    }
+
+    // ---------------------------------------------------------------- 专栏阅读 / 合集 / 空间专栏列表
+
+    private readonly Dictionary<string, ArticleDocument> _articleDocCache = new();
+    private readonly object _articleDocCacheLock = new();
+    private const int ArticleDocCacheMax = 20;
+
+    public async Task<(bool ok, string? err, ArticleDocument? article)> GetArticleAsync(string articleId)
+    {
+        if (string.IsNullOrWhiteSpace(articleId)) return (false, "缺少专栏 id", null);
+        articleId = articleId.Trim();
+        if (articleId.StartsWith("cv", StringComparison.OrdinalIgnoreCase)) articleId = articleId[2..];
+
+        lock (_articleDocCacheLock)
+        {
+            if (_articleDocCache.TryGetValue(articleId, out var cached))
+                return (true, null, cached);
+        }
+
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/article/view",
+                new Dictionary<string, string> { ["id"] = articleId },
+                sign: false, allowRetry: false,
+                referer: $"https://www.bilibili.com/read/cv{articleId}/");
+
+            if (code is -352 or -509)
+            {
+                await Task.Delay(1200);
+                (code, msg, data) = await GetJsonAsync(
+                    "https://api.bilibili.com/x/article/view",
+                    new Dictionary<string, string> { ["id"] = articleId },
+                    sign: true, allowRetry: false,
+                    referer: $"https://www.bilibili.com/read/cv{articleId}/");
+            }
+
+            if (code != 0 || data == null)
+            {
+                var detail = code switch
+                {
+                    -352 => "专栏请求过于频繁(B站限流)，请稍后再试",
+                    -509 => "专栏正文加载过于频繁，请稍后再试",
+                    -404 => "专栏不存在或已被删除",
+                    _ => msg ?? $"获取专栏失败 (code {code})",
+                };
+                return (false, detail, null);
+            }
+
+            var article = ArticleParser.ParseDocument(data.Value);
+            if (article == null) return (false, "专栏正文结构异常", null);
+
+            lock (_articleDocCacheLock)
+            {
+                if (_articleDocCache.Count >= ArticleDocCacheMax) _articleDocCache.Clear();
+                _articleDocCache[articleId] = article;
+            }
+            return (true, null, article);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+    }
+
+    public async Task<(bool ok, string? err, ArticleStats? stats)> GetArticleStatsAsync(string cvId)
+    {
+        if (string.IsNullOrWhiteSpace(cvId)) return (false, "缺少专栏 id", null);
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/article/viewinfo",
+                new Dictionary<string, string>
+                {
+                    ["id"] = cvId,
+                    ["mobi_app"] = "pc",
+                    ["from"] = "web",
+                    ["gaia_source"] = "main_web"
+                },
+                referer: $"https://www.bilibili.com/read/cv{cvId}/");
+            if (code != 0 || data == null)
+                return (false, msg ?? $"获取专栏统计失败 (code {code})", null);
+            return (true, null, ArticleParser.ParseStats(data.Value));
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+    }
+
+    public async Task<(bool ok, string? err)> SetArticleFavoriteAsync(string cvId, bool favorite)
+    {
+        if (string.IsNullOrWhiteSpace(cvId)) return (false, "缺少专栏 id");
+        return await PostFormAsync(
+            favorite
+                ? "https://api.bilibili.com/x/article/favorites/add"
+                : "https://api.bilibili.com/x/article/favorites/del",
+            new Dictionary<string, string> { ["id"] = cvId },
+            referer: $"https://www.bilibili.com/read/cv{cvId}/");
+    }
+
+    public async Task<(bool ok, string? err)> ReportArticleHistoryAsync(string cvId)
+    {
+        if (!SessionManager.Instance.HasLogin || string.IsNullOrWhiteSpace(cvId)) return (false, "未登录");
+        try
+        {
+            await EnsureBuvidAsync();
+            return await PostFormAsync(
+                "https://api.bilibili.com/x/v2/history/report",
+                new Dictionary<string, string>
+                {
+                    ["aid"] = cvId,
+                    ["type"] = "5",
+                    ["csrf"] = SessionManager.Instance.Current.BiliJct ?? ""
+                },
+                referer: "https://www.bilibili.com/");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public async Task<(bool ok, string? err, ArticleCollection? collection)> GetArticleCollectionAsync(long collectionId)
+    {
+        if (collectionId <= 0) return (false, "缺少文集 id", null);
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/article/list/web/articles",
+                new Dictionary<string, string>
+                {
+                    ["id"] = collectionId.ToString(),
+                    ["web_location"] = "333.1400"
+                },
+                referer: "https://www.bilibili.com/read/");
+            if (code != 0 || data == null)
+                return (false, msg ?? $"获取文集失败 (code {code})", null);
+            var collection = ArticleParser.ParseCollection(data.Value, collectionId);
+            return collection == null ? (false, "文集结构异常", null) : (true, null, collection);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null);
+        }
+    }
+
+    public async Task<(bool ok, string? err, List<ArticleCollectionEntry>? items, int total)> GetSpaceArticlesAsync(long mid, int pn = 1, int ps = 30)
+    {
+        if (mid <= 0) return (false, "UP 主 ID 无效", null, 0);
+        try
+        {
+            await EnsureBuvidAsync();
+            var (code, msg, data) = await GetJsonAsync(
+                "https://api.bilibili.com/x/space/article",
+                new Dictionary<string, string>
+                {
+                    ["mid"] = mid.ToString(),
+                    ["pn"] = Math.Max(1, pn).ToString(),
+                    ["ps"] = Math.Clamp(ps, 1, 30).ToString()
+                },
+                referer: $"https://space.bilibili.com/{mid}/article");
+            if (code != 0 || data == null)
+                return (false, msg ?? $"获取专栏列表失败 (code {code})", null, 0);
+
+            var items = new List<ArticleCollectionEntry>();
+            int total = data.Value.TryGetProperty("count", out var cnt) && cnt.TryGetInt32(out var cv) ? cv : 0;
+            if (data.Value.TryGetProperty("articles", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var e in arr.EnumerateArray())
+                {
+                    if (e.ValueKind != JsonValueKind.Object) continue;
+                    string id = e.TryGetProperty("id", out var idEl)
+                        ? (idEl.ValueKind == JsonValueKind.Number ? idEl.GetInt64().ToString() : (idEl.GetString() ?? ""))
+                        : "";
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    string cover = UrlUtil.Normalize(GetStr(e, "banner_url"));
+                    if (string.IsNullOrEmpty(cover) && e.TryGetProperty("image_urls", out var imgs) &&
+                        imgs.ValueKind == JsonValueKind.Array && imgs.GetArrayLength() > 0)
+                        cover = UrlUtil.Normalize(imgs[0].GetString() ?? "");
+                    long views = 0;
+                    if (e.TryGetProperty("stats", out var st) && st.ValueKind == JsonValueKind.Object)
+                        views = GetLong(st, "view");
+                    items.Add(new ArticleCollectionEntry
+                    {
+                        ArticleId = id,
+                        Title = WebUtility.HtmlDecode(GetStr(e, "title")).Trim(),
+                        Summary = WebUtility.HtmlDecode(GetStr(e, "summary")).Trim(),
+                        Cover = cover,
+                        Views = views,
+                        Pubdate = GetLong(e, "publish_time"),
+                    });
+                }
+            }
+            return (true, null, items, total);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message, null, 0);
+        }
     }
 }
 

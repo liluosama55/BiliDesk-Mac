@@ -31,7 +31,15 @@ public sealed class SettingsView : Grid
         RowDefinitions = new RowDefinitions("Auto,*");
         Margin = new Thickness(0, 4, 0, 12);
 
-        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 14) };
+        var headerGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 0, 16, 14) };
+        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var topFeedbackBtn = new Button { Content = "问题反馈", Padding = new Thickness(14, 7), VerticalAlignment = VerticalAlignment.Center };
+        topFeedbackBtn.Classes.Add("glass-chip");
+        topFeedbackBtn.Click += (_, _) => MacStatusItem.OpenFeedback();
+        headerGrid.Children.Add(tabBar);
+        SetColumn(topFeedbackBtn, 1);
+        headerGrid.Children.Add(topFeedbackBtn);
+
         var contentHost = new ContentControl();
         var tabs = new List<(string Title, Func<Control> Builder, Button Btn)>();
 
@@ -65,7 +73,7 @@ public sealed class SettingsView : Grid
         AddTab("数据与缓存", BuildDataTab);
         AddTab("关于与更新", BuildAboutTab);
 
-        Children.Add(tabBar);
+        Children.Add(headerGrid);
         SetRow(contentHost, 1);
         Children.Add(contentHost);
         SelectTab(0);
@@ -120,7 +128,7 @@ public sealed class SettingsView : Grid
     private Control BuildGeneralTab()
     {
         var s = SettingsStore.Instance;
-        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
 
         // Theme
         var themeCombo = new ComboBox { ItemsSource = new[] { "跟随系统", "亮色", "暗色" }, SelectedIndex = (int)s.ThemeMode, MinWidth = 150 };
@@ -222,19 +230,12 @@ public sealed class SettingsView : Grid
         var reduceMotion = new ToggleSwitch { IsChecked = s.MacReduceMotion, OnContent = "开", OffContent = "关" };
         reduceMotion.IsCheckedChanged += (_, _) => { s.MacReduceMotion = reduceMotion.IsChecked == true; s.Save(); MacTheme.Apply(); };
 
-        // Custom UI Font
-        var systemFontNames = FontManager.Current.SystemFonts
-            .Select(f => f.Name)
-            .Where(n => !string.IsNullOrWhiteSpace(n))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
+        // Custom UI Font (lazy-load system fonts when dropdown opens to keep Settings page instant)
         const string defaultFontLabel = "跟随系统默认";
-        var fontOptions = new List<string> { defaultFontLabel };
-        fontOptions.AddRange(systemFontNames);
         var currentFont = s.UiFontFamily?.Trim() ?? "";
+        var fontOptions = new List<string> { defaultFontLabel };
         if (!string.IsNullOrEmpty(currentFont) && !fontOptions.Contains(currentFont, StringComparer.OrdinalIgnoreCase))
-            fontOptions.Insert(1, currentFont);
+            fontOptions.Add(currentFont);
         int selectedFontIdx = string.IsNullOrEmpty(currentFont)
             ? 0
             : Math.Max(0, fontOptions.FindIndex(f => f.Equals(currentFont, StringComparison.OrdinalIgnoreCase)));
@@ -242,6 +243,35 @@ public sealed class SettingsView : Grid
         var fontCombo = new ComboBox { ItemsSource = fontOptions, SelectedIndex = selectedFontIdx, MinWidth = 190, MaxWidth = 240 };
         var fontBox = new TextBox { Text = currentFont, Watermark = "输入字体名或留空恢复默认", Width = 175 };
         bool syncingFontUi = false;
+        bool systemFontsLoaded = false;
+
+        fontCombo.DropDownOpened += (_, _) =>
+        {
+            if (systemFontsLoaded) return;
+            systemFontsLoaded = true;
+            var systemFontNames = FontManager.Current.SystemFonts
+                .Select(f => f.Name)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+            var merged = new List<string> { defaultFontLabel };
+            merged.AddRange(systemFontNames);
+            var cur = s.UiFontFamily?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(cur) && !merged.Contains(cur, StringComparer.OrdinalIgnoreCase))
+                merged.Insert(1, cur);
+            syncingFontUi = true;
+            try
+            {
+                fontOptions = merged;
+                fontCombo.ItemsSource = fontOptions;
+                int idx = string.IsNullOrEmpty(cur)
+                    ? 0
+                    : Math.Max(0, fontOptions.FindIndex(f => f.Equals(cur, StringComparison.OrdinalIgnoreCase)));
+                fontCombo.SelectedIndex = idx;
+            }
+            finally { syncingFontUi = false; }
+        };
 
         void ApplyFontChoice(string fontName, bool notify)
         {
@@ -329,6 +359,9 @@ public sealed class SettingsView : Grid
         }
         SyncLhButtons();
 
+        var hoverPreview = new ToggleSwitch { IsChecked = s.EnableHoverPreview, OnContent = "开", OffContent = "关" };
+        hoverPreview.IsCheckedChanged += (_, _) => s.SetHoverPreview(hoverPreview.IsChecked == true);
+
         root.Children.Add(SectionCard("外观与布局",
             SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
@@ -336,22 +369,23 @@ public sealed class SettingsView : Grid
             SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
             lhPreviewCard,
             SettingRow("自定义字体", "选择系统已安装字体或手动输入字体名称，实时生效", fontRow),
+            SettingRow("封面悬停预览", "鼠标停留在视频封面上时自动预览，左右移动可浏览不同画面", hoverPreview),
             SettingRow("减少动画", "关闭应用页面与卡片过渡动画，保留系统窗口动画", reduceMotion),
             Label("主题强调色（支持预设、跟随系统或自定义 HEX）", 13.5, true),
             accentRow));
 
         // Tray
-        var closeToTray = new ToggleSwitch { IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };
+        var closeToTray = new ToggleSwitch { IsEnabled = _minimizeToTray is not null, IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };
         closeToTray.IsCheckedChanged += (_, _) => { s.CloseToTray = closeToTray.IsChecked == true; s.Save(); };
         var trayRows = new List<Control>
         {
-            SettingRow("关闭主窗口时常驻菜单栏", "点击左上角红叉隐藏窗口而非退出，保障播放器选集与弹幕连接", closeToTray)
+            SettingRow("关闭主窗口时常驻菜单栏", _minimizeToTray is null ? "菜单栏不可用，关闭主窗口将退出应用" : "开启后点击红叉仅隐藏主窗口，关闭后点击红叉退出应用", closeToTray)
         };
         if (_minimizeToTray is not null)
         {
             var minBtn = new Button { Content = "立即收进菜单栏" };
             minBtn.Click += (_, _) => _minimizeToTray();
-            trayRows.Add(SettingRow("快速隐藏窗口", "收起到顶部 macOS 菜单栏图标", minBtn));
+            trayRows.Add(SettingRow("快速隐藏窗口", "仅隐藏本次，可从菜单栏或程序坞重新打开", minBtn));
         }
         root.Children.Add(SectionCard("系统与托盘", trayRows.ToArray()));
         return root;
@@ -360,7 +394,7 @@ public sealed class SettingsView : Grid
     private Control BuildPlaybackTab()
     {
         var s = SettingsStore.Instance;
-        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
 
         var qualityCombo = new ComboBox
         {
@@ -405,6 +439,20 @@ public sealed class SettingsView : Grid
         var cloudHistory = new ToggleSwitch { IsChecked = s.MacReportCloudHistory, OnContent = "开", OffContent = "关" };
         cloudHistory.IsCheckedChanged += (_, _) => { s.MacReportCloudHistory = cloudHistory.IsChecked == true; s.Save(); };
 
+        var chromeThemeCombo = new ComboBox
+        {
+            ItemsSource = new[] { "跟随主题", "始终深色", "始终浅色" },
+            SelectedIndex = (int)s.PlayerChromeTheme,
+            MinWidth = 140
+        };
+        chromeThemeCombo.SelectionChanged += (_, _) =>
+        {
+            if (chromeThemeCombo.SelectedIndex < 0) return;
+            s.PlayerChromeTheme = (PlayerChromeThemeMode)Math.Clamp(chromeThemeCombo.SelectedIndex, 0, 2);
+            s.Save();
+            s.NotifyPlayerChromeChanged();
+        };
+
         var autoOpenComments = new ToggleSwitch { IsChecked = s.AutoOpenCommentsOnPlay, OnContent = "开", OffContent = "关" };
         autoOpenComments.IsCheckedChanged += (_, _) => { s.AutoOpenCommentsOnPlay = autoOpenComments.IsChecked == true; s.Save(); };
 
@@ -412,9 +460,55 @@ public sealed class SettingsView : Grid
             SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
             SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
             SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
+            SettingRow("播放器控制栏配色", "控制栏、弹层与边带底色（浅色使用护眼暖白 #F2F0EB，新开播放器生效）", chromeThemeCombo),
             SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
             SettingRow("打开视频时默认展开评论区", "开启后，每次进入视频播放器时自动打开右侧评论区", autoOpenComments),
             SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
+
+        // SponsorBlock (community BiliFlashDrop server)
+        var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };
+        var sbSelected = SponsorBlockService.SplitCsv(s.SponsorBlockCategories);
+        var sbCatWrap = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = s.SponsorBlockEnabled, Margin = new Thickness(0, 4, 0, 0) };
+        foreach (var cat in SponsorCategories.All)
+        {
+            var cb = new CheckBox
+            {
+                Content = cat.Label,
+                IsChecked = sbSelected.Contains(cat.Key),
+                Margin = new Thickness(0, 0, 18, 6),
+                FontSize = 12.5
+            };
+            var catKey = cat.Key;
+            cb.IsCheckedChanged += (_, _) =>
+            {
+                if (cb.IsChecked == true) sbSelected.Add(catKey);
+                else sbSelected.Remove(catKey);
+                s.SponsorBlockCategories = string.Join(",", SponsorCategories.All.Where(c => sbSelected.Contains(c.Key)).Select(c => c.Key));
+                s.Save();
+                s.NotifySponsorBlockChanged();
+            };
+            sbCatWrap.Children.Add(cb);
+        }
+        sbEnabled.IsCheckedChanged += (_, _) =>
+        {
+            s.SponsorBlockEnabled = sbEnabled.IsChecked == true;
+            sbCatWrap.IsEnabled = s.SponsorBlockEnabled;
+            s.Save();
+            s.NotifySponsorBlockChanged();
+        };
+        var sbCatBlock = new StackPanel
+        {
+            Spacing = 4,
+            Children =
+            {
+                Label("跳过类别", 13.5, true),
+                Label("勾选需要自动跳过并在进度条高亮的片段类型", 12),
+                sbCatWrap
+            }
+        };
+        root.Children.Add(SectionCard("SponsorBlock 跳过赞助片段",
+            SettingRow("自动跳过社区标注片段", "开启后向第三方社区节点查询当前视频 BV/CID 的标注区间，不含账号 Cookie；可随时点击提示条撤回", sbEnabled),
+            sbCatBlock));
 
         // CDN & Speed Test
         var manualCombo = new ComboBox
@@ -544,7 +638,7 @@ public sealed class SettingsView : Grid
     private Control BuildDataTab()
     {
         var s = SettingsStore.Instance;
-        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
 
         var pathBox = new TextBox { Text = AppPaths.DownloadDir, IsReadOnly = true };
         var pickDir = new Button { Content = "选择目录" };
@@ -622,7 +716,7 @@ public sealed class SettingsView : Grid
     private Control BuildAboutTab()
     {
         var s = SettingsStore.Instance;
-        var root = new StackPanel { Spacing = 14, MinWidth = 720, MaxWidth = 860, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 12, 24) };
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
 
         var autoUpd = new ToggleSwitch { IsChecked = s.AutoCheckUpdate, OnContent = "开", OffContent = "关" };
         autoUpd.IsCheckedChanged += (_, _) => { s.AutoCheckUpdate = autoUpd.IsChecked == true; s.Save(); };
@@ -675,6 +769,10 @@ public sealed class SettingsView : Grid
             authorBtn.Click += (_, _) => _openAuthorSpace(697238372);
             linkBtns.Children.Add(authorBtn);
         }
+        var feedbackBtn = new Button { Content = "问题反馈 (提交 Issue)" };
+        feedbackBtn.Classes.Add("accent-btn");
+        feedbackBtn.Click += (_, _) => MacStatusItem.OpenFeedback();
+        linkBtns.Children.Add(feedbackBtn);
         var upstreamBtn = new Button { Content = "上游仓库 ABING1111/BiliDesk" };
         upstreamBtn.Click += (_, _) => Process.Start(new ProcessStartInfo("https://github.com/ABING1111/BiliDesk") { UseShellExecute = true });
         linkBtns.Children.Add(upstreamBtn);

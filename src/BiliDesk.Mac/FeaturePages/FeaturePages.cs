@@ -572,8 +572,122 @@ public sealed partial class FeaturePages
             var r = await api.GetSpaceVideosAsync(mid, pn);
             return (r.ok, r.err, r.items, (r.items?.Count ?? 0) >= 20);
         });
-        Grid.SetRow(videosWall, 1);
-        root.Children.Add(videosWall);
+
+        // Space tabs: 视频投稿 / 专栏
+        var tabRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var vidTabBtn = new Button { Content = "投稿视频", Padding = new Thickness(14, 6), FontSize = 13 };
+        var artTabBtn = new Button { Content = "专栏", Padding = new Thickness(14, 6), FontSize = 13 };
+        vidTabBtn.Classes.Add("accent-btn");
+        artTabBtn.Classes.Add("glass-chip");
+        tabRow.Children.Add(vidTabBtn);
+        tabRow.Children.Add(artTabBtn);
+
+        var articlesList = new StackPanel { Spacing = 10, Margin = new Thickness(0, 4, 0, 20) };
+        var articlesStatus = Text("", 13);
+        var loadMoreArtBtn = new Button { Content = "加载更多专栏", HorizontalAlignment = HorizontalAlignment.Center, IsVisible = false };
+        var articlesWrap = new StackPanel { Spacing = 10, Children = { articlesStatus, articlesList, loadMoreArtBtn } };
+        var articlesScroll = new ScrollViewer { Content = articlesWrap, IsVisible = false };
+
+        int artPage = 0;
+        bool artLoading = false;
+        async Task LoadSpaceArticlesPageAsync(bool reset)
+        {
+            if (artLoading) return;
+            artLoading = true;
+            if (reset) { artPage = 0; articlesList.Children.Clear(); loadMoreArtBtn.IsVisible = false; }
+            articlesStatus.Text = "正在加载专栏…";
+            articlesStatus.IsVisible = true;
+            try
+            {
+                int nextPn = artPage + 1;
+                var r = await api.GetSpaceArticlesAsync(mid, nextPn, 20);
+                if (!scope.Active) return;
+                if (!r.ok || r.items is null)
+                {
+                    articlesStatus.Text = r.err ?? "加载专栏失败";
+                    return;
+                }
+                artPage = nextPn;
+                if (reset && r.items.Count == 0)
+                {
+                    articlesStatus.Text = "该 UP 主暂未发布专栏";
+                    return;
+                }
+                articlesStatus.IsVisible = false;
+                foreach (var art in r.items)
+                {
+                    var artId = art.ArticleId;
+                    var rowGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 14 };
+                    var textCol = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                    var t = Text(art.Title, 14.5, true);
+                    t.TextWrapping = TextWrapping.Wrap;
+                    textCol.Children.Add(t);
+                    if (!string.IsNullOrWhiteSpace(art.Summary))
+                    {
+                        var sum = Text(art.Summary, 12.5);
+                        sum.MaxLines = 2; sum.TextTrimming = TextTrimming.CharacterEllipsis;
+                        textCol.Children.Add(sum);
+                    }
+                    var meta = string.Join(" · ", new[] { art.ViewsText, art.PubText }.Where(x => !string.IsNullOrWhiteSpace(x)));
+                    if (!string.IsNullOrWhiteSpace(meta)) textCol.Children.Add(Text(meta, 11.5));
+                    rowGrid.Children.Add(textCol);
+
+                    if (!string.IsNullOrWhiteSpace(art.Cover))
+                    {
+                        var covImg = new Image { Width = 144, Height = 90, Stretch = Stretch.UniformToFill };
+                        var covBox = new Border { Width = 144, Height = 90, CornerRadius = new CornerRadius(8), ClipToBounds = true, Child = covImg };
+                        covBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                        _ = LoadCoverAsync(art.Cover, covImg, scope, 320);
+                        Grid.SetColumn(covBox, 1);
+                        rowGrid.Children.Add(covBox);
+                    }
+                    var cardBtn = new Button
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                        Padding = new Thickness(14, 12),
+                        Content = rowGrid
+                    };
+                    cardBtn.Click += (_, _) => ArticleWindow.Show(
+                        MainOwner, api, artId,
+                        onOpenSpace: m => _ = ShowSpaceDialog(m),
+                        onOpenVideo: bvid => play(new VideoItem { Bvid = bvid }),
+                        onOpenUrl: OpenUrl,
+                        onToast: report);
+                    articlesList.Children.Add(cardBtn);
+                }
+                loadMoreArtBtn.IsVisible = r.items.Count >= 20 && articlesList.Children.Count < r.total;
+            }
+            finally { artLoading = false; }
+        }
+        loadMoreArtBtn.Click += async (_, _) => await LoadSpaceArticlesPageAsync(reset: false);
+
+        vidTabBtn.Click += (_, _) =>
+        {
+            vidTabBtn.Classes.Set("accent-btn", true); vidTabBtn.Classes.Set("glass-chip", false);
+            artTabBtn.Classes.Set("accent-btn", false); artTabBtn.Classes.Set("glass-chip", true);
+            videosWall.IsVisible = true;
+            articlesScroll.IsVisible = false;
+        };
+        artTabBtn.Click += async (_, _) =>
+        {
+            artTabBtn.Classes.Set("accent-btn", true); artTabBtn.Classes.Set("glass-chip", false);
+            vidTabBtn.Classes.Set("accent-btn", false); vidTabBtn.Classes.Set("glass-chip", true);
+            videosWall.IsVisible = false;
+            articlesScroll.IsVisible = true;
+            if (artPage == 0) await LoadSpaceArticlesPageAsync(reset: true);
+        };
+
+        var bodyGrid = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), RowSpacing = 10 };
+        bodyGrid.Children.Add(tabRow);
+        var contentHost = new Grid();
+        contentHost.Children.Add(videosWall);
+        contentHost.Children.Add(articlesScroll);
+        Grid.SetRow(contentHost, 1);
+        bodyGrid.Children.Add(contentHost);
+
+        Grid.SetRow(bodyGrid, 1);
+        root.Children.Add(bodyGrid);
 
         _ = Task.Run(async () =>
         {

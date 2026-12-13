@@ -113,6 +113,8 @@ struct VideoDetailPayload: Decodable {
     var owner: String
     var ownerMid: Int64
     var ownerFace: String?
+    var ownerFollower: Int64?
+    var ownerLikes: Int64?
     var viewCount: Int64
     var likeCount: Int64
     var coinCount: Int64
@@ -402,7 +404,7 @@ final class RelatedRowButton: NSView {
         duration.translatesAutoresizingMaskIntoConstraints = false
 
         let title = NSTextField(wrappingLabelWithString: item.title)
-        title.font = .systemFont(ofSize: 12.5, weight: .medium)
+        title.font = .systemFont(ofSize: 13, weight: .medium)
         title.textColor = NSColor.white.withAlphaComponent(0.94)
         title.maximumNumberOfLines = 2
         title.lineBreakMode = .byTruncatingTail
@@ -417,16 +419,17 @@ final class RelatedRowButton: NSView {
 
         addSubview(coverView); addSubview(duration); addSubview(title); addSubview(meta)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 76),
+            heightAnchor.constraint(equalToConstant: 86),
             coverView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             coverView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            coverView.widthAnchor.constraint(equalToConstant: 112),
-            coverView.heightAnchor.constraint(equalToConstant: 63),
+            coverView.widthAnchor.constraint(equalToConstant: 128),
+            coverView.heightAnchor.constraint(equalToConstant: 72),
             duration.trailingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: -3),
             duration.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -3),
-            title.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 9),
+            title.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 10),
             title.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             title.topAnchor.constraint(equalTo: coverView.topAnchor, constant: 1),
+            title.heightAnchor.constraint(lessThanOrEqualToConstant: 38),
             meta.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             meta.trailingAnchor.constraint(equalTo: title.trailingAnchor),
             meta.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -1)
@@ -545,7 +548,10 @@ final class DetailPanelView: NSView {
     func render(_ payload: VideoDetailPayload) {
         detail = payload
         descExpanded = false
+        relatedExpanded = false
         rebuild()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     private func rebuild() {
@@ -597,16 +603,32 @@ final class DetailPanelView: NSView {
         followBtn.layer?.backgroundColor = d.followed ? NSColor.white.withAlphaComponent(0.14).cgColor : pink.cgColor
         followBtn.translatesAutoresizingMaskIntoConstraints = false
 
-        upRow.addSubview(avatar); upRow.addSubview(upName); upRow.addSubview(followBtn)
+        var upStatsParts: [String] = []
+        if let f = d.ownerFollower, f > 0 { upStatsParts.append("\(formatCompactCount(f)) 粉丝") }
+        if let l = d.ownerLikes, l > 0 { upStatsParts.append("\(formatCompactCount(l)) 获赞") }
+        let upSub = NSTextField(labelWithString: upStatsParts.joined(separator: " · "))
+        upSub.font = .systemFont(ofSize: 10.5)
+        upSub.textColor = .secondaryLabelColor
+        upSub.lineBreakMode = .byTruncatingTail
+        upSub.isHidden = upStatsParts.isEmpty
+        upSub.translatesAutoresizingMaskIntoConstraints = false
+
+        let upTextStack = NSStackView(views: upStatsParts.isEmpty ? [upName] : [upName, upSub])
+        upTextStack.orientation = .vertical
+        upTextStack.alignment = .leading
+        upTextStack.spacing = 1.5
+        upTextStack.translatesAutoresizingMaskIntoConstraints = false
+
+        upRow.addSubview(avatar); upRow.addSubview(upTextStack); upRow.addSubview(followBtn)
         NSLayoutConstraint.activate([
-            upRow.heightAnchor.constraint(equalToConstant: 38),
+            upRow.heightAnchor.constraint(equalToConstant: 42),
             avatar.leadingAnchor.constraint(equalTo: upRow.leadingAnchor),
             avatar.centerYAnchor.constraint(equalTo: upRow.centerYAnchor),
             avatar.widthAnchor.constraint(equalToConstant: 36),
             avatar.heightAnchor.constraint(equalToConstant: 36),
-            upName.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 10),
-            upName.trailingAnchor.constraint(lessThanOrEqualTo: followBtn.leadingAnchor, constant: -8),
-            upName.centerYAnchor.constraint(equalTo: upRow.centerYAnchor),
+            upTextStack.leadingAnchor.constraint(equalTo: avatar.trailingAnchor, constant: 10),
+            upTextStack.trailingAnchor.constraint(lessThanOrEqualTo: followBtn.leadingAnchor, constant: -8),
+            upTextStack.centerYAnchor.constraint(equalTo: upRow.centerYAnchor),
             followBtn.trailingAnchor.constraint(equalTo: upRow.trailingAnchor),
             followBtn.centerYAnchor.constraint(equalTo: upRow.centerYAnchor),
             followBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
@@ -740,14 +762,14 @@ final class DetailPanelView: NSView {
             descCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
-        // 5. 相关推荐（最多 40 条，默认展开前 12 条 + 一键展开剩余）
+        // 5. 相关推荐（最多 40 条，默认展开前 5 条 + 一键展开剩余）
         if !d.related.isEmpty {
             let relHeader = NSTextField(labelWithString: "相关推荐（\(d.related.count)）")
             relHeader.font = .systemFont(ofSize: 13.5, weight: .semibold)
             relHeader.textColor = NSColor.white.withAlphaComponent(0.9)
             stack.addArrangedSubview(relHeader)
 
-            let initialCount = relatedExpanded ? d.related.count : min(12, d.related.count)
+            let initialCount = relatedExpanded ? d.related.count : min(5, d.related.count)
             for item in d.related.prefix(initialCount) {
                 let row = RelatedRowButton(item: item, loader: loadImage) { [weak self] in
                     self?.onPlayBvid(item.bvid)
@@ -755,7 +777,7 @@ final class DetailPanelView: NSView {
                 stack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
-            if !relatedExpanded && d.related.count > 12 {
+            if !relatedExpanded && d.related.count > 5 {
                 let moreRel = NSButton(title: "展开全部 \(d.related.count) 条相关推荐 ▾", target: self, action: #selector(expandRelated))
                 moreRel.isBordered = false
                 moreRel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -2096,7 +2118,14 @@ private final class ImagePreviewPanel: NSPanel {
         zoomLabel.alignment = .center
         zoomLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
 
-        let barStack = NSStackView(views: [zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, actualBtn])
+        let copyBtn = NSButton(title: "复制图片", target: self, action: #selector(copyImageToClipboard))
+        configureCenteredPillButton(copyBtn, font: .systemFont(ofSize: 11.5, weight: .medium), textColor: .white, horizontalPadding: 10)
+        copyBtn.layer?.cornerRadius = 7
+        copyBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        copyBtn.translatesAutoresizingMaskIntoConstraints = false
+        copyBtn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
+        let barStack = NSStackView(views: [zoomOutBtn, zoomLabel, zoomInBtn, fitBtn, actualBtn, copyBtn])
         barStack.orientation = .horizontal
         barStack.alignment = .centerY
         barStack.spacing = 8
@@ -2195,6 +2224,16 @@ private final class ImagePreviewPanel: NSPanel {
     @objc private func zoomIn() { applyZoom(currentZoom * 1.3) }
     @objc private func zoomOut() { applyZoom(currentZoom / 1.3) }
     @objc private func zoomToActual() { applyZoom(1.0) }
+    @objc private func copyImageToClipboard() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([image])
+        zoomLabel.stringValue = "已复制"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self else { return }
+            self.zoomLabel.stringValue = "\(Int(round(self.currentZoom * 100)))%"
+        }
+    }
     @objc private func zoomToFit() {
         let base = logicalImageSize
         let clip = scrollView.contentView.bounds.size
