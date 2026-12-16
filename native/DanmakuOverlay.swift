@@ -16,6 +16,8 @@ struct DanmakuOptions: Decodable, Equatable {
     var fontScalePercent: Int
     var speedLevel: Int
     var colorful: Bool
+    var textEffect: String? = nil
+    var pillBackground: Bool? = nil
 }
 struct DanmakuPayload: Decodable {
     var cid: Int64
@@ -657,9 +659,8 @@ final class DanmakuOverlay: NSView {
             switch entry.mode { case 1,2,3: kind = 1; case 4,5,6: kind = entry.mode; default: kind = 1 }
             let rgb = options.colorful ? (entry.color & 0xFFFFFF) : 0xFFFFFF
             let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
-            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0, height: -1)
             let overlayText = entry.isSuperChat == true ? "[SC] \(entry.text)" : entry.text
-            let text = NSAttributedString(string: overlayText, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
+            let text = NSAttributedString(string: overlayText, attributes: [.font: font, .foregroundColor: color])
             let width = ceil(text.size().width), height = ceil(text.size().height)
             let duration = (kind == 4 || kind == 5) ? fixedDur : scrollDurationSeconds(for: width)
             let candidates = kind == 4 ? Array((rows - areaRows..<rows).reversed()) : Array(0..<areaRows)
@@ -736,7 +737,6 @@ final class DanmakuOverlay: NSView {
             switch entry.mode { case 1,2,3: kind = 1; case 4,5,6: kind = entry.mode; default: continue }
             let rgb = options.colorful ? (entry.color & 0xFFFFFF) : 0xFFFFFF
             let color = NSColor(srgbRed: CGFloat((rgb >> 16) & 255)/255, green: CGFloat((rgb >> 8) & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
-            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.95); shadow.shadowBlurRadius = 1.5; shadow.shadowOffset = NSSize(width: 0, height: -1)
             let isOwn = entry.isOwn == true
             let tsMatch = Self.parseFirstTimestamp(in: entry.text)
             let attr = NSMutableAttributedString()
@@ -744,11 +744,10 @@ final class DanmakuOverlay: NSView {
                 let badgeFont = NSFont.systemFont(ofSize: max(11, fontSize * 0.78), weight: .bold)
                 attr.append(NSAttributedString(string: "[我] ", attributes: [
                     .font: badgeFont,
-                    .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.0, alpha: 1.0),
-                    .shadow: shadow
+                    .foregroundColor: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.0, alpha: 1.0)
                 ]))
             }
-            let bodyAttr = NSMutableAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color, .shadow: shadow])
+            let bodyAttr = NSMutableAttributedString(string: entry.text, attributes: [.font: font, .foregroundColor: color])
             if let ts = tsMatch {
                 bodyAttr.addAttributes([
                     .foregroundColor: NSColor(calibratedRed: 0.40, green: 0.85, blue: 1.0, alpha: 1.0),
@@ -792,6 +791,8 @@ final class DanmakuOverlay: NSView {
         let caption = CALayer()
         caption.contents = contents
         caption.contentsScale = rasterScale
+        caption.shouldRasterize = true
+        caption.rasterizationScale = rasterScale
         caption.opacity = baseOpacity
         caption.bounds = CGRect(x: 0, y: 0, width: g.width + padding * 2, height: g.height + padding * 2)
         caption.anchorPoint = .zero
@@ -839,20 +840,39 @@ final class DanmakuOverlay: NSView {
         context.cgContext.clear(CGRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
         context.cgContext.scaleBy(x: rasterScale, y: rasterScale)
         context.cgContext.setShouldAntialias(true)
+        if options.pillBackground == true {
+            let box = CGRect(origin: .zero, size: size).insetBy(dx: 0, dy: 1)
+            NSColor.black.withAlphaComponent(0.48).setFill()
+            NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
+        }
         if g.isOwn {
             let box = CGRect(x: padding, y: padding, width: g.width, height: g.height)
             let path = CGPath(roundedRect: box.insetBy(dx: 0.75, dy: 0.75), cornerWidth: 6, cornerHeight: 6, transform: nil)
-            context.cgContext.setFillColor(NSColor.black.withAlphaComponent(0.38).cgColor)
-            context.cgContext.addPath(path)
-            context.cgContext.fillPath()
             context.cgContext.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.0, alpha: 0.92).cgColor)
             context.cgContext.setLineWidth(1.5)
             context.cgContext.addPath(path)
             context.cgContext.strokePath()
-            g.text.draw(at: NSPoint(x: padding + 5, y: padding + 2))
-        } else {
-            g.text.draw(at: NSPoint(x: padding, y: padding))
         }
+        // Draw behind the original attributed runs so badges, links and colors stay intact.
+        let origin = NSPoint(x: padding + (g.isOwn ? 5 : 0), y: padding + (g.isOwn ? 2 : 0))
+        let effect = options.textEffect ?? "heavy_ink"
+        if effect != "none" {
+            let ink = NSMutableAttributedString(attributedString: g.text)
+            let range = NSRange(location: 0, length: ink.length)
+            ink.addAttributes([.foregroundColor: NSColor.black, .underlineColor: NSColor.black], range: range)
+            if effect == "shadow" {
+                ink.draw(at: NSPoint(x: origin.x + 2, y: origin.y - 2))
+            } else {
+                let width: CGFloat = effect == "outline" ? 6 : 12
+                ink.addAttributes([.strokeColor: NSColor.black, .strokeWidth: -width], range: range)
+                ink.draw(at: origin)
+                // AppKit strokes glyphs but not the timestamp underline.
+                if g.timestampSeek != nil {
+                    ink.draw(at: NSPoint(x: origin.x, y: origin.y - 1))
+                }
+            }
+        }
+        g.text.draw(at: origin)
         NSGraphicsContext.restoreGraphicsState()
         guard let result = bitmap.cgImage else { return nil }
         let bytes = result.bytesPerRow * result.height

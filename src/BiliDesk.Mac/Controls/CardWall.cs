@@ -17,16 +17,16 @@ public sealed class CardWallPanel : Panel
     public int MaxAutoColumns { get; set; } = 7;
 
     private int _lastCols;
-    private double _lastWidth;
 
     public CardWallPanel()
     {
-        SettingsStore.Instance.LayoutChanged += OnLayoutChanged;
+        AttachedToVisualTree += (_, _) => SettingsStore.Instance.LayoutChanged += OnLayoutChanged;
         DetachedFromVisualTree += (_, _) => SettingsStore.Instance.LayoutChanged -= OnLayoutChanged;
     }
 
     private void OnLayoutChanged()
     {
+        _lastCols = 0;
         Avalonia.Threading.Dispatcher.UIThread.Post(InvalidateMeasure);
     }
 
@@ -38,20 +38,12 @@ public sealed class CardWallPanel : Panel
         int fixedCols = SettingsStore.Instance.CardColumns;
         if (fixedCols is >= 2 and <= 8)
         {
-            _lastCols = fixedCols;
-            _lastWidth = width;
-            return fixedCols;
+            return _lastCols = fixedCols;
         }
 
-        // Hysteresis dead-zone (20px) avoids scrollbar-induced column thrashing.
-        if (_lastCols > 0 && Math.Abs(width - _lastWidth) < 20)
-            return _lastCols;
-
-        int cols = (int)Math.Floor((width + ColumnGap) / (MinCardWidth + ColumnGap));
-        cols = Math.Clamp(cols, 1, MaxAutoColumns);
-        _lastCols = cols;
-        _lastWidth = width;
-        return cols;
+        // Grow at the natural breakpoint; shrink only after crossing back by 24px.
+        int Fit(double w) => Math.Clamp((int)((w + ColumnGap) / (MinCardWidth + ColumnGap)), 2, Math.Max(2, MaxAutoColumns));
+        return _lastCols = Math.Clamp(_lastCols, Fit(width), Fit(width + 24));
     }
 
     protected override Size MeasureOverride(Size availableSize)
@@ -61,7 +53,7 @@ public sealed class CardWallPanel : Panel
             : availableSize.Width;
 
         int cols = ComputeColumns(width);
-        double cellWidth = Math.Max(120, Math.Floor((width - ColumnGap * (cols - 1)) / cols));
+        double cellWidth = Math.Max(0, (width - ColumnGap * (cols - 1)) / cols);
 
         var visible = Children.Where(c => c.IsVisible).ToList();
         if (visible.Count == 0) return new Size(width, 0);
@@ -92,7 +84,7 @@ public sealed class CardWallPanel : Panel
     {
         double width = finalSize.Width;
         int cols = ComputeColumns(width);
-        double cellWidth = Math.Max(120, (width - ColumnGap * (cols - 1)) / cols);
+        double cellWidth = Math.Max(0, (width - ColumnGap * (cols - 1)) / cols);
 
         var visible = Children.Where(c => c.IsVisible).ToList();
         if (visible.Count == 0) return finalSize;

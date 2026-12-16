@@ -272,6 +272,12 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
                 }
             }
         }
+        if let regex = try? NSRegularExpression(pattern: #"(?i)(?:(?:https?:)?//|(?:[\w-]+\.)*bilibili\.com/|(?:b23\.tv|bili2233\.cn)/)[a-z0-9._~:/?#@!$&'()*+=%\-]+|(?<![a-z0-9])(?:BV[a-z0-9]{10}|(?:av|cv|ep|ss)\d+)(?:\?p=\d+)?(?![a-z0-9])"#) {
+            for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let value = ns.substring(with: match.range)
+                attr.addAttribute(.link, value: "bilidesk-inline:" + value, range: match.range)
+            }
+        }
         textStorage?.setAttributedString(attr)
         invalidateIntrinsicContentSize()
     }
@@ -348,6 +354,11 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
     }
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+        let raw = (link as? URL)?.absoluteString ?? (link as? String ?? "")
+        if raw.hasPrefix("bilidesk-inline:") {
+            (NSApp.delegate as? PlayerApp)?.openInlineLink(String(raw.dropFirst("bilidesk-inline:".count)))
+            return true
+        }
         if let url = link as? URL, url.scheme == "bilidesk-seek", let host = url.host, let secs = Double(host) {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let label = comps?.queryItems?.first(where: { $0.name == "label" })?.value ?? "\(Int(secs))s"

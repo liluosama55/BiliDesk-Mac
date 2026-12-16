@@ -168,7 +168,16 @@ public sealed class VideoDetailsWindow : Window
     {
         try {
             var r = await api.GetVideoAsync(bvid); if (!alive) return; Ensure(r.ok,r.err); detail = r.data ?? throw new InvalidOperationException("视频不存在");
-            Title = detail.Title; info.Children.Clear(); info.Children.Add(Text(detail.Title,23)); info.Children.Add(Text($"UP：{detail.Owner} · {detail.ViewCount} 播放 · {detail.LikeCount} 赞 · {detail.CoinCount} 硬币 · {detail.FavoriteCount} 收藏")); info.Children.Add(Text(detail.Desc));
+            Title = detail.Title; info.Children.Clear(); info.Children.Add(Text(detail.Title,23)); info.Children.Add(Text($"UP：{detail.Owner} · {detail.ViewCount} 播放 · {detail.LikeCount} 赞 · {detail.CoinCount} 硬币 · {detail.FavoriteCount} 收藏")); info.Children.Add(DynamicCommentsWindow.BuildRichCommentBody(new CommentItem { Content = detail.Desc }, 14, this));
+            if (detail.Season is { SeasonId: > 0 } season)
+            {
+                info.Children.Add(FeaturePages.SubscriptionButton(api, season, bvid, message => status.Text = message));
+                info.Children.Add(Action("合集 · " + season.Title, async () =>
+                {
+                    var complete = await api.GetSeasonAsync(bvid);
+                    if (Owner is MainWindow main) { main.ShowCollection(complete.data ?? season, bvid); Close(); }
+                }));
+            }
             status.Text = SessionManager.Instance.HasLogin ? "写操作仅在点击对应按钮后提交" : "未登录：可以浏览简介和评论，互动请先扫码登录";
             if (SessionManager.Instance.HasLogin) {
                 var l = await api.HasLikedAsync(detail.Aid); if (l.ok) liked = l.value;

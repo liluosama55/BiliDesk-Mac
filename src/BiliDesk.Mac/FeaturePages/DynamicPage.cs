@@ -316,9 +316,17 @@ public sealed partial class FeaturePages
 
         Func<bool, Task>? loadFeedFn = null;
 
+        var updateRows = new List<Action>();
+        void RefreshSelection()
+        {
+            allDynBtn.Background = selectedUpMid is null ? MacTheme.BrushOf("SelectedBackground") : Brushes.Transparent;
+            foreach (var update in updateRows) update();
+        }
+
         void RenderUpList()
         {
             allDynBtn.Background = selectedUpMid is null ? MacTheme.BrushOf("SelectedBackground") : Brushes.Transparent;
+            updateRows.Clear();
             upListStack.Children.Clear();
             var q = upFilterText.Trim();
             foreach (var up in allUps)
@@ -393,6 +401,17 @@ public sealed partial class FeaturePages
                     BorderThickness = new Thickness(0),
                     Background = active ? MacTheme.BrushOf("SelectedBackground") : Brushes.Transparent
                 };
+                updateRows.Add(() =>
+                {
+                    bool current = selectedUpMid == u.Mid;
+                    btn.Background = current ? MacTheme.BrushOf("SelectedBackground") : Brushes.Transparent;
+                    nameTb.FontWeight = current ? FontWeight.Bold : FontWeight.Normal;
+                    if (current)
+                    {
+                        dot.IsVisible = false;
+                        if (avBox.Children.Count > 1) avBox.Children[1].IsVisible = false;
+                    }
+                });
                 var upMenu = new List<MenuItem>();
                 var openSp = new MenuItem { Header = "打开 UP 主空间" };
                 openSp.Click += async (_, _) => await ShowSpaceDialog(u.Mid);
@@ -424,7 +443,7 @@ public sealed partial class FeaturePages
                         DynamicSeenStore.Flush();
                     }
                     feedTitle.Text = selectedUpName;
-                    RenderUpList();
+                    RefreshSelection();
                     if (loadFeedFn is not null) await loadFeedFn(true);
                 };
                 upListStack.Children.Add(btn);
@@ -1193,7 +1212,12 @@ public sealed partial class FeaturePages
 
             if (visible.Count == 0)
             {
-                var empty = Text(feedBusy ? "正在加载动态…" : "暂无匹配的动态内容", 13.5);
+                if (feedBusy && loadedPosts.Count == 0)
+                {
+                    feedHost.Children.Add(new SkeletonHost(SkeletonKind.Feed) { IsActive = true });
+                    return;
+                }
+                var empty = Text("暂无匹配的动态内容", 13.5);
                 empty.HorizontalAlignment = HorizontalAlignment.Center;
                 empty.Margin = new Thickness(0, 40, 0, 0);
                 feedHost.Children.Add(empty);
@@ -1228,20 +1252,23 @@ public sealed partial class FeaturePages
             UpdateMoreButton();
         }
 
+        int feedVersion = 0;
         loadFeedFn = async reset =>
         {
-            if (feedBusy) return;
+            if (feedBusy && !reset) return;
+            int version = ++feedVersion;
             feedBusy = true;
             try
             {
                 if (reset)
                 {
                     nextOffset = null;
+                    feedScroll.Offset = default;
                     loadedPosts.Clear();
                     RenderFeed();
                 }
                 var r = await api.GetDynamicAllFeedAsync(nextOffset, selectedUpMid);
-                if (!scope.Active) return;
+                if (version != feedVersion || !scope.Active) return;
                 if (!r.ok) { report(r.err ?? "动态加载失败"); return; }
 
                 var seenIds = new HashSet<string>(loadedPosts.Select(p => p.Id), StringComparer.Ordinal);
@@ -1285,12 +1312,17 @@ public sealed partial class FeaturePages
             }
             catch (Exception ex)
             {
+                if (version != feedVersion || !scope.Active) return;
                 AppLogger.Error("Dynamic", ex);
                 report("动态加载失败：" + ex.Message);
             }
             finally
             {
-                feedBusy = false;
+                if (version == feedVersion)
+                {
+                    feedBusy = false;
+                    if (loadedPosts.Count == 0) RenderFeed();
+                }
             }
         };
 
@@ -1318,7 +1350,7 @@ public sealed partial class FeaturePages
             selectedUpMid = null;
             selectedUpName = "全部动态";
             feedTitle.Text = "全部动态";
-            RenderUpList();
+            RefreshSelection();
             await loadFeedFn(true);
         };
         upSearch.TextChanged += (_, _) => { upFilterText = upSearch.Text ?? ""; RenderUpList(); };
@@ -1377,6 +1409,13 @@ public sealed partial class FeaturePages
         Grid.SetColumn(rightHost, 1);
         rootGrid.Children.Add(rightHost);
 
+        rootGrid.AttachedToVisualTree += (_, _) =>
+        {
+            if (scope.Active) return;
+            scope.ResetCovers();
+            scope.Active = true;
+            if (loadedPosts.Count == 0 && !feedBusy) _ = LoadAllAsync();
+        };
         UpdateModeButtons();
         _ = LoadAllAsync();
         return rootGrid;

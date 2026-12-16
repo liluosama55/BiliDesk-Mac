@@ -247,6 +247,11 @@ public sealed class LiveDanmakuBridge : IDisposable
                 if (root.TryGetProperty("opacityPercent", out var op) && op.TryGetInt32(out var opv)) s.DanmakuOpacityPercent = Math.Clamp(opv, 20, 100);
                 if (root.TryGetProperty("fontScalePercent", out var fs) && fs.TryGetInt32(out var fsv)) s.DanmakuFontScalePercent = Math.Clamp(fsv, 50, 300);
                 if (root.TryGetProperty("speedLevel", out var sp) && sp.TryGetInt32(out var spv)) s.DanmakuSpeedLevel = Math.Clamp(spv, 0, 4);
+                if (root.TryGetProperty("textEffect", out var effect) && effect.ValueKind == JsonValueKind.String &&
+                    effect.GetString() is string keyEffect && keyEffect is "heavy_ink" or "outline" or "shadow" or "none")
+                    s.DanmakuTextEffect = keyEffect;
+                if (root.TryGetProperty("pillBackground", out var pill) && pill.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    s.DanmakuPillBackground = pill.GetBoolean();
                 if (root.TryGetProperty("colorful", out var cl) && cl.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuColorful = cl.GetBoolean();
                 s.SaveDebounced();
                 s.NotifyDanmakuChanged();
@@ -305,7 +310,7 @@ public sealed class LiveDanmakuBridge : IDisposable
             Math.Clamp(s.DanmakuOpacityPercent, 20, 100),
             Math.Clamp(s.DanmakuFontScalePercent, 50, 300),
             Math.Clamp(s.DanmakuSpeedLevel, 0, 4),
-            s.DanmakuColorful);
+            s.DanmakuColorful, s.DanmakuTextEffect, s.DanmakuPillBackground);
     }
 
     private void Enqueue(

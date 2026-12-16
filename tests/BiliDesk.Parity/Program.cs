@@ -11,6 +11,62 @@ Environment.SetEnvironmentVariable("BILIDESK_DATA_DIR",data); AppPaths.Init(); S
 int failures = 0;
 void Check(string name,bool ok) { Console.WriteLine($"{(ok ? "PASS" : "FAIL")} {name}"); if (!ok) failures++; }
 try {
+    var parsed = ApiClient.ParseDownloadOptions(JsonDocument.Parse("""
+        {"is_preview":1,"dash":{"video":[{"id":80,"codecs":"av01","baseUrl":"a"},{"id":80,"codecs":"hev1","baseUrl":"b"},{"id":80,"codecs":"avc1","baseUrl":"c"}],"audio":[{"id":30216,"baseUrl":"low"},{"id":30280,"baseUrl":"high"}]}}
+        """).RootElement);
+    Check("downloads-codecs-preview-192",parsed.IsPreview && parsed.Videos.Count == 3 && parsed.Audios[0].Id == 30280);
+    string srt = "1\r\n00:00:01,100 --> 00:00:02,000\r\n甲\r\n \t \r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n乙";
+    string stem = Path.Combine(data,"sample");
+    Directory.CreateDirectory(data);
+    foreach (var ext in new[]{".mp4",".m4a",".zh.srt","2.srt",".other.srt"}) File.WriteAllText(stem+ext,srt);
+    File.WriteAllText(stem+".xml","<i><d p='1,1,25,16777215,0,0,0,1'>测试</d></i>");
+    var local = OfflineFiles.Open(stem+".mp4","test");
+    Check("offline-srt-whitespace-split-xml",local.localSubtitles is [{ cues.Count:2 }] && local.localDanmaku?.items.Count == 1 && local.audioUrl != null);
+    OfflineFiles.DeleteSidecars(stem+".mp4");
+    Check("offline-exact-delete",File.Exists(stem+"2.srt") && File.Exists(stem+".other.srt") && !File.Exists(stem+".zh.srt"));
+    foreach (int code in new[] { 200,206,416,999,998 })
+    {
+        string id = Guid.NewGuid().ToString("N"), folder = Path.Combine(data,id), store = folder+".json";
+        Directory.CreateDirectory(folder);
+        var item = new DownloadEntry(id,"BV",1,"resume",80,data,"下载中",Format:"split");
+        File.WriteAllText(store,JsonSerializer.Serialize(new[]{item}));
+        string part = Path.Combine(folder,"video.mp4.part");
+        File.WriteAllText(part,code == 416 ? "abcdef" : "abc");
+        File.WriteAllText(part+".resume.part","6\n\"v1\"");
+        using var range = new ResumeHandler(code);
+        using var client = new HttpClient(range);
+        var queue = new DownloadManager(_ => Task.FromResult(new PlaybackDescriptor("t","https://fixture.invalid/v",null,"","")),client,store);
+        Check("queue-paused-"+code,queue.Snapshot().Single().State == "暂停");
+        queue.Retry(id);
+        using var timeout = new CancellationTokenSource(5000);
+        while (queue.IsRunning(id)) await Task.Delay(10,timeout.Token);
+        if (code < 900)
+            Check("range-"+code,range.Valid && File.ReadAllText(Path.Combine(folder,"video.mp4")) == "abcdef");
+        else
+        {
+            File.WriteAllText(Path.Combine(folder,"other.part"),"keep");
+            Check("bad-range-"+code,File.ReadAllText(part) == "abc");
+            queue.Abandon(id);
+            Check("abandon-"+code,!File.Exists(part) && File.Exists(Path.Combine(folder,"other.part")));
+        }
+    }
+    using (var http = new HttpClient(new DownloadFixtureHandler()))
+    {
+        string root = AppPaths.DownloadDir;
+        Directory.CreateDirectory(root);
+        string collision = Path.Combine(root,"分轨_BV.m4a");
+        File.WriteAllText(collision,"existing");
+        string store = Path.Combine(data,"split.json");
+        var queue = new DownloadManager(_ => Task.FromResult(new PlaybackDescriptor("t","https://fixture.invalid/v","https://fixture.invalid/a","","")),http,store);
+        string id = queue.Add("BV",7,"分轨",80,format:"split");
+        using var timeout = new CancellationTokenSource(5000);
+        while (queue.IsRunning(id)) await Task.Delay(10,timeout.Token);
+        var restored = new DownloadManager(_ => throw new Exception(),http,store);
+        var entry = restored.Snapshot().Single();
+        Check("split-unique-audio",File.ReadAllText(collision) == "existing" && File.Exists(entry.ExportAudioPath));
+        Check("split-reregister-audio",restored.Offline(entry with { ExportAudioPath = null }).audioUrl == new Uri(entry.ExportAudioPath!).AbsoluteUri);
+    }
+    if (args.Contains("--downloads-only")) return failures == 0 ? 0 : 1;
     var indexBytes = new byte[72];
     void U32(int at,uint value) => System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(indexBytes.AsSpan(at,4),value);
     U32(0,8); "ftyp"u8.CopyTo(indexBytes.AsSpan(4)); U32(8,8); "moov"u8.CopyTo(indexBytes.AsSpan(12)); U32(16,56); "sidx"u8.CopyTo(indexBytes.AsSpan(20)); U32(32,1000); indexBytes[47]=2; U32(48,10); U32(52,1000); U32(60,20); U32(64,2000);
@@ -32,8 +88,8 @@ try {
     Check("input-search-url",(await BiliInputRouter.ResolveAsync("https://search.bilibili.com/all?keyword=a+b")).Value == "a b");
     Check("input-query-no-url-fetch",(await BiliInputRouter.ResolveAsync("普通搜索关键词")).Kind == "search");
     using var live = JsonDocument.Parse("""{"playurl_info":{"playurl":{"stream":[{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","base_url":"/video.flv","url_info":[{"host":"https://example.invalid","extra":"expires=1"}]}]}]},{"protocol_name":"http_hls","format":[{"format_name":"ts","codec":[{"codec_name":"avc","base_url":"/video.m3u8","url_info":[{"host":"https://example.invalid","extra":"expires=1"}]}]}]}]}}}""");
-    var pick = typeof(ApiClient).GetMethod("PickLiveUrl",BindingFlags.Static | BindingFlags.NonPublic)!;
-    Check("avkit-live-prefers-hls-not-flv",pick.Invoke(null,new object[] { live.RootElement }) as string == "https://example.invalid/video.m3u8?expires=1");
+    var pick = typeof(ApiClient).GetMethod("PickLivePlayInfo",BindingFlags.Static | BindingFlags.NonPublic)!;
+    Check("avkit-live-prefers-hls-not-flv",(pick.Invoke(null,new object[] { live.RootElement }) as ApiClient.LivePlayInfo)?.Url == "https://example.invalid/video.m3u8?expires=1");
     using var flv = JsonDocument.Parse("""{"playurl_info":{"playurl":{"stream":[{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","base_url":"/video.flv","url_info":[{"host":"https://example.invalid","extra":"expires=1"}]}]}]}]}}}""");
     Check("avkit-live-rejects-flv-only",pick.Invoke(null,new object[] { flv.RootElement }) is null);
     var playback = new PlaybackSession(b => Task.FromResult(new VideoDetail { Bvid = b, Cid = 1, Title = "fixture" }), (b,c) => Task.FromResult(new PlaybackDescriptor("fixture","https://example.invalid/video.mp4",null,"","")), _ => Task.FromResult<SeasonInfo?>(null));
@@ -133,7 +189,7 @@ try {
             }
         }
     }
-} catch (Exception ex) { Check("unexpected-exception",false); Console.WriteLine(ex.Message); }
+} catch (Exception ex) { Check("unexpected-exception",false); Console.WriteLine(ex); }
 finally { Directory.Delete(data,true); }
 Console.WriteLine("Failures: " + failures);
 return failures == 0 ? 0 : 1;
@@ -147,5 +203,18 @@ sealed class DownloadFixtureHandler : HttpMessageHandler
     {
         HeadersValid &= request.Headers.Referrer?.Host == "www.bilibili.com" && request.Headers.UserAgent.ToString() == "Fixture-Agent";
         return Task.FromResult(new HttpResponseMessage(Fail ? System.Net.HttpStatusCode.Forbidden : System.Net.HttpStatusCode.OK) { Content = new ByteArrayContent(Bytes) });
+    }
+}
+
+sealed class ResumeHandler(int code) : HttpMessageHandler
+{
+    public bool Valid;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken)
+    {
+        Valid = request.Headers.IfRange?.ToString() == "\"v1\"" && request.Headers.Range?.Ranges.Single().From == (code == 416 ? 6 : 3);
+        var response = new HttpResponseMessage((System.Net.HttpStatusCode)(code > 900 ? 206 : code))
+            { Content = new StringContent(code == 200 ? "abcdef" : "def") };
+        if (code != 200) response.Content.Headers.ContentRange = code == 416 ? new(6) : new(code == 999 ? 2 : 3,5,code == 998 ? 7 : 6);
+        return Task.FromResult(response);
     }
 }

@@ -13,6 +13,9 @@ using BiliDesk.Models;
 
 namespace BiliDesk.Services;
 
+public record DownloadStream(int Id, string Label, string Url, long Bandwidth);
+public record DownloadOptions(List<DownloadStream> Videos, List<DownloadStream> Audios, bool IsPreview);
+
 /// <summary>
 /// 哔哩哔哩 API 客户端: 带浏览器 UA、Cookie、WBI 签名与风控降级逻辑
 /// </summary>
@@ -307,6 +310,7 @@ public class ApiClient : IDisposable
         {
             var (code, _, data) = await GetJsonAsync(
                 "https://api.bilibili.com/x/frontend/finger/spi", null);
+            if (sess != SessionManager.Instance.Current) return;
             if (code == 0 && data != null)
             {
                 // ★ 只补**缺的那一半**, 已有的绝不覆盖。
@@ -395,6 +399,9 @@ public class ApiClient : IDisposable
     {
         _buvid3 = null;
         _buvid4 = null;
+        _writeReady = false;
+        _wbiKeys = null;
+        _imgStrCache = _coverImgStrCache = null;
     }
 
     /// <summary>
@@ -876,6 +883,68 @@ public class ApiClient : IDisposable
         {
             return null;
         }
+    }
+
+    public async Task<Account?> GetNavProfileAsync(long mid, string cookieOverride)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.bilibili.com/x/web-interface/nav");
+        request.Headers.Add("Cookie", cookieOverride);
+        using var response = await _http.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        if (GetInt(doc.RootElement, "code") != 0 || !doc.RootElement.TryGetProperty("data", out var data)
+            || GetLong(data, "mid") != mid || data.GetProperty("isLogin").ValueKind != JsonValueKind.True) return null;
+        return new(mid, GetStr(data, "uname"), UrlUtil.Normalize(GetStr(data, "face")));
+    }
+
+    private long collectionVersion;
+    public long CollectionVersion => Interlocked.Read(ref collectionVersion);
+
+    public async Task<bool?> GetCollectionSubscribedAsync(string bvid)
+    {
+        if (!SessionManager.Instance.HasLogin) return null;
+        var (code, _, data) = await GetJsonAsync("https://api.bilibili.com/x/web-interface/archive/relation",
+            new() { ["bvid"] = bvid });
+        if (code != 0 || data is not { } obj || !obj.TryGetProperty("season_fav", out var fav)) return null;
+        return fav.ToString().ToLowerInvariant() switch { "1" or "true" => true, "0" or "false" => false, _ => null };
+    }
+
+    public async Task<(bool ok, string? err)> SetCollectionSubscribedAsync(long seasonId, bool subscribe)
+    {
+        if (seasonId <= 0 || !SessionManager.Instance.HasLogin) return (false, "请登录并选择合集");
+        var result = await PostFormAsync("https://api.bilibili.com/x/v3/fav/season/" + (subscribe ? "fav" : "unfav"),
+            new() { ["season_id"] = seasonId.ToString() });
+        if (result.ok) Interlocked.Increment(ref collectionVersion);
+        return result;
+    }
+
+    public async Task<List<SeasonInfo>> GetSubscriptionsAsync(long mid, int page)
+    {
+        var (code, msg, data) = await GetJsonAsync("https://api.bilibili.com/x/v3/fav/folder/collected/list",
+            new() { ["up_mid"] = mid.ToString(), ["pn"] = page.ToString(), ["ps"] = "20", ["platform"] = "web" });
+        if (code != 0 || data is null) throw new InvalidOperationException(msg ?? "读取订阅失败");
+        var list = new List<SeasonInfo>();
+        if (data.Value.TryGetProperty("list", out var items) && items.ValueKind == JsonValueKind.Array)
+            foreach (var item in items.EnumerateArray())
+                if (GetInt(item,"type") == 21)
+                    list.Add(new() { SeasonId = GetLong(item,"id"), Title = GetStr(item,"title"),
+                        Mid = item.TryGetProperty("upper", out var up) ? GetLong(up,"mid") : GetLong(item,"mid") });
+        return list;
+    }
+
+    public async Task<string> FirstCollectionVideoAsync(SeasonInfo season)
+    {
+        var (_, msg, data) = await GetJsonAsync("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list",
+            new() { ["mid"] = season.Mid.ToString(), ["season_id"] = season.SeasonId.ToString(), ["page_num"] = "1", ["page_size"] = "1" });
+        if (data is { } obj && obj.TryGetProperty("archives", out var arr) && arr.GetArrayLength() > 0)
+            return GetStr(arr[0], "bvid");
+        throw new InvalidOperationException(msg ?? "合集为空");
+    }
+
+    public async Task<string> ResolveAvAsync(string aid)
+    {
+        var (_, _, data) = await GetJsonAsync("https://api.bilibili.com/x/web-interface/view", new() { ["aid"] = aid });
+        return data is { } obj ? GetStr(obj, "bvid") : "";
     }
 
     /// <summary>
@@ -2044,7 +2113,7 @@ public class ApiClient : IDisposable
     /// </summary>
     public async Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
         List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux)>
-        GetPlayUrlAsync(string bvid, long cid, int qn = 80, bool forDownload = false)
+        GetPlayUrlAsync(string bvid, long cid, int qn = 80, bool forDownload = false, Action<JsonElement>? inspectDownload = null)
     {
         var qualities = new List<(int qn, string label)>();
         try
@@ -2126,6 +2195,7 @@ public class ApiClient : IDisposable
                     data = pgcData;
                 }
             }
+            if (forDownload && code == 0 && data.HasValue) inspectDownload?.Invoke(data.Value);
             if (forDownload && data is { } downloadData && IsPreview(downloadData))
                 return (false, "当前仅有试看片段，没有可下载的完整视频。", null, new(), 0, qualities, 0, null, null);
             if (code == 0 && data != null &&
@@ -2292,6 +2362,53 @@ public class ApiClient : IDisposable
             return (false, "获取播放地址失败: " + ex.Message,
                 null, new List<string>(), 0, qualities, 0, null, null);
         }
+    }
+
+    public async Task<DownloadOptions> GetDownloadOptionsAsync(string bvid, long cid, int qn = QualityPreference.HighestQn)
+    {
+        DownloadOptions options = new([], [], false);
+        var r = await GetPlayUrlAsync(bvid, cid, QualityPreference.RequestQn(qn), true, data => options = ParseDownloadOptions(data));
+        if (options.Videos.Count == 0 && !options.IsPreview && r.ok && r.url != null && r.audioUrl == null)
+            return new([new(r.actualQn, "内封音频", r.url, 0)], [], false);
+        return options;
+    }
+
+    public static DownloadOptions ParseDownloadOptions(JsonElement data)
+    {
+        DownloadOptions result = new([], [], IsPreview(data));
+        if (!data.TryGetProperty("dash", out var dash) || dash.ValueKind != JsonValueKind.Object) return result;
+        void Add(JsonElement track, bool video)
+        {
+            if (track.ValueKind != JsonValueKind.Object) return;
+            int id = GetInt(track,"id");
+            var url = GetStr(track,"baseUrl");
+            if (url.Length == 0) url = GetStr(track,"base_url");
+            foreach (var key in new[] { "backupUrl", "backup_url" })
+                if (url.Length == 0 && track.TryGetProperty(key, out var urls) && urls.ValueKind == JsonValueKind.Array)
+                    url = urls.EnumerateArray().Select(x => x.GetString()).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
+            if (id <= 0 || url.Length == 0) return;
+            long bw = GetLong(track,"bandwidth");
+            var codec = GetStr(track,"codecs").ToLowerInvariant();
+            var label = video ? codec switch {
+                var c when c.StartsWith("av01") => "AV1",
+                var c when c.StartsWith("hev") || c.StartsWith("hvc") => "HEVC",
+                var c when c.StartsWith("avc") => "AVC",
+                _ => GetInt(track,"codecid") switch { 13 => "AV1", 12 => "HEVC", 7 => "AVC", _ => "" }
+            } : id switch { 30280 => "192K", 30232 => "132K", 30216 => "64K", 30251 => "Hi-Res", 30250 => "杜比", _ => $"{bw / 1000}K ({id})" };
+            if (label.Length > 0) (video ? result.Videos : result.Audios).Add(new(id,label,url,bw));
+        }
+        void Read(JsonElement node,string name,bool video = false)
+        {
+            if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty(name,out var list)) return;
+            if (list.ValueKind == JsonValueKind.Array) foreach (var item in list.EnumerateArray()) Add(item,video);
+            else Add(list,video);
+        }
+        Read(dash,"video",true);
+        Read(dash,"audio");
+        foreach (var key in new[] { "dolby", "flac" })
+            if (dash.TryGetProperty(key,out var extra)) Read(extra,"audio");
+        return new(result.Videos.OrderByDescending(x => x.Id).ThenByDescending(x => x.Label == "AVC").DistinctBy(x => (x.Id,x.Label)).ToList(),
+            result.Audios.OrderByDescending(x => x.Id == 30280).ThenByDescending(x => x.Bandwidth).DistinctBy(x => x.Id).ToList(),result.IsPreview);
     }
 
     private static bool HasDashAddress(JsonElement track) => GetStr(track, "baseUrl").Length > 0 ||
@@ -3410,7 +3527,8 @@ public class ApiClient : IDisposable
     private async Task<(int code, string? msg)> PostFormCodeAsync(
         string url, Dictionary<string, string> ps, string? referer = null)
     {
-        var csrf = SessionManager.Instance.Current.BiliJct;
+        var account = SessionManager.Instance.Current;
+        var csrf = account.BiliJct;
         if (string.IsNullOrEmpty(csrf)) return (-101, "未登录");
         ps["csrf"] = csrf;
         try
@@ -3418,6 +3536,7 @@ public class ApiClient : IDisposable
             // ★ 写操作(点赞/投币/收藏/三连)的风控门比读接口严, 实测要点见下面 EnsureWriteReadyAsync。
             //   在真正发写请求前把设备身份预热一次, 不做的话新登录用户第一次点赞极易撞 -352。
             await EnsureWriteReadyAsync();
+            if (account != SessionManager.Instance.Current) return (-101, "账号已切换，请重新操作");
 
             using var req = new HttpRequestMessage(HttpMethod.Post, url);
             req.Headers.TryAddWithoutValidation("Cookie",
@@ -6141,7 +6260,7 @@ public class ApiClient : IDisposable
     ///   把它们串起来当"选集"会让用户从第 307 话一路翻到花絮区去。
     /// </summary>
     public async Task<(bool ok, string? err, BangumiDetail? data)>
-        GetBangumiDetailAsync(long seasonId)
+        GetBangumiDetailAsync(long seasonId, bool episode = false)
     {
         if (seasonId <= 0) return (false, "番剧 ID 无效", null);
         try
@@ -6150,7 +6269,7 @@ public class ApiClient : IDisposable
             //   照常取 data 会拿到 null, 而 code 是 0、message 是 success(接口完全正常)。
             var (code, msg, data) = await GetJsonAsync(
                 "https://api.bilibili.com/pgc/view/web/season",
-                new Dictionary<string, string> { ["season_id"] = seasonId.ToString() },
+                new Dictionary<string, string> { [episode ? "ep_id" : "season_id"] = seasonId.ToString() },
                 referer: "https://www.bilibili.com/",
                 payloadKey: "result");
 

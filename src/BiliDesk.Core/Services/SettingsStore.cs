@@ -40,7 +40,10 @@ public sealed class SettingsStore : AppSettings
         try
         {
             if (!File.Exists(FilePath)) return;
-            var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), JsonOptions);
+            using var doc = JsonDocument.Parse(File.ReadAllText(FilePath));
+            var loaded = doc.RootElement.Deserialize<AppSettings>(JsonOptions);
+            if (loaded != null && !doc.RootElement.TryGetProperty(nameof(OnboardingSeen), out _))
+                loaded.OnboardingSeen = true;
             if (loaded is not null)
             {
                 foreach (var property in typeof(AppSettings).GetProperties())
@@ -54,6 +57,12 @@ public sealed class SettingsStore : AppSettings
 
     public void Sanitize()
     {
+        if (DownloadSaveFormat != "split") DownloadSaveFormat = "mp4";
+        if (SkeletonAnimationMode is not ("always" or "never")) SkeletonAnimationMode = "follow";
+        ImagePreviewWidth = Math.Clamp(ImagePreviewWidth, 480, 16384);
+        ImagePreviewHeight = Math.Clamp(ImagePreviewHeight, 360, 16384);
+        if (MouseBackButton != "XButton2") MouseBackButton = "XButton1";
+        MouseForwardButton = MouseBackButton == "XButton1" ? "XButton2" : "XButton1";
         UiScalePercent = Math.Clamp(UiScalePercent, 80, 150);
         UiLineHeightPercent = Math.Clamp(UiLineHeightPercent, 85, 140);
         CardColumns = CardColumns is 0 ? 0 : Math.Clamp(CardColumns, 2, 8);
@@ -65,6 +74,8 @@ public sealed class SettingsStore : AppSettings
         PlayerChromeHideSeconds = Math.Round(Math.Clamp(PlayerChromeHideSeconds, 0.5, 8.0), 1);
         MacCapsuleScalePercent = Math.Clamp(MacCapsuleScalePercent, 75, 140);
         DanmakuAreaPercent = Math.Clamp(DanmakuAreaPercent, 25, 100);
+        if (DanmakuTextEffect is not ("heavy_ink" or "outline" or "shadow" or "none"))
+            DanmakuTextEffect = "heavy_ink";
         DanmakuOpacityPercent = Math.Clamp(DanmakuOpacityPercent, 20, 100);
         DanmakuFontScalePercent = Math.Clamp(DanmakuFontScalePercent, 50, 300);
         DanmakuSpeedLevel = Math.Clamp(DanmakuSpeedLevel, 0, 4);

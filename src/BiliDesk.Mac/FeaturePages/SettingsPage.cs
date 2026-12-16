@@ -21,7 +21,7 @@ public sealed class SettingsView : Grid
     private readonly Action<long>? _openAuthorSpace;
     private readonly Action? _minimizeToTray;
 
-    public SettingsView(ApiClient api, Action<string>? toast = null, Action<long>? openAuthorSpace = null, Action? minimizeToTray = null)
+    public SettingsView(ApiClient api, Action<string>? toast = null, Action<long>? openAuthorSpace = null, Action? minimizeToTray = null, Func<Task>? accounts = null)
     {
         _api = api;
         _toast = toast;
@@ -38,7 +38,16 @@ public sealed class SettingsView : Grid
         topFeedbackBtn.Click += (_, _) => MacStatusItem.OpenFeedback();
         headerGrid.Children.Add(tabBar);
         SetColumn(topFeedbackBtn, 1);
-        headerGrid.Children.Add(topFeedbackBtn);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (accounts != null)
+        {
+            var switcher = new Button { Content = "切换账号 / 添加账号" };
+            switcher.Click += async (_, _) => await accounts();
+            actions.Children.Add(switcher);
+        }
+        actions.Children.Add(topFeedbackBtn);
+        SetColumn(actions, 1);
+        headerGrid.Children.Add(actions);
 
         var contentHost = new ContentControl();
         var tabs = new List<(string Title, Func<Control> Builder, Button Btn)>();
@@ -228,7 +237,7 @@ public sealed class SettingsView : Grid
         };
 
         var reduceMotion = new ToggleSwitch { IsChecked = s.MacReduceMotion, OnContent = "开", OffContent = "关" };
-        reduceMotion.IsCheckedChanged += (_, _) => { s.MacReduceMotion = reduceMotion.IsChecked == true; s.Save(); MacTheme.Apply(); };
+        reduceMotion.IsCheckedChanged += (_, _) => { s.MacReduceMotion = reduceMotion.IsChecked == true; s.Save(); s.NotifyLayoutChanged(); MacTheme.Apply(); };
 
         // Custom UI Font (lazy-load system fonts when dropdown opens to keep Settings page instant)
         const string defaultFontLabel = "跟随系统默认";
@@ -362,7 +371,18 @@ public sealed class SettingsView : Grid
         var hoverPreview = new ToggleSwitch { IsChecked = s.EnableHoverPreview, OnContent = "开", OffContent = "关" };
         hoverPreview.IsCheckedChanged += (_, _) => s.SetHoverPreview(hoverPreview.IsChecked == true);
 
+        string[] modes = ["follow", "always", "never"];
+        var skeleton = new ComboBox { ItemsSource = new[] { "跟随减少动画设置", "始终开启", "始终关闭" },
+            SelectedIndex = Array.IndexOf(modes, s.SkeletonAnimationMode) };
+        skeleton.SelectionChanged += (_, _) =>
+        {
+            if (skeleton.SelectedIndex < 0) return;
+            s.SkeletonAnimationMode = modes[skeleton.SelectedIndex];
+            s.Save();
+            s.NotifyLayoutChanged();
+        };
         root.Children.Add(SectionCard("外观与布局",
+            SettingRow("骨架屏动效", "控制首屏加载时的明暗变化", skeleton),
             SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
@@ -375,6 +395,21 @@ public sealed class SettingsView : Grid
             accentRow));
 
         // Tray
+        var sideKeys = new ToggleSwitch { IsChecked = s.EnableMouseSideKeys };
+        var mapping = new ComboBox { ItemsSource = new[] { "XButton1 返回 · XButton2 前进", "XButton2 返回 · XButton1 前进" },
+            SelectedIndex = s.MouseBackButton == "XButton1" ? 0 : 1, IsEnabled = s.EnableMouseSideKeys };
+        sideKeys.IsCheckedChanged += (_, _) => { mapping.IsEnabled = s.EnableMouseSideKeys = sideKeys.IsChecked == true; s.Save(); };
+        mapping.SelectionChanged += (_, _) =>
+        {
+            if (mapping.SelectedIndex < 0) return;
+            s.MouseBackButton = mapping.SelectedIndex == 0 ? "XButton1" : "XButton2";
+            s.MouseForwardButton = mapping.SelectedIndex == 0 ? "XButton2" : "XButton1";
+            s.Save();
+        };
+        root.Children.Add(SectionCard("快捷键 · 鼠标侧键",
+            SettingRow("启用鼠标侧键", "在图片预览和动态评论窗口中，任一侧键均可关闭窗口", sideKeys),
+            SettingRow("主窗口导航", null, mapping)));
+
         var closeToTray = new ToggleSwitch { IsEnabled = _minimizeToTray is not null, IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };
         closeToTray.IsCheckedChanged += (_, _) => { s.CloseToTray = closeToTray.IsChecked == true; s.Save(); };
         var trayRows = new List<Control>
@@ -638,6 +673,20 @@ public sealed class SettingsView : Grid
             cb.IsCheckedChanged += (_, _) => { set(cb.IsChecked == true); s.Save(); s.NotifyDanmakuChanged(); };
             dmFlags.Children.Add(cb);
         }
+        var effects = new[] { "heavy_ink", "outline", "shadow", "none" };
+        var effect = new ComboBox
+        {
+            ItemsSource = new[] { "重墨", "描边", "45° 投影", "关" },
+            SelectedIndex = Math.Max(0, Array.IndexOf(effects, s.DanmakuTextEffect)), MinWidth = 140
+        };
+        effect.SelectionChanged += (_, _) =>
+        {
+            if (effect.SelectedIndex < 0) return;
+            s.DanmakuTextEffect = effects[effect.SelectedIndex];
+            s.Save();
+            s.NotifyDanmakuChanged();
+        };
+        AddDmFlag("弹幕胶囊底衬", s.DanmakuPillBackground, v => s.DanmakuPillBackground = v);
         AddDmFlag("使用原始弹幕颜色", s.DanmakuColorful, v => s.DanmakuColorful = v);
         AddDmFlag("智能过滤刷屏/超长/纯符号", s.DanmakuSmartFilter, v => s.DanmakuSmartFilter = v);
         AddDmFlag("显示滚动/逆向弹幕", s.DanmakuFilterScroll, v => s.DanmakuFilterScroll = v);
@@ -666,6 +715,7 @@ public sealed class SettingsView : Grid
             SliderRow("不透明度", 20, 100, s.DanmakuOpacityPercent, "%", v => s.DanmakuOpacityPercent = v),
             SliderRow("字号倍率", 50, 300, s.DanmakuFontScalePercent, "%", v => s.DanmakuFontScalePercent = v),
             SettingRow("滚动速度", null, speedCombo),
+            SettingRow("弹幕文字效果", null, effect),
             dmFlags,
             ruleCountLbl,
             kwBox));
@@ -706,8 +756,14 @@ public sealed class SettingsView : Grid
         var dirBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
         dirBtns.Children.Add(pickDir); dirBtns.Children.Add(resetDir); dirBtns.Children.Add(openDir);
 
-        root.Children.Add(SectionCard("下载目录与 MP4 导出",
-            Label("下载完成后会自动无损合流导出标准单文件 .mp4 到该目录（QuickTime / IINA / VLC 可直接有声播放）。", 12),
+        var saveDm = new CheckBox { Content = "默认保存弹幕", IsChecked = s.DownloadSaveDanmaku };
+        var saveSubs = new CheckBox { Content = "默认保存字幕", IsChecked = s.DownloadSaveSubtitles };
+        var saveFormat = new ComboBox { ItemsSource = new[] { "合并 MP4", "音视频分轨" }, SelectedIndex = s.DownloadSaveFormat == "split" ? 1 : 0 };
+        saveDm.IsCheckedChanged += (_,_) => { s.DownloadSaveDanmaku = saveDm.IsChecked == true; s.Save(); };
+        saveSubs.IsCheckedChanged += (_,_) => { s.DownloadSaveSubtitles = saveSubs.IsChecked == true; s.Save(); };
+        saveFormat.SelectionChanged += (_,_) => { s.DownloadSaveFormat = saveFormat.SelectedIndex == 1 ? "split" : "mp4"; s.Save(); };
+        root.Children.Add(SectionCard("下载目录与默认保存格式",
+            saveFormat, saveDm, saveSubs,
             pathBox,
             dirBtns));
 
@@ -792,11 +848,17 @@ public sealed class SettingsView : Grid
             finally { checkBtn.IsEnabled = true; }
         };
 
+        var notes = new Button { Content = "查看更新公告" };
+        notes.Click += async (_, _) => { if (OwnerWindow is { } owner) await MainWindow.ShowAnnouncement(owner); };
+        var wizard = new Button { Content = "重新打开设置向导" };
+        wizard.Click += async (_, _) => { if (OwnerWindow is { } owner) await new OnboardingWindow().ShowDialog(owner); };
         root.Children.Add(SectionCard("版本与更新",
             SettingRow("启动后自动匿名检查更新", "仅查询 GitHub Release 列表，不自动下载或执行安装器", autoUpd),
             SettingRow("更新通道", null, chanCombo),
             SettingRow("发布仓库", "仅匹配对应架构的 Mac 安装包", repoBox),
             SettingRow("检查更新", null, checkBtn),
+            SettingRow("当前版本", null, notes),
+            SettingRow("个性化设置", null, wizard),
             updateStatus));
 
         var linkBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };

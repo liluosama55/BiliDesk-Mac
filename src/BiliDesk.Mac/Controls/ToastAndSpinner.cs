@@ -105,8 +105,6 @@ public sealed class LoadingRing : Control
             if (_active == value) return;
             _active = value;
             IsVisible = value;
-            if (value) _timer.Start();
-            else _timer.Stop();
         }
     }
 
@@ -121,8 +119,7 @@ public sealed class LoadingRing : Control
             _angle = (_angle + 7.5) % 360.0;
             InvalidateVisual();
         };
-        DetachedFromVisualTree += (_, _) => _timer.Stop();
-        AttachedToVisualTree += (_, _) => { if (_active) _timer.Start(); };
+        VisibleAnimation.Bind(this, _timer, () => _active);
     }
 
     public override void Render(DrawingContext context)
@@ -193,11 +190,49 @@ public sealed class ImagePreviewWindow : Window
         _baseTitle = string.IsNullOrWhiteSpace(title) ? "图片预览" : title;
 
         Title = FormatWindowTitle();
-        Width = 960;
-        Height = 720;
+        MouseNavigation.Bind(this, _ => Close());
+        var settings = SettingsStore.Instance;
+        PixelPoint? saved = settings.ImagePreviewX is int x && settings.ImagePreviewY is int y ? new(x, y) : null;
+        var screen = saved is { } point ? Screens.ScreenFromPoint(point) ?? Screens.Primary : Screens.Primary;
+        Width = settings.ImagePreviewWidth;
+        Height = settings.ImagePreviewHeight;
         MinWidth = 480;
         MinHeight = 360;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        if (screen != null)
+        {
+            var area = screen.WorkingArea;
+            var scale = screen.Scaling;
+            Width = Math.Max(MinWidth, Math.Min(Width, area.Width / scale));
+            Height = Math.Max(MinHeight, Math.Min(Height, area.Height / scale));
+            if (saved is { } pos)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Position = new PixelPoint(
+                    Math.Clamp(pos.X, area.X, Math.Max(area.X, area.Right - (int)Math.Ceiling(Width * scale))),
+                    Math.Clamp(pos.Y, area.Y, Math.Max(area.Y, area.Bottom - (int)Math.Ceiling(Height * scale))));
+            }
+        }
+        if (settings.ImagePreviewMaximized) WindowState = WindowState.Maximized;
+        bool ready = false;
+        void Remember()
+        {
+            if (!ready || WindowState == WindowState.Minimized) return;
+            settings.ImagePreviewMaximized = WindowState == WindowState.Maximized;
+            if (WindowState == WindowState.Normal && Bounds.Width >= MinWidth && Bounds.Height >= MinHeight)
+            {
+                settings.ImagePreviewWidth = Bounds.Width;
+                settings.ImagePreviewHeight = Bounds.Height;
+                settings.ImagePreviewX = Position.X;
+                settings.ImagePreviewY = Position.Y;
+            }
+            settings.SaveDebounced(350);
+        }
+        Opened += (_, _) => ready = true;
+        SizeChanged += (_, _) => Remember();
+        PositionChanged += (_, _) => Remember();
+        PropertyChanged += (_, e) => { if (e.Property == WindowStateProperty) Remember(); };
+        Closing += (_, _) => { Remember(); ready = false; settings.Flush(); };
 
         _status[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("MutedBrush");
         RenderOptions.SetBitmapInterpolationMode(_image, BitmapInterpolationMode.HighQuality);
@@ -322,6 +357,8 @@ public sealed class ImagePreviewWindow : Window
 
         var bar = new DockPanel { Margin = new Thickness(16, 10), LastChildFill = true };
         var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var button in new[] { resetBtn, copyBtn, saveBtn })
+            button.CornerRadius = new CornerRadius(18);
         rightBtns.Children.Add(resetBtn);
         rightBtns.Children.Add(copyBtn);
         rightBtns.Children.Add(saveBtn);
@@ -329,9 +366,9 @@ public sealed class ImagePreviewWindow : Window
         bar.Children.Add(rightBtns);
         bar.Children.Add(_status);
 
-        var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        var root = new Grid();
         root.Children.Add(stage);
-        Grid.SetRow(bar, 1);
+        bar.VerticalAlignment = VerticalAlignment.Bottom;
         root.Children.Add(bar);
 
         KeyDown += (_, e) =>
@@ -463,5 +500,26 @@ public sealed class ImagePreviewWindow : Window
         var win = new ImagePreviewWindow(imageUrls, startIndex, title);
         if (owner is not null) win.Show(owner);
         else win.Show();
+    }
+}
+
+internal static class MouseNavigation
+{
+    public static void Bind(Window window, Action<bool> navigate)
+    {
+        window.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
+        {
+            var s = SettingsStore.Instance;
+            if (!s.EnableMouseSideKeys) return;
+            string? key = e.GetCurrentPoint(window).Properties.PointerUpdateKind switch
+            {
+                PointerUpdateKind.XButton1Pressed => "XButton1",
+                PointerUpdateKind.XButton2Pressed => "XButton2",
+                _ => null
+            };
+            if (key == null || (key != s.MouseBackButton && key != s.MouseForwardButton)) return;
+            e.Handled = true;
+            navigate(key == s.MouseBackButton);
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
     }
 }

@@ -14,7 +14,7 @@ namespace BiliDesk.Mac;
 /// <summary>Real API-backed secondary pages rebuilt with CardWall, CoverLoader, LoadingRing, and inline views.</summary>
 public sealed partial class FeaturePages
 {
-    public static readonly string[] Sections = { "排行榜", "直播", "分区", "动态", "关注", "消息", "我的", "番剧" };
+    public static readonly string[] Sections = { "订阅合集", "排行榜", "直播", "分区", "动态", "关注", "消息", "我的", "番剧" };
     private readonly ApiClient api;
     private readonly Func<VideoItem, Task> play;
     private readonly Action<string> report;
@@ -214,6 +214,7 @@ public sealed partial class FeaturePages
         "动态" => SessionManager.Instance.HasLogin ? Dynamics() : LoginRequired(),
         "关注" => SessionManager.Instance.HasLogin ? Followings() : LoginRequired(),
         "消息" => SessionManager.Instance.HasLogin ? Messages() : LoginRequired(),
+        "订阅合集" => MyMid > 0 ? Subscriptions() : LoginRequired(),
         "我的" => Mine(),
         "番剧" => Bangumi(),
         _ => Text("页面不存在")
@@ -226,7 +227,7 @@ public sealed partial class FeaturePages
     {
         var scope = new PageScope();
         var wall = new CardWallPanel { MinCardWidth = 228, ColumnGap = 16, RowGap = 18 };
-        var spinner = new LoadingRing(30) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 24) };
+        var spinner = new SkeletonHost();
         var statusLine = Text("", 12.5);
         statusLine.HorizontalAlignment = HorizontalAlignment.Center;
         var loadMoreBtn = new Button { Content = "加载更多", HorizontalAlignment = HorizontalAlignment.Center, IsVisible = false };
@@ -391,7 +392,7 @@ public sealed partial class FeaturePages
     {
         var scope = new PageScope();
         var wall = new CardWallPanel { MinCardWidth = 300, ColumnGap = 14, RowGap = 12 };
-        var spinner = new LoadingRing(28) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 20) };
+        var spinner = new SkeletonHost();
         var info = Text("", 12.5);
         info.HorizontalAlignment = HorizontalAlignment.Center;
         int page = 0;
@@ -557,6 +558,14 @@ public sealed partial class FeaturePages
         infoStack.Children.Add(statsBlock);
 
         var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var dm = new Button { Content = "私信", IsVisible = followBtn.IsVisible };
+        dm.Click += async (_, _) =>
+        {
+            if (navigateSection == null || MyMid <= 0 || MyMid == mid) return;
+            pendingChat = new MsgSession { TalkerId = mid, Name = upDisplayName, Face = avatarUrl ?? "" };
+            await navigateSection("消息", null, null);
+        };
+        rightBtns.Children.Add(dm);
         rightBtns.Children.Add(followBtn);
         rightBtns.Children.Add(webBtn);
 
@@ -752,7 +761,7 @@ public sealed partial class FeaturePages
             avatarCircle[!Border.BackgroundProperty] = new DynamicResourceExtension("SelectedBackground");
             var hint = Text("登录后查看你的收藏、历史与硬币经验", 14);
             hint.HorizontalAlignment = HorizontalAlignment.Center;
-            var loginBtn = new Button { Content = "去登录", Padding = new Thickness(28, 9), HorizontalAlignment = HorizontalAlignment.Center };
+            var loginBtn = new Button { Content = "切换账号 / 添加账号", Padding = new Thickness(28, 9), HorizontalAlignment = HorizontalAlignment.Center };
             loginBtn.Classes.Add("accent-btn");
             loginBtn.Click += async (_, _) => { if (openAccount is not null) await openAccount(); };
             var empty = new StackPanel
@@ -819,17 +828,21 @@ public sealed partial class FeaturePages
         statsPanel.Children.Add(folBox);
         statsPanel.Children.Add(StatBox(statFan, "粉丝"));
 
-        var actionCol = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var actionCol = new WrapPanel { Orientation = Orientation.Horizontal, MaxWidth = 260, VerticalAlignment = VerticalAlignment.Center };
         var myVideosBtn = new Button { Content = "我的投稿" };
         myVideosBtn.Classes.Add("accent-btn");
         myVideosBtn.Click += async (_, _) => await ShowSpaceDialog(MyMid);
-        var accountBtn = new Button { Content = "账号管理" };
-        accountBtn.Click += async (_, _) => { if (openAccount is not null) await openAccount(); };
+        var accountBtn = new Button { Content = "切换账号 / 添加账号" };
+        accountBtn.Click += async (_, _) => { if (MainOwner is MainWindow main) await main.ShowAccountsAsync(); else if (openAccount != null) await openAccount(); };
         var webBtn = new Button { Content = "网页空间" };
         webBtn.Click += (_, _) => OpenUrl($"https://space.bilibili.com/{MyMid}");
         actionCol.Children.Add(myVideosBtn);
         actionCol.Children.Add(accountBtn);
+        var manage = new Button { Content = "账号管理" };
+        manage.Click += async (_, _) => { if (openAccount != null) await openAccount(); };
+        actionCol.Children.Add(manage);
         actionCol.Children.Add(webBtn);
+        foreach (var child in actionCol.Children) child.Margin = new Thickness(3);
 
         var profileGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), ColumnSpacing = 18 };
         profileGrid.Children.Add(avBorder);
@@ -863,6 +876,9 @@ public sealed partial class FeaturePages
         AddTile(3, "下载与离线", "离线任务与 MP4 导出", "下载");
         root.Children.Add(tilesGrid);
 
+        var subs = new Button { Content = "我的订阅合集" };
+        subs.Click += async (_, _) => { if (navigateSection != null) await navigateSection("订阅合集", null, null); };
+        root.Children.Add(subs);
         // Favorite folder cover wall
         var favHeader = Text("我的收藏夹", 17, true);
         var favWall = new CardWallPanel { MinCardWidth = 195, ColumnGap = 14, RowGap = 14 };
@@ -954,14 +970,113 @@ public sealed partial class FeaturePages
     }
 
     // ---- REBUILT MESSAGES PAGE (2-column split: left avatar session list + right chat bubbles with inline images) ----
+    internal static Button SubscriptionButton(ApiClient api, SeasonInfo season, string bvid, Action<string> report)
+    {
+        var button = new Button { Content = "订阅合集", IsVisible = false };
+        bool active = false;
+        int epoch = 0;
+        long owner = 0;
+        async Task Refresh(bool change)
+        {
+            int request = ++epoch;
+            button.IsEnabled = false;
+            if (!change) button.IsVisible = false;
+            var mid = MyMid;
+            if (mid <= 0 || season.SeasonId <= 0) return;
+            try
+            {
+                bool? next;
+                if (change && mid == owner)
+                {
+                    var r = await api.SetCollectionSubscribedAsync(season.SeasonId, !active);
+                    if (!r.ok) { report(r.err ?? "订阅操作失败"); return; }
+                    next = !active;
+                }
+                else next = await api.GetCollectionSubscribedAsync(bvid);
+                if (request != epoch || mid != MyMid || !next.HasValue) return;
+                owner = mid;
+                active = next.Value;
+                button.Content = active ? "已订阅" : "订阅合集";
+                button.IsVisible = true;
+            }
+            catch (Exception ex) { report(ex.Message); }
+            finally { if (request == epoch) button.IsEnabled = true; }
+        }
+        void Changed() => Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Refresh(false));
+        button.Click += async (_, _) => await Refresh(true);
+        button.AttachedToVisualTree += (_, _) => { SessionManager.Instance.Changed += Changed; _ = Refresh(false); };
+        button.DetachedFromVisualTree += (_, _) => { epoch++; SessionManager.Instance.Changed -= Changed; };
+        return button;
+    }
+
+    private Control Subscriptions()
+    {
+        var list = new StackPanel { Spacing = 10 };
+        var skeleton = new SkeletonHost(SkeletonKind.List);
+        var more = new Button { Content = "加载更多" };
+        int page = 1;
+        var owner = MyMid;
+        async Task Load()
+        {
+            skeleton.IsActive = list.Children.Count == 0;
+            more.IsVisible = !skeleton.IsActive;
+            more.IsEnabled = false;
+            try
+            {
+                var items = await api.GetSubscriptionsAsync(owner, page);
+                if (MyMid != owner) return;
+                page++;
+                foreach (var item in items)
+                {
+                    var open = new Button { Content = item.Title, HorizontalAlignment = HorizontalAlignment.Stretch };
+                    open.Click += async (_, _) =>
+                    {
+                        try
+                        {
+                            var video = await api.FirstCollectionVideoAsync(item);
+                            var result = await api.GetSeasonAsync(video);
+                            if (result.data == null) { report(result.err ?? "合集加载失败"); return; }
+                            ShowCollection(result.data, video);
+                        }
+                        catch (Exception ex) { report(ex.Message); }
+                    };
+                    list.Children.Add(open);
+                }
+                if (items.Count == 0) list.Children.Add(Text("本页暂无订阅合集", 14));
+            }
+            catch (Exception ex) { report(ex.Message); }
+            finally { skeleton.IsActive = false; more.IsVisible = more.IsEnabled = true; }
+        }
+        more.Click += async (_, _) => await Load();
+        _ = Load();
+        return new ScrollViewer { Content = new StackPanel { Spacing = 12, Children = { skeleton, list, more } } };
+    }
+
+    internal void ShowCollection(SeasonInfo season, string bvid)
+    {
+        var column = new StackPanel { Spacing = 10 };
+        column.Children.Add(SubscriptionButton(api, season, bvid, report));
+        foreach (var ep in season.Episodes)
+        {
+            var button = new Button { Content = ep.Title, HorizontalAlignment = HorizontalAlignment.Stretch };
+            button.Click += async (_, _) => await play(new VideoItem { Bvid = ep.Bvid, Title = ep.Title });
+            column.Children.Add(button);
+        }
+        openEmbedded?.Invoke(season.Title, new ScrollViewer { Content = column });
+    }
+
+    private MsgSession? pendingChat;
     private Control Messages()
     {
+        var requested = pendingChat;
+        pendingChat = null;
         var scope = new PageScope();
         var root = new Grid { ColumnDefinitions = new ColumnDefinitions("268,*"), ColumnSpacing = 14 };
         root.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
 
+        var sessionSkeleton = new SkeletonHost(SkeletonKind.List);
         var sessionStack = new StackPanel { Spacing = 6 };
-        var sessionScroll = new ScrollViewer { Content = sessionStack, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var sessionScroll = new ScrollViewer { Content = new StackPanel { Children = { sessionSkeleton, sessionStack } }, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
         var sessionCount = Text("私信会话", 14, true);
         var refreshBtn = new Button { Content = "刷新", Padding = new Thickness(10, 4), FontSize = 12 };
         var leftHeader = new DockPanel { Margin = new Thickness(4, 2, 4, 8) };
@@ -993,14 +1108,16 @@ public sealed partial class FeaturePages
         async Task LoadSessions()
         {
             refreshBtn.IsEnabled = false;
+            sessionSkeleton.IsActive = sessionStack.Children.Count == 0;
             try
             {
                 var r = await api.GetMsgSessionsAsync();
                 if (!scope.Active) return;
-                if (!r.ok) { report(r.err ?? "读取会话失败"); return; }
+                if (!r.ok && requested == null) { report(r.err ?? "读取会话失败"); return; }
                 sessionStack.Children.Clear();
                 sessionButtons.Clear();
                 var sessions = r.sessions ?? new();
+                if (requested != null && sessions.All(s => s.TalkerId != requested.TalkerId)) sessions.Insert(0, requested);
                 sessionCount.Text = $"私信会话 ({sessions.Count})";
 
                 foreach (var item in sessions)
@@ -1057,9 +1174,16 @@ public sealed partial class FeaturePages
                     };
                     sessionButtons[s.TalkerId] = btn;
                     sessionStack.Children.Add(btn);
+                    if (requested?.TalkerId == s.TalkerId)
+                    {
+                        selectedTalker = s.TalkerId;
+                        chatHost.Content = BuildChatPane(s, scope);
+                        requested = null;
+                    }
+                    if (selectedTalker == s.TalkerId) btn.Background = MacTheme.BrushOf("GlassActiveBackground");
                 }
             }
-            finally { refreshBtn.IsEnabled = true; }
+            finally { sessionSkeleton.IsActive = false; refreshBtn.IsEnabled = true; }
         }
 
         refreshBtn.Click += async (_, _) => await LoadSessions();
@@ -1213,7 +1337,7 @@ public sealed partial class FeaturePages
         root.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
 
         var wall = new CardWallPanel { MinCardWidth = 172, ColumnGap = 16, RowGap = 18 };
-        var spinner = new LoadingRing(28) { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 20) };
+        var spinner = new SkeletonHost();
         var info = Text("", 12.5);
         info.HorizontalAlignment = HorizontalAlignment.Center;
 

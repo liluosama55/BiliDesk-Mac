@@ -69,6 +69,30 @@ public static class SubtitleService
         double.IsFinite(cue.from) && double.IsFinite(cue.to) && cue.from >= 0 && cue.to > cue.from
         && !string.IsNullOrWhiteSpace(cue.content);
 
+    public static List<SubtitleCue> ParseSrt(string text)
+    {
+        var cues = new List<SubtitleCue>();
+        foreach (var block in System.Text.RegularExpressions.Regex.Split(text.TrimStart('\uFEFF').ReplaceLineEndings("\n"), @"\n[ \t]*\n"))
+        {
+            var lines = block.Trim().Split('\n');
+            int pos = int.TryParse(lines[0],out _) ? 1 : 0;
+            if (lines.Length <= pos + 1) continue;
+            var times = lines[pos].Replace(',', '.').Split(" --> ",StringSplitOptions.TrimEntries);
+            if (times.Length != 2 || !TimeSpan.TryParse(times[0],CultureInfo.InvariantCulture,out var start)
+                || !TimeSpan.TryParse(times[1].Split(' ')[0],CultureInfo.InvariantCulture,out var end)) continue;
+            var cue = new SubtitleCue(start.TotalSeconds,end.TotalSeconds,string.Join("\n",lines.Skip(pos+1)));
+            if (IsDisplayable(cue)) cues.Add(cue);
+        }
+        return cues.OrderBy(x => x.from).ToList();
+    }
+
+    public static string ToSrt(IEnumerable<SubtitleCue> cues)
+    {
+        static string Stamp(double t) => FormatVttTime(t).Replace('.',',');
+        return string.Concat(cues.Where(IsDisplayable).Select((c,i) =>
+            $"{i+1}\n{Stamp(c.from)} --> {Stamp(c.to)}\n{c.content.Trim()}\n\n"));
+    }
+
     public static string ToWebVtt(IReadOnlyList<SubtitleCue> cues)
     {
         var sb = new StringBuilder("WEBVTT\n\n");

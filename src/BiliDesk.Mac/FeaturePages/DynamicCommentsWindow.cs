@@ -82,7 +82,7 @@ public sealed class DynamicCommentsWindow : Window
             }
         }
 
-        if (tokenPatterns.Count == 0 || string.IsNullOrEmpty(text))
+        if (string.IsNullOrEmpty(text) || (tokenPatterns.Count == 0 && !Regex.IsMatch(text, BiliInputRouter.LinkPattern)))
         {
             tb.Text = text;
         }
@@ -93,7 +93,7 @@ public sealed class DynamicCommentsWindow : Window
                 .OrderByDescending(k => k.Length)
                 .Select(Regex.Escape)
                 .ToArray();
-            var rx = new Regex(string.Join("|", keys), RegexOptions.CultureInvariant);
+            var rx = new Regex(BiliInputRouter.LinkPattern + (keys.Length == 0 ? "" : "|" + string.Join("|", keys)),  RegexOptions.CultureInvariant);
             var inlines = tb.Inlines ??= new InlineCollection();
             int pos = 0;
             foreach (Match m in rx.Matches(text))
@@ -135,9 +135,17 @@ public sealed class DynamicCommentsWindow : Window
                     linkBtn.Click += (_, _) => onOpenSpace(targetMid);
                     inlines.Add(new InlineUIContainer { Child = linkBtn, BaselineAlignment = BaselineAlignment.Baseline });
                 }
-                else
+                else if (!Regex.IsMatch(m.Value, BiliInputRouter.LinkPattern))
                 {
                     inlines.Add(new Run(m.Value));
+                }
+                else
+                {
+                    var link = new Button { Content = m.Value, FontSize = fontSize, MinHeight = 0, Padding = new Thickness(0),
+                        Background = Brushes.Transparent, BorderThickness = new Thickness(0) };
+                    link[!Button.ForegroundProperty] = new DynamicResourceExtension("AccentBrush");
+                    link.Click += (_, _) => MainWindow.OpenInlineLink(m.Value);
+                    inlines.Add(new InlineUIContainer { Child = link, BaselineAlignment = BaselineAlignment.Baseline });
                 }
                 pos = m.Index + m.Length;
             }
@@ -400,6 +408,7 @@ public sealed class DynamicCommentsWindow : Window
         Action<long>? onCommentCountChanged = null)
     {
         this.api = api;
+        MouseNavigation.Bind(this, _ => Close());
         this.post = post;
         this.oid = post.CommentOid;
         this.commentType = post.EffectiveCommentType;
@@ -435,7 +444,7 @@ public sealed class DynamicCommentsWindow : Window
         {
             headerActions.Children.Add(MakeAction("浏览器打开", () =>
             {
-                try { Process.Start(new ProcessStartInfo(post.JumpUrl) { UseShellExecute = true }); } catch { }
+                try { MainWindow.OpenInlineLink(post.JumpUrl); } catch { }
                 return Task.CompletedTask;
             }));
         }

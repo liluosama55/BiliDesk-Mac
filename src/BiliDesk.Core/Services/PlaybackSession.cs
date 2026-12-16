@@ -11,7 +11,8 @@ public sealed record PlaybackDescriptor(string title, string videoUrl, string? a
     string? bridgeUrl = null, string? bridgeToken = null, bool autoAdvance = false, string navigationLabel = "", int volume = 80, bool danmakuAvailable = false, bool danmakuEnabled = true, string bvid = "", long cid = 0, long resumeSeconds = 0, int durationSeconds = 0, int qualityQn = 0, List<PlaybackQuality>? qualityOptions = null, List<string>? backupUrls = null, string? cacheDirectory = null, string? progressiveUrl = null, double chromeHideSeconds = 1.8, string? videoCodec = null, string? audioCodec = null, string? liveDanmakuUrl = null, string? liveDanmakuToken = null, string cover = "", bool audioOnly = false, List<string>? audioBackupUrls = null, bool autoOpenComments = false, string chromeTheme = "dark",
     List<string>? playerBarCenterItems = null, List<string>? playerBarRightItems = null,
     bool playerBarShowCenterLabels = true, string playerUiStyle = "web",
-    List<string>? classicBarItems = null, bool classicBarShowLabels = true)
+    List<string>? classicBarItems = null, bool classicBarShowLabels = true, string author = "",
+    List<SubtitleCuePayload>? localSubtitles = null, DanmakuPayload? localDanmaku = null)
 {
     public PlaybackDescriptor WithPlayerBar()
     {
@@ -30,7 +31,7 @@ public sealed record PlaybackDescriptor(string title, string videoUrl, string? a
 }
 public sealed record NavigationItem(int index, string title, bool current, string cover = "", string author = "", string duration = "");
 public sealed record NavigationGroup(string kind, string title, List<NavigationItem> items, bool hasMore = false);
-public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel);
+public sealed record NavigationState(string title, string currentBvid, long currentCid, bool autoAdvance, List<NavigationGroup> groups, string navigationLabel, long seasonId = 0);
 public sealed record FavoritePage(List<VideoItem> Items, bool HasMore);
 
 /// <summary>Fresh URLs are resolved only at selection time. Queue state is committed after successful resolution.</summary>
@@ -126,7 +127,7 @@ public sealed class PlaybackSession
                     cid = cid,
                     resumeSeconds = position,
                     durationSeconds = duration,
-                    cover = current.Pic,
+                    cover = current.Pic, author = current.Owner,
                     audioOnly = true,
                     cacheDirectory = null
                 };
@@ -140,7 +141,7 @@ public sealed class PlaybackSession
                 cid = cid,
                 resumeSeconds = position,
                 durationSeconds = duration,
-                cover = current.Pic,
+                cover = current.Pic, author = current.Owner,
                 audioOnly = false,
                 cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null
             };
@@ -156,11 +157,13 @@ public sealed class PlaybackSession
             if (current is null || current.Bvid != bvid || cid != reportedCid || qualityResolver is null) throw new InvalidOperationException("播放已切换，请重试");
             var value = await qualityResolver(bvid,cid,QualityPreference.RequestQn(qn));
             int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
-            return value with { title = current.Title,autoAdvance = inQueue,navigationLabel = Label,bvid = bvid,cid = cid,resumeSeconds = position,durationSeconds = duration,cover = current.Pic,audioOnly = false,cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
+            return value with { title = current.Title,autoAdvance = inQueue,navigationLabel = Label,bvid = bvid,cid = cid,resumeSeconds = position,durationSeconds = duration,cover = current.Pic, author = current.Owner,audioOnly = false,cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
         } finally { gate.Release(); }
     }
 
-    public async Task<PlaybackDescriptor> StartAsync(string? bvid = null)
+    internal bool Matches(string video, int part) => current is { } item && item.Bvid == video && part >= 1 && part <= Math.Max(1, item.Pages.Count);
+
+    public async Task<PlaybackDescriptor> StartAsync(string? bvid = null, int part = 1)
     {
         await gate.WaitAsync();
         try
@@ -183,7 +186,7 @@ public sealed class PlaybackSession
                 throw lastError ?? new InvalidOperationException("列表中没有可解析播放的视频");
             }
             if (string.IsNullOrWhiteSpace(bvid)) throw new InvalidOperationException("缺少视频编号");
-            return await SwitchAsync(bvid, null, false, 0);
+            return await SwitchAsync(bvid, null, false, 0, part);
         }
         finally { gate.Release(); }
     }
@@ -242,7 +245,7 @@ public sealed class PlaybackSession
                 if (current.Season is { } seasonInfo && seasonInfo.Episodes.Count > 0)
                     groups.Add(new("season", "UP 主合集 · " + seasonInfo.Title, seasonInfo.Episodes.Select((e, i) => new NavigationItem(i, $"{i + 1}. {e.Title}", e.Bvid == current.Bvid, string.IsNullOrEmpty(e.Cover) && e.Bvid == current.Bvid ? current.Pic : e.Cover, current.Owner, e.DurationText)).ToList()));
             }
-            return new(current.Title, current.Bvid, cid, inQueue, groups, Label);
+            return new(current.Title, current.Bvid, cid, inQueue, groups, Label, current.Season?.SeasonId ?? 0);
         }
         finally { gate.Release(); }
     }
@@ -293,9 +296,10 @@ public sealed class PlaybackSession
         finally { gate.Release(); }
     }
 
-    private async Task<PlaybackDescriptor> SwitchAsync(string bvid, long? requestedCid, bool useQueue, int index)
+    private async Task<PlaybackDescriptor> SwitchAsync(string bvid, long? requestedCid, bool useQueue, int index, int part = 1)
     {
         var d = current?.Bvid == bvid ? current : await detail(bvid);
+        if (part > 1) requestedCid = d.Pages.FirstOrDefault(x => x.Page == part)?.Cid ?? throw new ArgumentException("分 P 不存在");
         var target = requestedCid ?? (d.Pages.FirstOrDefault()?.Cid ?? d.Cid);
         if (d.Pages.Count > 0 && !d.Pages.Any(p => p.Cid == target)) target = d.Pages[0].Cid;
         var descriptor = await resolve(bvid, target);
@@ -304,7 +308,7 @@ public sealed class PlaybackSession
         var title = d.Title + (d.Pages.Count > 1 && p >= 0 ? $" · P{d.Pages[p].Page} {d.Pages[p].DisplayTitle}" : "");
         int duration = d.Pages.FirstOrDefault(page => page.Cid == cid)?.DurationSec ?? d.DurationSec;
         long resume = PlaybackProgressStore.Get(bvid,cid); if (resume < 3 || duration <= 0 || resume >= duration - 3) resume = 0;
-        return descriptor with { title = title, autoAdvance = inQueue || d.Pages.Count > 1, navigationLabel = Label, bvid = bvid, cid = cid, resumeSeconds = resume, durationSeconds = duration, cover = d.Pic, cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
+        return descriptor with { title = title, autoAdvance = inQueue || d.Pages.Count > 1, navigationLabel = Label, bvid = bvid, cid = cid, resumeSeconds = resume, durationSeconds = duration, cover = d.Pic, author = d.Owner, cacheDirectory = SettingsStore.Instance.MacShortVideoCache && duration is > 0 and <= 180 ? AppPaths.VideoCacheDir : null };
     }
 
     private async Task FetchPageAsync()
@@ -379,6 +383,14 @@ public sealed class PlaybackBridge : IDisposable
         }
         return d with { bridgeUrl = Url, bridgeToken = token, progressiveUrl = null };
     }
+    public Action<string>? OpenLink { get; set; }
+    private readonly System.Threading.Channels.Channel<(string Video, int Part)> parts =
+        System.Threading.Channels.Channel.CreateBounded<(string, int)>(new System.Threading.Channels.BoundedChannelOptions(1)
+        { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest });
+
+    public bool RequestPart(string video, int part) =>
+        !stop.IsCancellationRequested && session.Matches(video, part) && parts.Writer.TryWrite((video, part));
+
     private async Task ListenAsync()
     {
         while (!stop.IsCancellationRequested)
@@ -397,6 +409,50 @@ public sealed class PlaybackBridge : IDisposable
             { response.StatusCode = 403; return; }
             object? result;
             if (r.HttpMethod == "GET" && r.Url?.AbsolutePath is "/state" or "/state/expand") result = await session.StateAsync(r.Url.AbsolutePath == "/state/expand");
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/pending")
+            {
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                wait.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    var selection = await parts.Reader.ReadAsync(wait.Token);
+                    result = new { bvid = selection.Video, part = selection.Part };
+                }
+                catch (OperationCanceledException) { result = null; }
+            }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath is "/link" or "/collection")
+            {
+                if (r.ContentLength64 is <= 0 or > 16384) throw new ArgumentException("请求长度错误");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                var bytes = new byte[(int)r.ContentLength64];
+                await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var jsonBody = JsonDocument.Parse(bytes);
+                var body = jsonBody.RootElement;
+                if (r.Url.AbsolutePath == "/link")
+                {
+                    OpenLink?.Invoke(body.GetProperty("url").GetString() ?? "");
+                    result = new { ok = true };
+                }
+                else
+                {
+                    var state = await session.StateAsync();
+                    var manager = SessionManager.Instance;
+                    if (api == null || state.seasonId <= 0 || manager.CurrentMid <= 0 ||
+                        body.GetProperty("bvid").GetString() != state.currentBvid) { response.StatusCode = 204; return; }
+                    var mid = manager.CurrentMid;
+                    bool? value;
+                    if (body.TryGetProperty("subscribe", out var set))
+                    {
+                        if (body.GetProperty("mid").GetInt64() != mid) throw new InvalidOperationException("账号已切换");
+                        value = set.GetBoolean();
+                        var change = await api.SetCollectionSubscribedAsync(state.seasonId, value.Value);
+                        if (!change.ok) throw new InvalidOperationException(change.err);
+                    }
+                    else value = await api.GetCollectionSubscribedAsync(state.currentBvid);
+                    result = mid == manager.CurrentMid && value.HasValue ? new { subscribed = value.Value, mid } : null;
+                }
+            }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/danmaku") {
                 if (danmaku is null) throw new InvalidOperationException("该播放会话未接入弹幕"); result = await danmaku();
             }
@@ -509,6 +565,7 @@ public sealed class PlaybackBridge : IDisposable
                     fontScalePercent = Math.Clamp(s.DanmakuFontScalePercent, 50, 300),
                     speedLevel = Math.Clamp(s.DanmakuSpeedLevel, 0, 4),
                     colorful = s.DanmakuColorful,
+                    textEffect = s.DanmakuTextEffect, pillBackground = s.DanmakuPillBackground,
                     smartFilter = s.DanmakuSmartFilter,
                     filterScroll = s.DanmakuFilterScroll,
                     filterFixed = s.DanmakuFilterFixed,
@@ -526,6 +583,11 @@ public sealed class PlaybackBridge : IDisposable
                 if (root.TryGetProperty("opacityPercent", out var op) && op.TryGetInt32(out var opv)) s.DanmakuOpacityPercent = Math.Clamp(opv, 20, 100);
                 if (root.TryGetProperty("fontScalePercent", out var fs) && fs.TryGetInt32(out var fsv)) s.DanmakuFontScalePercent = Math.Clamp(fsv, 50, 300);
                 if (root.TryGetProperty("speedLevel", out var sp) && sp.TryGetInt32(out var spv)) s.DanmakuSpeedLevel = Math.Clamp(spv, 0, 4);
+                if (root.TryGetProperty("textEffect", out var effect) && effect.ValueKind == JsonValueKind.String &&
+                    effect.GetString() is string keyEffect && keyEffect is "heavy_ink" or "outline" or "shadow" or "none")
+                    s.DanmakuTextEffect = keyEffect;
+                if (root.TryGetProperty("pillBackground", out var pill) && pill.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    s.DanmakuPillBackground = pill.GetBoolean();
                 if (root.TryGetProperty("colorful", out var cl) && cl.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuColorful = cl.GetBoolean();
                 if (root.TryGetProperty("smartFilter", out var sf) && sf.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuSmartFilter = sf.GetBoolean();
                 if (root.TryGetProperty("filterScroll", out var sc) && sc.ValueKind is JsonValueKind.True or JsonValueKind.False) s.DanmakuFilterScroll = sc.GetBoolean();
@@ -535,7 +597,7 @@ public sealed class PlaybackBridge : IDisposable
                 s.NotifyDanmakuChanged();
                 result = new {
                     ok = true,
-                    options = new DanmakuOptions(s.DanmakuAreaPercent, s.DanmakuOpacityPercent, s.DanmakuFontScalePercent, s.DanmakuSpeedLevel, s.DanmakuColorful)
+                    options = new DanmakuOptions(s.DanmakuAreaPercent, s.DanmakuOpacityPercent, s.DanmakuFontScalePercent, s.DanmakuSpeedLevel, s.DanmakuColorful, s.DanmakuTextEffect, s.DanmakuPillBackground)
                 };
             }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/audio-mode") {

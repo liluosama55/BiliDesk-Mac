@@ -22,7 +22,7 @@ final class WebLoginApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             guard CommandLine.arguments.count == 3 else { throw NSError(domain: "Login",code: 1) }
             request = try JSONDecoder().decode(WebLoginRequest.self,from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
             hadInitialSession = !(request.cookies["SESSDATA"] ?? "").isEmpty
-            let config = WKWebViewConfiguration(); config.websiteDataStore = .default()
+            let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
             web = WKWebView(frame: .zero,configuration: config); web.navigationDelegate = self
             window = NSWindow(contentRect: NSRect(x:0,y:0,width:1050,height:760),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false); window.delegate = self; window.title = "BiliDesk · 官方网页登录"; window.center()
             let root = window.contentView!; web.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(web)

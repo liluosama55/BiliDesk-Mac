@@ -1198,6 +1198,17 @@ public static class PlayerBarDefaults
 /// <summary>应用设置</summary>
 public class AppSettings
 {
+    public string SkeletonAnimationMode { get; set; } = "follow";
+    public double ImagePreviewWidth { get; set; } = 1120;
+    public double ImagePreviewHeight { get; set; } = 760;
+    public int? ImagePreviewX { get; set; }
+    public int? ImagePreviewY { get; set; }
+    public bool ImagePreviewMaximized { get; set; }
+    public bool EnableMouseSideKeys { get; set; } = true;
+    public string MouseBackButton { get; set; } = "XButton1";
+    public string MouseForwardButton { get; set; } = "XButton2";
+    public bool OnboardingSeen { get; set; }
+    public bool EnableAutoAdvance { get; set; } = true;
     public AppTheme ThemeMode { get; set; } = AppTheme.System;
     /// <summary>
     /// 播放器音量(0~100)。用户调过一次就记住, 之后打开的每个视频都用它 ——
@@ -1308,6 +1319,9 @@ public class AppSettings
     ///   拿来当下载目录会让已下好的视频"凭空消失"在设置页的显示里。
     /// ★ 与 Services/SettingsStore.cs 的同名属性是**读写契约**, 两处必须一致。
     /// </summary>
+    public bool DownloadSaveDanmaku { get; set; } = true;
+    public bool DownloadSaveSubtitles { get; set; } = true;
+    public string DownloadSaveFormat { get; set; } = "mp4";
     public string DownloadDir { get; set; } = "";
 
     /// <summary>弹幕开关(全局, 播放器不再提供弹幕按钮)</summary>
@@ -1324,6 +1338,8 @@ public class AppSettings
     /// 默认开 —— 彩色弹幕是 B 站的既定玩法, 不看颜色等于丢信息。
     /// </summary>
     public bool DanmakuColorful { get; set; } = true;
+    public string DanmakuTextEffect { get; set; } = "heavy_ink";
+    public bool DanmakuPillBackground { get; set; } = false;
 
     /// <summary>
     /// 弹幕关键词屏蔽规则。多个词用换行或逗号分隔;

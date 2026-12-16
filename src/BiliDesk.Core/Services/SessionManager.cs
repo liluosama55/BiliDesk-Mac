@@ -7,7 +7,7 @@ using BiliDesk.Models;
 namespace BiliDesk.Services;
 
 /// <summary>登录会话管理: 负责登录 Cookie 的持久化与分发</summary>
-public class SessionManager
+public partial class SessionManager
 {
     public static SessionManager Instance { get; } = new();
 
@@ -73,6 +73,7 @@ public class SessionManager
             Current = new Session();
             _diskUnreadable = true;
         }
+        AddOrUpdateCurrentAccount();
     }
 
     /// <summary>
@@ -103,6 +104,11 @@ public class SessionManager
     }
 
     public void Save()
+    {
+        lock (accountLock) SaveCurrent();
+    }
+
+    private void SaveCurrent()
     {
         try
         {
@@ -138,6 +144,7 @@ public class SessionManager
             // 先写临时文件再原子替换: 直接覆写的话, 写入瞬间崩溃/断电会留下半个
             // session.json —— JSON 解析失败 = 登录态丢失, 用户要重新扫码。
             PrivateFile.WriteAllText(FilePath, JsonSerializer.Serialize(Current, JsonOpts));
+            AddOrUpdateCurrentAccount();
         }
         catch
         {
@@ -166,6 +173,13 @@ public class SessionManager
         if (!_loaded && !_diskUnreadable) Load();
         string? Get(string name) => cookies.TryGetValue(name, out var v) ? v : null;
 
+        if (Get("SESSDATA") is { Length: > 0 } token && HasLogin &&
+            (Get("DedeUserID") is string id ? id != Current.DedeUserID : token != Current.SessData))
+        {
+            AddOrUpdateCurrentAccount();
+            Current = new Session();
+            FingerprintResetRequested?.Invoke();
+        }
         Current.SessData = Get("SESSDATA") ?? Current.SessData;
         Current.BiliJct = Get("bili_jct") ?? Current.BiliJct;
         Current.DedeUserID = Get("DedeUserID") ?? Current.DedeUserID;
@@ -278,6 +292,8 @@ public class SessionManager
     /// </summary>
     public void Clear()
     {
+        try { Forget(CurrentMid); }
+        catch (Exception ex) { CoreDiagnostics.ReportError(ex); }
         // ★★ 2026-10-17 修「退出登录后无法播放, 提示 B站限流」:
         //
         //   `Current = new Session()` 会把 buvid3/buvid4 **一起清空**。于是登出之后这台设备
@@ -349,7 +365,8 @@ public class SessionManager
     }
 
     /// <summary>构造请求用的 Cookie 头</summary>
-    public string BuildCookieHeader()
+    public string BuildCookieHeader() => BuildCookieHeader(Current);
+    private static string BuildCookieHeader(Session session)
     {
         var parts = new List<string>();
         void Add(string? name, string? value)
@@ -357,18 +374,18 @@ public class SessionManager
             if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(value))
                 parts.Add($"{name}={value}");
         }
-        Add("SESSDATA", Current.SessData);
-        Add("bili_jct", Current.BiliJct);
-        Add("DedeUserID", Current.DedeUserID);
-        Add("DedeUserID__ckMd5", Current.DedeUserIDCkMd5);
-        Add("buvid3", Current.Buvid3);
-        Add("buvid4", Current.Buvid4);
+        Add("SESSDATA", session.SessData);
+        Add("bili_jct", session.BiliJct);
+        Add("DedeUserID", session.DedeUserID);
+        Add("DedeUserID__ckMd5", session.DedeUserIDCkMd5);
+        Add("buvid3", session.Buvid3);
+        Add("buvid4", session.Buvid4);
         // ★ 写操作(点赞/投币/收藏)的风控 Cookie。Add 内部已过滤空值,
         //   所以老配置/未登录时它们不在, 行为与加这几个字段之前完全一致。
-        Add("b_nut", Current.BNut);
-        Add("sid", Current.Sid);
-        Add("buvid_fp", Current.BuvidFp);
-        Add("b_lsid", Current.Blsid);
+        Add("b_nut", session.BNut);
+        Add("sid", session.Sid);
+        Add("buvid_fp", session.BuvidFp);
+        Add("b_lsid", session.Blsid);
         return string.Join("; ", parts);
     }
 }

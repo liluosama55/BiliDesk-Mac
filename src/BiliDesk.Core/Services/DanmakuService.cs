@@ -4,7 +4,7 @@ using BiliDesk.Models;
 
 namespace BiliDesk.Services;
 public sealed record DanmakuEntry(double time,string text,int mode,uint color,string? dmid = null);
-public sealed record DanmakuOptions(int areaPercent,int opacityPercent,int fontScalePercent,int speedLevel,bool colorful);
+public sealed record DanmakuOptions(int areaPercent,int opacityPercent,int fontScalePercent,int speedLevel,bool colorful, string textEffect = "heavy_ink", bool pillBackground = false);
 public sealed record DanmakuPayload(long cid,List<DanmakuEntry> items,DanmakuOptions options);
 
 public static class DanmakuService
@@ -46,6 +46,6 @@ public static class DanmakuService
     {
         var context = await session.DanmakuContextAsync(); var settings = SettingsStore.Instance;
         var items = await api.GetDanmakuAsync(context.cid,context.duration,10000);
-        return new(context.cid,Filter(items,settings),new(Math.Clamp(settings.DanmakuAreaPercent,25,100),Math.Clamp(settings.DanmakuOpacityPercent,20,100),Math.Clamp(settings.DanmakuFontScalePercent,50,300),Math.Clamp(settings.DanmakuSpeedLevel,0,4),settings.DanmakuColorful));
+        return new(context.cid,Filter(items,settings),new(Math.Clamp(settings.DanmakuAreaPercent,25,100),Math.Clamp(settings.DanmakuOpacityPercent,20,100),Math.Clamp(settings.DanmakuFontScalePercent,50,300),Math.Clamp(settings.DanmakuSpeedLevel,0,4),settings.DanmakuColorful, settings.DanmakuTextEffect, settings.DanmakuPillBackground));
     }
 }
