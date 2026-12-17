@@ -450,25 +450,23 @@ public sealed class MainWindow : Window
         });
         authorThemeButton = new Button
         {
-            Width = 38, Height = 38, Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(0),
-            Background = Brushes.Transparent,
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center,
             Content = authorThemeIcon
         };
+        authorThemeButton.Classes.Add("floating-square-btn");
         authorThemeButton[!ForegroundProperty] = new DynamicResourceExtension("HeadingBrush");
         authorThemeButton.PointerEntered += (_, _) => authorThemeIcon?.SetHovered(true);
         authorThemeButton.PointerExited += (_, _) => authorThemeIcon?.SetHovered(false);
         authorThemeButton.Click += (_, _) => ToggleDayNightAnimated(authorThemeButton);
         var themeBtnWrap = new Border
         {
-            Width = 38, Height = 38, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
-            BoxShadow = new BoxShadows(new BoxShadow { Blur = 12, OffsetY = 3, Color = Color.Parse("#24000000") }),
+            Width = 38, Height = 38, CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(1),
+            BoxShadow = new BoxShadows(new BoxShadow { Blur = 14, OffsetY = 4, Color = Color.Parse("#2B000000") }),
             Child = authorThemeButton
         };
         themeBtnWrap[!Border.BackgroundProperty] = new DynamicResourceExtension("CardBackground");
-        themeBtnWrap[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+        themeBtnWrap[!Border.BorderBrushProperty] = new DynamicResourceExtension("GlassSidebarBorder");
         floatingQuickBar.Children.Add(themeBtnWrap);
 
         // Floating B站消息 button (exact upstream MessageIconGeometry, #4)
@@ -2753,10 +2751,8 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 播放器与弹幕：修复长按二倍速松开残留空胶囊框；新增连续快进/回退合并防抖、弹幕四档文字效果（重墨/描边/45°投影/关）与胶囊底衬开关，听视频升级为完整音乐播放器（封面/进度/音量/睡眠定时/浅深色跟随）。\n\n" +
-            "• 下载与离线播放：支持分 P/剧集多选、独立编码（AV1/HEVC/AVC）与音质选择、合并 MP4 / 音视频分轨、随包保存 XML 弹幕与 SRT 字幕、Range + If-Range 断点续传与未完成区，并修复多项离线字幕与分轨加载问题。\n\n" +
-            "• 账号与直链：支持多账号切换与头像昵称补齐、合集订阅、UP 主主页直达私信，以及简介/评论区 B 站链接（BV/av/分P/ep/ss/直播/专栏/短链）应用内直链播放。\n\n" +
-            "• 界面与交互：全站首屏骨架屏、动态页切 UP 主不闪白、图片预览窗口几何记忆、鼠标侧键导航、24px 防抖响应式网格、窄窗搜索分类收折，以及首次启动设置向导。";
+            "• 日/夜主题切换图标动效重制：浅色模式月亮改为「弯月微倾 + 右上角双四角星芒绽放」，告别原先悬停退化成纯圆的观感；深色模式太阳改为「轻转 45° + 八芒微弹舒展 + 暖金中心光晕」，动效更克制细腻。\n\n" +
+            "• 悬浮按钮按压细节修复：修复右下角悬浮快捷按钮（含主页与动态页）长按时因默认缩放导致按压背景与外框之间出现边缘白缝的问题，统一圆角与边框视觉。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {

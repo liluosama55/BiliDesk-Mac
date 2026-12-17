@@ -7,8 +7,8 @@ namespace BiliDesk.Mac;
 
 /// <summary>
 /// Animated Sun / Moon icon for the capsule rail Day/Night toggle.
-/// - Sun (shown in Dark mode): smoothly rotates multiple turns on hover.
-/// - Moon (shown in Light mode): crescent smoothly morphs into a full moon on hover.
+/// - Sun (shown in Dark mode): gently rotates 45° while rays bloom outward with a soft warm core glow on hover.
+/// - Moon (shown in Light mode): crescent gently tilts while two 4-point sparkles bloom in the upper-right nook on hover.
 /// </summary>
 public sealed class DayNightIcon : Control
 {
@@ -24,21 +24,14 @@ public sealed class DayNightIcon : Control
     private bool isDarkMode = true;
     private bool isHovered;
 
-    // Sun spin animation state
-    private double sunAngle;
-    private double sunStartAngle;
-    private double sunTargetAngle;
-    private TimeSpan sunAnimStart;
-    private TimeSpan sunAnimDuration = TimeSpan.FromMilliseconds(1350);
-    private bool sunAnimating;
-
-    // Moon phase animation state (0 = crescent, 1 = full moon)
-    private double moonPhase;
-    private double moonStartPhase;
-    private double moonTargetPhase;
-    private TimeSpan moonAnimStart;
-    private TimeSpan moonAnimDuration = TimeSpan.FromMilliseconds(480);
-    private bool moonAnimating;
+    // Shared hover animation progress (0 = rest, 1 = hovered)
+    private double hoverProgress;
+    private double hoverStart;
+    private double hoverTarget;
+    private TimeSpan animStart;
+    private TimeSpan animDuration = TimeSpan.FromMilliseconds(380);
+    private bool animating;
+    private bool animatingForward = true;
 
     private bool frameScheduled;
 
@@ -60,14 +53,20 @@ public sealed class DayNightIcon : Control
     {
         if (isDarkMode == dark) return;
         isDarkMode = dark;
-        sunAnimating = false;
-        moonAnimating = false;
-        moonPhase = 0;
-        moonTargetPhase = 0;
-        if (isHovered && !BiliDesk.Services.SettingsStore.Instance.MacReduceMotion)
+        animating = false;
+        hoverProgress = 0;
+        hoverTarget = 0;
+        if (isHovered)
         {
-            if (isDarkMode) StartSunSpin(720, 1350);
-            else StartMoonPhase(1.0, 480);
+            if (BiliDesk.Services.SettingsStore.Instance.MacReduceMotion)
+            {
+                hoverProgress = 1.0;
+                hoverTarget = 1.0;
+            }
+            else
+            {
+                StartHoverAnimation(1.0, 380);
+            }
         }
         InvalidateVisual();
     }
@@ -78,38 +77,24 @@ public sealed class DayNightIcon : Control
         isHovered = hovered;
         if (BiliDesk.Services.SettingsStore.Instance.MacReduceMotion)
         {
-            moonPhase = (!isDarkMode && hovered) ? 1.0 : 0.0;
+            animating = false;
+            hoverProgress = hovered ? 1.0 : 0.0;
+            hoverTarget = hoverProgress;
             InvalidateVisual();
             return;
         }
 
-        if (isDarkMode)
-        {
-            if (hovered) StartSunSpin(720, 1350);
-        }
-        else
-        {
-            StartMoonPhase(hovered ? 1.0 : 0.0, hovered ? 480 : 360);
-        }
+        StartHoverAnimation(hovered ? 1.0 : 0.0, hovered ? 380 : 280);
     }
 
-    private void StartSunSpin(double deltaDegrees, double durationMs)
+    private void StartHoverAnimation(double target, double durationMs)
     {
-        sunStartAngle = sunAngle;
-        sunTargetAngle = sunAngle + deltaDegrees;
-        sunAnimStart = default;
-        sunAnimDuration = TimeSpan.FromMilliseconds(durationMs);
-        sunAnimating = true;
-        EnsureFrameLoop();
-    }
-
-    private void StartMoonPhase(double target, double durationMs)
-    {
-        moonStartPhase = moonPhase;
-        moonTargetPhase = Math.Clamp(target, 0, 1);
-        moonAnimStart = default;
-        moonAnimDuration = TimeSpan.FromMilliseconds(durationMs);
-        moonAnimating = true;
+        hoverStart = hoverProgress;
+        hoverTarget = Math.Clamp(target, 0, 1);
+        animatingForward = hoverTarget >= hoverStart;
+        animStart = default;
+        animDuration = TimeSpan.FromMilliseconds(durationMs);
+        animating = true;
         EnsureFrameLoop();
     }
 
@@ -119,10 +104,8 @@ public sealed class DayNightIcon : Control
         var topLevel = TopLevel.GetTopLevel(this);
         if (topLevel is null)
         {
-            sunAngle = sunTargetAngle % 360;
-            moonPhase = moonTargetPhase;
-            sunAnimating = false;
-            moonAnimating = false;
+            hoverProgress = hoverTarget;
+            animating = false;
             InvalidateVisual();
             return;
         }
@@ -135,30 +118,16 @@ public sealed class DayNightIcon : Control
         frameScheduled = false;
         bool needMore = false;
 
-        if (sunAnimating)
+        if (animating)
         {
-            if (sunAnimStart == default) sunAnimStart = now;
-            double t = Math.Clamp((now - sunAnimStart).TotalMilliseconds / sunAnimDuration.TotalMilliseconds, 0, 1);
-            double eased = EaseInOutCubic(t);
-            sunAngle = sunStartAngle + (sunTargetAngle - sunStartAngle) * eased;
-            if (t >= 1.0)
-            {
-                sunAngle %= 360.0;
-                sunAnimating = false;
-            }
-            else needMore = true;
-        }
-
-        if (moonAnimating)
-        {
-            if (moonAnimStart == default) moonAnimStart = now;
-            double t = Math.Clamp((now - moonAnimStart).TotalMilliseconds / moonAnimDuration.TotalMilliseconds, 0, 1);
+            if (animStart == default) animStart = now;
+            double t = Math.Clamp((now - animStart).TotalMilliseconds / animDuration.TotalMilliseconds, 0, 1);
             double eased = EaseOutCubic(t);
-            moonPhase = moonStartPhase + (moonTargetPhase - moonStartPhase) * eased;
+            hoverProgress = hoverStart + (hoverTarget - hoverStart) * eased;
             if (t >= 1.0)
             {
-                moonPhase = moonTargetPhase;
-                moonAnimating = false;
+                hoverProgress = hoverTarget;
+                animating = false;
             }
             else needMore = true;
         }
@@ -180,65 +149,138 @@ public sealed class DayNightIcon : Control
     {
         var stroke = StrokeBrush ?? Brushes.Gray;
         double s = Math.Max(0.5, Math.Min(Bounds.Width, Bounds.Height) / 20.0);
-        var pen = new Pen(stroke, 1.75 * s, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
+        var pen = new Pen(stroke, 1.7 * s, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
         double cx = Bounds.Width * 0.5;
         double cy = Bounds.Height * 0.5;
 
         if (isDarkMode)
         {
-            // Draw Sun centered at (cx, cy), rotated by sunAngle
-            using (context.PushTransform(Matrix.CreateTranslation(-cx, -cy)
-                                       * Matrix.CreateRotation(sunAngle * Math.PI / 180.0)
-                                       * Matrix.CreateTranslation(cx, cy)))
-            {
-                context.DrawEllipse(null, pen, new Point(cx, cy), 3.4 * s, 3.4 * s);
-                double innerR = 5.8 * s;
-                double outerR = 8.2 * s;
-                for (int i = 0; i < 8; i++)
-                {
-                    double rad = i * Math.PI / 4.0;
-                    double cos = Math.Cos(rad);
-                    double sin = Math.Sin(rad);
-                    context.DrawLine(
-                        pen,
-                        new Point(cx + cos * innerR, cy + sin * innerR),
-                        new Point(cx + cos * outerR, cy + sin * outerR));
-                }
-            }
+            RenderSun(context, stroke, pen, cx, cy, s);
         }
         else
         {
-            // Draw Moon: crescent (moonPhase = 0) smoothly morphing into a full moon (moonPhase = 1)
-            double moonR = 7.3 * s;
-            var fullDisc = new EllipseGeometry(new Rect(cx - moonR, cy - moonR, moonR * 2, moonR * 2));
+            RenderMoon(context, stroke, pen, cx, cy, s);
+        }
+    }
 
-            IBrush? fill = null;
+    private void RenderSun(DrawingContext context, IBrush stroke, Pen pen, double cx, double cy, double s)
+    {
+        double p = hoverProgress;
+        double bloom = animatingForward ? EaseOutBack(p, 1.25) : p;
+        double angle = 45.0 * p;
+
+        using (context.PushTransform(Matrix.CreateTranslation(-cx, -cy)
+                                   * Matrix.CreateRotation(angle * Math.PI / 180.0)
+                                   * Matrix.CreateTranslation(cx, cy)))
+        {
+            double coreR = Lerp(3.25, 3.75, bloom) * s;
+
+            IBrush? coreFill = null;
             if (stroke is ISolidColorBrush scb)
             {
-                byte alpha = (byte)Math.Clamp((int)Math.Round((0.04 + 0.24 * moonPhase) * 255), 0, 255);
-                fill = new SolidColorBrush(Color.FromArgb(alpha, scb.Color.R, scb.Color.G, scb.Color.B));
+                byte r = (byte)Math.Clamp((int)Math.Round(Lerp(scb.Color.R, 255, 0.45 * p)), 0, 255);
+                byte g = (byte)Math.Clamp((int)Math.Round(Lerp(scb.Color.G, 214, 0.45 * p)), 0, 255);
+                byte b = (byte)Math.Clamp((int)Math.Round(Lerp(scb.Color.B, 102, 0.45 * p)), 0, 255);
+                byte alpha = (byte)Math.Clamp((int)Math.Round(Lerp(0.06, 0.28, p) * 255), 0, 255);
+                coreFill = new SolidColorBrush(Color.FromArgb(alpha, r, g, b));
             }
 
-            if (moonPhase >= 0.995)
+            context.DrawEllipse(coreFill, pen, new Point(cx, cy), coreR, coreR);
+
+            double innerR = Lerp(5.55, 5.95, bloom) * s;
+            double outerR = Math.Min(9.0, Lerp(7.65, 8.75, bloom)) * s;
+            for (int i = 0; i < 8; i++)
             {
-                context.DrawGeometry(fill, pen, fullDisc);
+                double rad = i * Math.PI / 4.0;
+                double cos = Math.Cos(rad);
+                double sin = Math.Sin(rad);
+                context.DrawLine(
+                    pen,
+                    new Point(cx + cos * innerR, cy + sin * innerR),
+                    new Point(cx + cos * outerR, cy + sin * outerR));
             }
-            else
-            {
-                // Shadow cutout glides diagonally off the upper-right face of the moon
-                double dx = Lerp(4.1, 14.2, moonPhase) * s;
-                double dy = Lerp(3.5, 12.4, moonPhase) * s;
-                double shadowR = Lerp(6.0, 3.4, moonPhase) * s;
-                var shadowDisc = new EllipseGeometry(new Rect(cx + dx - shadowR, cy - dy - shadowR, shadowR * 2, shadowR * 2));
-                var crescent = new CombinedGeometry(GeometryCombineMode.Exclude, fullDisc, shadowDisc);
-                context.DrawGeometry(fill, pen, crescent);
-            }
+        }
+    }
+
+    private void RenderMoon(DrawingContext context, IBrush stroke, Pen pen, double cx, double cy, double s)
+    {
+        double p = hoverProgress;
+        double tiltDeg = Lerp(0.0, -10.0, p);
+        double moonScale = Lerp(1.0, 1.04, p);
+
+        double mcx = cx - 0.5 * s;
+        double mcy = cy + 0.4 * s;
+        double moonR = 7.1 * s;
+        double shadowR = 5.7 * s;
+
+        var fullDisc = new EllipseGeometry(new Rect(mcx - moonR, mcy - moonR, moonR * 2, moonR * 2));
+        var shadowDisc = new EllipseGeometry(new Rect(mcx + 3.8 * s - shadowR, mcy - 3.5 * s - shadowR, shadowR * 2, shadowR * 2));
+        var crescent = new CombinedGeometry(GeometryCombineMode.Exclude, fullDisc, shadowDisc);
+
+        IBrush? fill = null;
+        if (stroke is ISolidColorBrush scb)
+        {
+            byte alpha = (byte)Math.Clamp((int)Math.Round(Lerp(0.06, 0.16, p) * 255), 0, 255);
+            fill = new SolidColorBrush(Color.FromArgb(alpha, scb.Color.R, scb.Color.G, scb.Color.B));
+        }
+
+        using (context.PushTransform(Matrix.CreateTranslation(-mcx, -mcy)
+                                   * Matrix.CreateScale(moonScale, moonScale)
+                                   * Matrix.CreateRotation(tiltDeg * Math.PI / 180.0)
+                                   * Matrix.CreateTranslation(mcx, mcy)))
+        {
+            context.DrawGeometry(fill, pen, crescent);
+        }
+
+        if (p > 0.01)
+        {
+            double t1 = Math.Clamp((p - 0.05) / 0.85, 0, 1);
+            double s1 = animatingForward ? EaseOutBack(t1, 1.5) : EaseOutCubic(t1);
+            DrawSparkle(context, stroke, cx + 4.3 * s, cy - 4.1 * s, 2.65 * s * Math.Max(0, s1), Lerp(-20.0, 0.0, t1), t1);
+
+            double t2 = Math.Clamp((p - 0.22) / 0.78, 0, 1);
+            double s2 = animatingForward ? EaseOutBack(t2, 1.5) : EaseOutCubic(t2);
+            DrawSparkle(context, stroke, cx + 6.7 * s, cy - 1.0 * s, 1.55 * s * Math.Max(0, s2), Lerp(24.0, 0.0, t2), t2 * 0.88);
+        }
+    }
+
+    private static void DrawSparkle(DrawingContext context, IBrush brush, double x, double y, double radius, double angleDeg, double opacity)
+    {
+        if (radius <= 0.15 || opacity <= 0.02) return;
+
+        IBrush starBrush = brush;
+        if (brush is ISolidColorBrush scb)
+        {
+            byte alpha = (byte)Math.Clamp((int)Math.Round(scb.Color.A * opacity), 0, 255);
+            starBrush = new SolidColorBrush(Color.FromArgb(alpha, scb.Color.R, scb.Color.G, scb.Color.B));
+        }
+
+        var geo = new StreamGeometry();
+        using (var ctx = geo.Open())
+        {
+            ctx.BeginFigure(new Point(0, -radius), true);
+            ctx.QuadraticBezierTo(new Point(0, 0), new Point(radius, 0));
+            ctx.QuadraticBezierTo(new Point(0, 0), new Point(0, radius));
+            ctx.QuadraticBezierTo(new Point(0, 0), new Point(-radius, 0));
+            ctx.QuadraticBezierTo(new Point(0, 0), new Point(0, -radius));
+            ctx.EndFigure(true);
+        }
+
+        using (context.PushTransform(Matrix.CreateRotation(angleDeg * Math.PI / 180.0)
+                                   * Matrix.CreateTranslation(x, y)))
+        {
+            context.DrawGeometry(starBrush, null, geo);
         }
     }
 
     private static double Lerp(double a, double b, double t) => a + (b - a) * t;
     private static double EaseOutCubic(double t) => 1.0 - Math.Pow(1.0 - t, 3);
-    private static double EaseInOutCubic(double t) => t < 0.5 ? 4 * t * t * t : 1.0 - Math.Pow(-2 * t + 2, 3) / 2.0;
+    private static double EaseOutBack(double t, double overshoot = 1.4)
+    {
+        double c3 = overshoot + 1.0;
+        double u = t - 1.0;
+        return 1.0 + c3 * u * u * u + overshoot * u * u;
+    }
 }
 
 /// <summary>

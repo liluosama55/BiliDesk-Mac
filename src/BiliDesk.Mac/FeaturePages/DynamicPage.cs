@@ -38,16 +38,11 @@ public sealed partial class FeaturePages
     {
         var btn = new Button
         {
-            Width = 38,
-            Height = 38,
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(0),
-            BorderThickness = new Thickness(0),
-            Background = Brushes.Transparent,
             HorizontalContentAlignment = HorizontalAlignment.Center,
             VerticalContentAlignment = VerticalAlignment.Center,
             Content = MakeDynIcon(iconGeom, 17, 1.75)
         };
+        btn.Classes.Add("floating-square-btn");
         btn[!TemplatedControl.ForegroundProperty] = new DynamicResourceExtension(accentTintKey ?? "HeadingBrush");
         ToolTip.SetTip(btn, tip);
         bool running = false;

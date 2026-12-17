@@ -114,6 +114,20 @@ public static class MacTheme
         authorNavHover.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, new DynamicResourceExtension("NavHoverBackground")));
         app.Styles.Add(authorNavHover);
 
+        var floatingSqStyle = new Style(x => x.OfType<Button>().Class("floating-square-btn"));
+        floatingSqStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(10)));
+        floatingSqStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
+        floatingSqStyle.Setters.Add(new Setter(TemplatedControl.BackgroundProperty, Brushes.Transparent));
+        floatingSqStyle.Setters.Add(new Setter(TemplatedControl.PaddingProperty, new Thickness(0)));
+        floatingSqStyle.Setters.Add(new Setter(Avalonia.Layout.Layoutable.HorizontalAlignmentProperty, Avalonia.Layout.HorizontalAlignment.Stretch));
+        floatingSqStyle.Setters.Add(new Setter(Avalonia.Layout.Layoutable.VerticalAlignmentProperty, Avalonia.Layout.VerticalAlignment.Stretch));
+        floatingSqStyle.Setters.Add(new Setter(Avalonia.Input.InputElement.CursorProperty, new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)));
+        app.Styles.Add(floatingSqStyle);
+
+        var floatingSqPressed = new Style(x => x.OfType<Button>().Class("floating-square-btn").Class(":pressed"));
+        floatingSqPressed.Setters.Add(new Setter(Visual.RenderTransformProperty, null));
+        app.Styles.Add(floatingSqPressed);
+
         var partitionItemStyle = new Style(x => x.OfType<Button>().Class("partition-item"));
         partitionItemStyle.Setters.Add(new Setter(TemplatedControl.CornerRadiusProperty, new CornerRadius(6)));
         partitionItemStyle.Setters.Add(new Setter(TemplatedControl.BorderThicknessProperty, new Thickness(0)));
