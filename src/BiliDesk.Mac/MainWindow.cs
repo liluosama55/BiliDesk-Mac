@@ -2696,28 +2696,153 @@ public sealed class MainWindow : Window
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
             var found = await new MacUpdateService(http).CheckAsync(settings.MacUpdateRepository, settings.MacUpdateChannel);
             if (closed || !found.Available || found.Version == settings.SkippedVersion || found.ReleaseUrl is null) return;
-            var prompt = new Window { Title = "发现新版本", Width = 540, Height = 420, MinWidth = 440, MinHeight = 300, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-            var header = new StackPanel { Spacing = 4 };
-            header.Children.Add(Text($"发现 BiliDesk for Mac {found.Version}", 18, true));
-            string metaLine = $"当前版本 {MacUpdateService.CurrentVersion}";
-            if (!string.IsNullOrWhiteSpace(found.PublishedAt) && DateTimeOffset.TryParse(found.PublishedAt, out var pub))
-                metaLine += $" · 发布于 {pub.ToLocalTime():yyyy-MM-dd HH:mm}";
-            header.Children.Add(Text(metaLine, 12));
-
-            string notesText = string.IsNullOrWhiteSpace(found.ReleaseNotes) ? found.Message : found.ReleaseNotes.Trim();
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
-            var skip = new Button { Content = "跳过此版本" }; skip.Click += (_, _) => { settings.SkippedVersion = found.Version; settings.Save(); prompt.Close(); };
-            var later = new Button { Content = "以后再说" }; later.Click += (_, _) => prompt.Close();
-            var open = new Button { Content = "打开 GitHub 发布页" }; open.Classes.Add("accent-btn"); open.Click += (_, _) => { Process.Start(new ProcessStartInfo(found.ReleaseUrl) { UseShellExecute = true }); prompt.Close(); };
-            btns.Children.Add(skip); btns.Children.Add(later); btns.Children.Add(open);
-
-            BuildAnnouncement(prompt, header, notesText, btns);
-            await prompt.ShowDialog(this);
+            await ShowUpdatePrompt(this, found, showSkipButton: true);
         }
         catch (Exception ex) { CoreDiagnostics.ReportError(ex); }
     }
 
-    private static SelectableTextBlock BuildAnnouncement(Window prompt, StackPanel header, string notesText, StackPanel btns)
+    internal static Task ShowUpdatePrompt(Window owner, MacUpdateResult found, bool showSkipButton = true)
+    {
+        var settings = SettingsStore.Instance;
+        var prompt = new Window { Title = "发现新版本", Width = 560, Height = 460, MinWidth = 460, MinHeight = 340, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var header = new StackPanel { Spacing = 4 };
+        header.Children.Add(Text($"发现 BiliDesk for Mac {found.Version}", 18, true));
+        string metaLine = $"当前版本 {MacUpdateService.CurrentVersion}";
+        if (!string.IsNullOrWhiteSpace(found.PublishedAt) && DateTimeOffset.TryParse(found.PublishedAt, out var pub))
+            metaLine += $" · 发布于 {pub.ToLocalTime():yyyy-MM-dd HH:mm}";
+        if (found.AssetSize is long sz && sz > 0)
+            metaLine += $" · {MacUpdateDownloader.FormatBytes(sz)}";
+        header.Children.Add(Text(metaLine, 12));
+
+        string notesText = string.IsNullOrWhiteSpace(found.ReleaseNotes) ? found.Message : found.ReleaseNotes.Trim();
+
+        // In-app download progress panel
+        var progressBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = 0, Height = 6, IsIndeterminate = false };
+        var progressLabel = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        progressLabel[!TextBlock.ForegroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("MutedBrush");
+        var downloadPanel = new StackPanel { Spacing = 6, IsVisible = false };
+        downloadPanel.Children.Add(progressBar);
+        downloadPanel.Children.Add(progressLabel);
+
+        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        CancellationTokenSource? downloadCts = null;
+        string? downloadedPath = null;
+
+        if (showSkipButton)
+        {
+            var skip = new Button { Content = "跳过此版本" };
+            skip.Click += (_, _) => { settings.SkippedVersion = found.Version; settings.Save(); prompt.Close(); };
+            btns.Children.Add(skip);
+        }
+
+        if (!string.IsNullOrWhiteSpace(found.ReleaseUrl))
+        {
+            var openPage = new Button { Content = "打开发布页" };
+            openPage.Click += (_, _) => Process.Start(new ProcessStartInfo(found.ReleaseUrl) { UseShellExecute = true });
+            btns.Children.Add(openPage);
+        }
+
+        var revealBtn = new Button { Content = "在 Finder 中显示", IsVisible = false };
+        revealBtn.Click += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(downloadedPath) && File.Exists(downloadedPath))
+                Process.Start(new ProcessStartInfo("open") { ArgumentList = { "-R", downloadedPath }, UseShellExecute = false });
+        };
+        btns.Children.Add(revealBtn);
+
+        var later = new Button { Content = showSkipButton ? "以后再说" : "关闭" };
+        later.Click += (_, _) => prompt.Close();
+        btns.Children.Add(later);
+
+        if (!string.IsNullOrWhiteSpace(found.AssetDownloadUrl))
+        {
+            var actionBtn = new Button { Content = "下载安装包" };
+            actionBtn.Classes.Add("accent-btn");
+            actionBtn.Click += async (_, _) =>
+            {
+                if (!string.IsNullOrWhiteSpace(downloadedPath) && File.Exists(downloadedPath))
+                {
+                    Process.Start(new ProcessStartInfo("open") { ArgumentList = { downloadedPath }, UseShellExecute = false });
+                    return;
+                }
+                if (downloadCts is not null)
+                {
+                    downloadCts.Cancel();
+                    return;
+                }
+
+                var cts = new CancellationTokenSource();
+                downloadCts = cts;
+                downloadPanel.IsVisible = true;
+                revealBtn.IsVisible = false;
+                actionBtn.Content = "取消下载";
+                progressBar.IsIndeterminate = true;
+                progressLabel.Text = "正在连接 GitHub 下载安装包…";
+
+                try
+                {
+                    var path = await MacUpdateDownloader.DownloadAsync(found, p =>
+                    {
+                        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                        {
+                            if (p.TotalBytes is long tot && tot > 0)
+                            {
+                                progressBar.IsIndeterminate = false;
+                                progressBar.Value = Math.Clamp(p.BytesReceived * 100.0 / tot, 0, 100);
+                                var speedPart = p.BytesPerSecond > 0 ? $" · {MacUpdateDownloader.FormatBytes((long)p.BytesPerSecond)}/s" : "";
+                                var etaPart = MacUpdateDownloader.FormatEta(p.Remaining);
+                                if (!string.IsNullOrEmpty(etaPart)) etaPart = " · " + etaPart;
+                                progressLabel.Text = $"{p.Phase}：{MacUpdateDownloader.FormatBytes(p.BytesReceived)} / {MacUpdateDownloader.FormatBytes(tot)}{speedPart}{etaPart}";
+                            }
+                            else
+                            {
+                                progressBar.IsIndeterminate = true;
+                                var speedPart = p.BytesPerSecond > 0 ? $" · {MacUpdateDownloader.FormatBytes((long)p.BytesPerSecond)}/s" : "";
+                                progressLabel.Text = $"{p.Phase}：{MacUpdateDownloader.FormatBytes(p.BytesReceived)}{speedPart}";
+                            }
+                        });
+                    }, cts.Token);
+
+                    downloadedPath = path;
+                    progressBar.IsIndeterminate = false;
+                    progressBar.Value = 100;
+                    progressLabel.Text = $"下载完成并已就绪：{path}";
+                    actionBtn.Content = "打开安装包";
+                    revealBtn.IsVisible = true;
+                }
+                catch (OperationCanceledException)
+                {
+                    progressBar.IsIndeterminate = false;
+                    progressBar.Value = 0;
+                    progressLabel.Text = "已取消下载并清理临时文件。";
+                    actionBtn.Content = "下载安装包";
+                }
+                catch (Exception ex)
+                {
+                    progressBar.IsIndeterminate = false;
+                    progressBar.Value = 0;
+                    progressLabel.Text = $"下载失败：{ex.Message}（可点击「打开发布页」手动下载）";
+                    actionBtn.Content = "重试下载";
+                }
+                finally
+                {
+                    downloadCts = null;
+                    cts.Dispose();
+                }
+            };
+            btns.Children.Add(actionBtn);
+        }
+
+        prompt.Closing += (_, _) => { try { downloadCts?.Cancel(); } catch { } };
+
+        var footer = new StackPanel { Spacing = 10 };
+        footer.Children.Add(downloadPanel);
+        footer.Children.Add(btns);
+        BuildAnnouncement(prompt, header, notesText, footer);
+        return prompt.ShowDialog(owner);
+    }
+
+    private static SelectableTextBlock BuildAnnouncement(Window prompt, StackPanel header, string notesText, Control footer)
     {
         var body = new SelectableTextBlock { Text = notesText, FontSize = 13, TextWrapping = TextWrapping.Wrap, LineHeight = 20 };
         var notesBox = new Border
@@ -2733,7 +2858,7 @@ public sealed class MainWindow : Window
         var layout = new Grid { RowDefinitions = new RowDefinitions("Auto,*,Auto"), Margin = new Thickness(22, 18), RowSpacing = 12 };
         layout.Children.Add(header);
         Grid.SetRow(notesBox, 1); layout.Children.Add(notesBox);
-        Grid.SetRow(btns, 2); layout.Children.Add(btns);
+        Grid.SetRow(footer, 2); layout.Children.Add(footer);
         prompt.Content = MacTheme.WrapDialog(prompt, layout, "更新公告");
         return body;
     }
@@ -2751,8 +2876,9 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 日/夜主题切换图标动效重制：浅色模式月亮改为「弯月微倾 + 右上角双四角星芒绽放」，告别原先悬停退化成纯圆的观感；深色模式太阳改为「轻转 45° + 八芒微弹舒展 + 暖金中心光晕」，动效更克制细腻。\n\n" +
-            "• 悬浮按钮按压细节修复：修复右下角悬浮快捷按钮（含主页与动态页）长按时因默认缩放导致按压背景与外框之间出现边缘白缝的问题，统一圆角与边框视觉。";
+            "• 播放器底部迷你进度条与章节刻度增强：控制栏自动收起时在视频最底边保留一条细进度线（含缓冲、SponsorBlock 片段与双色高对比章节刻度，自动过滤重叠刻度），鼠标移动唤出控制栏后自动隐去。\n\n" +
+            "• 播放器主题升级：原「播放器控制栏配色」更名为「播放器主题」并移入「通用 → 外观与布局」（默认跟随应用主题）；浅色视频边带与听视频画布调整为压暗中性白 #E5E5E5；播放器右上角新增太阳/月亮一键切换按钮，实时生效并同步写回设置。\n\n" +
+            "• 应用内更新下载：检查更新弹窗支持直接流式下载 Mac 安装包（实时显示下载速度、进度与剩余时间，支持随时取消并清理临时文件、自动核对 SHA256，完成后一键打开安装包或在 Finder 中显示）。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {

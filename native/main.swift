@@ -430,11 +430,16 @@ final class BiliProgressBarView: NSView {
             NSBezierPath(roundedRect: progRect, xRadius: r, yRadius: r).fill()
         }
 
-        // Chapter ticks
-        if !chapterMarks.isEmpty {
-            NSColor.black.withAlphaComponent(0.55).setFill()
-            for mark in chapterMarks where mark > 0.005 && mark < 0.995 {
-                NSRect(x: round(w * CGFloat(mark)) - 0.75, y: trackY, width: 1.5, height: trackH).fill()
+        // Chapter ticks (enhanced dual-contrast notches with minimum spacing)
+        let tickXs = Self.computeChapterTickPositions(marks: chapterMarks, width: w, minGap: 6.0)
+        if !tickXs.isEmpty {
+            let tickH = active ? trackH + 2.0 : trackH + 1.0
+            let tickY = trackY - (tickH - trackH) / 2.0
+            for x in tickXs {
+                NSColor.black.withAlphaComponent(0.72).setFill()
+                NSRect(x: x - 1.25, y: tickY, width: 2.5, height: tickH).fill()
+                NSColor.white.withAlphaComponent(0.92).setFill()
+                NSRect(x: x - 0.5, y: tickY, width: 1.0, height: tickH).fill()
             }
         }
 
@@ -457,6 +462,81 @@ final class BiliProgressBarView: NSView {
             let ring = NSBezierPath(ovalIn: thumbRect.insetBy(dx: 0.75, dy: 0.75))
             ring.lineWidth = 1.8
             ring.stroke()
+        }
+    }
+
+    static func computeChapterTickPositions(marks: [Double], width: CGFloat, minGap: CGFloat = 6.0) -> [CGFloat] {
+        guard marks.count >= 2, width > 4 else { return [] }
+        var result: [CGFloat] = []
+        var lastX: CGFloat = -.greatestFiniteMagnitude
+        for mark in marks {
+            guard mark.isFinite, mark > 0.002, mark < 0.998 else { continue }
+            let x = round(width * CGFloat(mark))
+            if x - lastX < minGap { continue }
+            lastX = x
+            result.append(x)
+        }
+        return result
+    }
+}
+
+final class BiliMiniProgressBarView: NSView {
+    var progress: Double = 0 { didSet { if abs(progress - oldValue) > 0.0002 { needsDisplay = true } } }
+    var buffered: Double = 0 { didSet { if abs(buffered - oldValue) > 0.001 { needsDisplay = true } } }
+    var sponsorRanges: [(start: Double, end: Double)] = [] { didSet { needsDisplay = true } }
+    var chapterMarks: [Double] = [] { didSet { needsDisplay = true } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 4, h > 0 else { return }
+
+        // Subtle dark backing so the slim bar remains legible on bright scenes too
+        NSColor.black.withAlphaComponent(0.28).setFill()
+        NSRect(x: 0, y: 0, width: w, height: h).fill()
+
+        let barH: CGFloat = min(h, 3.0)
+        NSColor.white.withAlphaComponent(0.24).setFill()
+        NSRect(x: 0, y: 0, width: w, height: barH).fill()
+
+        let bufClamped = min(1, max(0, buffered))
+        if bufClamped > 0.001 {
+            NSColor.white.withAlphaComponent(0.42).setFill()
+            NSRect(x: 0, y: 0, width: w * CGFloat(bufClamped), height: barH).fill()
+        }
+
+        if !sponsorRanges.isEmpty {
+            NSColor(srgbRed: 0.18, green: 0.80, blue: 0.44, alpha: 0.82).setFill()
+            for seg in sponsorRanges {
+                let s = min(1, max(0, seg.start))
+                let e = min(1, max(s, seg.end))
+                let segW = max(2, w * CGFloat(e - s))
+                NSRect(x: w * CGFloat(s), y: 0, width: segW, height: barH).fill()
+            }
+        }
+
+        let progClamped = min(1, max(0, progress))
+        if progClamped > 0.0005 {
+            NSColor(srgbRed: 0.984, green: 0.447, blue: 0.600, alpha: 0.96).setFill()
+            NSRect(x: 0, y: 0, width: w * CGFloat(progClamped), height: barH).fill()
+        }
+
+        let tickXs = BiliProgressBarView.computeChapterTickPositions(marks: chapterMarks, width: w, minGap: 6.0)
+        if !tickXs.isEmpty {
+            for x in tickXs {
+                NSColor.black.withAlphaComponent(0.75).setFill()
+                NSRect(x: x - 1.0, y: 0, width: 2.0, height: h).fill()
+                NSColor.white.withAlphaComponent(0.92).setFill()
+                NSRect(x: x - 0.5, y: 0, width: 1.0, height: h).fill()
+            }
         }
     }
 }
@@ -755,6 +835,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var picker: NSView?
     let sidebar = NSVisualEffectView()
     let edgeToggle = NSButton(title: "", target: nil, action: nil)
+    let playerThemeButton = NSButton(title: "", target: nil, action: nil)
+    let miniProgressBar = BiliMiniProgressBarView(frame: .zero)
+    var currentChromeIsLight = false
     let drawerTabs = NSSegmentedControl(labels: ["简介", "评论", "选集"], trackingMode: .selectOne, target: nil, action: nil)
     let detailPanel = DetailPanelView(frame: .zero)
     let commentsPanel = CommentsPanelView(frame: .zero)
@@ -997,6 +1080,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         progressBar.buffered = 0
         progressBar.sponsorRanges = []
         progressBar.chapterMarks = []
+        miniProgressBar.progress = 0
+        miniProgressBar.buffered = 0
+        miniProgressBar.sponsorRanges = []
+        miniProgressBar.chapterMarks = []
         lastPlayIconPlaying = nil
         videoShotTask?.cancel(); videoShot = nil; spriteCache = [:]; spriteLoading = []; hoverPreviewPill.isHidden = true
         layoutPlayer()
@@ -1246,6 +1333,21 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         edgeToggle.imagePosition = .imageOnly
         edgeToggle.toolTip = "展开侧栏"; edgeToggle.setButtonType(.momentaryPushIn)
         content.addSubview(edgeToggle)
+
+        playerThemeButton.target = self; playerThemeButton.action = #selector(togglePlayerTheme)
+        playerThemeButton.bezelStyle = .regularSquare
+        playerThemeButton.wantsLayer = true; playerThemeButton.layer?.cornerRadius = 10
+        playerThemeButton.isBordered = false; playerThemeButton.appearance = NSAppearance(named: .darkAqua)
+        playerThemeButton.layer?.backgroundColor = NSColor(calibratedWhite: 0.1, alpha: 0.72).cgColor
+        playerThemeButton.layer?.borderWidth = 0.75
+        playerThemeButton.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        playerThemeButton.contentTintColor = .white
+        playerThemeButton.imagePosition = .imageOnly
+        playerThemeButton.setButtonType(.momentaryPushIn)
+        content.addSubview(playerThemeButton)
+
+        miniProgressBar.isHidden = true
+        content.addSubview(miniProgressBar)
 
         styleCapsuleButton(playPauseButton, title: "", symbol: "play.fill", tooltip: "播放 / 暂停（Space）")
         playPauseButton.target = self; playPauseButton.action = #selector(togglePlayPause)
@@ -1773,22 +1875,53 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         default:
             isLight = false
         }
+        currentChromeIsLight = isLight
         let targetAppearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
         window.appearance = targetAppearance
         toolbarContainer.appearance = targetAppearance
         sidebar.appearance = targetAppearance
         edgeToggle.appearance = targetAppearance
+        playerThemeButton.appearance = targetAppearance
         statusPill.appearance = targetAppearance
         volumeOsd.appearance = targetAppearance
         sponsorPill.appearance = targetAppearance
         let backdrop = isLight
-            ? NSColor(srgbRed: 0.949, green: 0.941, blue: 0.922, alpha: 1.0) // #F2F0EB eye-friendly warm white
+            ? NSColor(srgbRed: 229.0 / 255.0, green: 229.0 / 255.0, blue: 229.0 / 255.0, alpha: 1.0) // #E5E5E5 neutral dimmed white
             : NSColor.black
         listenOverlay.appearance = targetAppearance
         listenOverlay.layer?.backgroundColor = (isLight ? backdrop : NSColor(white: 0.07, alpha: 1)).cgColor
         listenTitleLabel.textColor = .labelColor
         window.backgroundColor = backdrop
         window.contentView?.layer?.backgroundColor = backdrop.cgColor
+        updatePlayerThemeButtonStyle()
+    }
+
+    private func updatePlayerThemeButtonStyle() {
+        let symbol = currentChromeIsLight ? "moon.stars" : "sun.max"
+        let tip = currentChromeIsLight ? "切换到深色播放器主题" : "切换到浅色播放器主题"
+        playerThemeButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        playerThemeButton.toolTip = tip
+        playerThemeButton.layer?.backgroundColor = (currentChromeIsLight
+            ? NSColor(calibratedWhite: 0.96, alpha: 0.86)
+            : NSColor(calibratedWhite: 0.1, alpha: 0.72)).cgColor
+        playerThemeButton.layer?.borderColor = (currentChromeIsLight
+            ? NSColor.black.withAlphaComponent(0.14)
+            : NSColor.white.withAlphaComponent(0.16)).cgColor
+        playerThemeButton.contentTintColor = currentChromeIsLight ? NSColor(calibratedWhite: 0.16, alpha: 1) : .white
+    }
+
+    @objc func togglePlayerTheme() {
+        let nextLight = !currentChromeIsLight
+        let nextMode = nextLight ? "light" : "dark"
+        applyChromeTheme(nextMode)
+        setStatus(nextLight ? "播放器主题：浅色" : "播放器主题：深色")
+        skipToastUntil = Date().addingTimeInterval(2.0)
+        if descriptor?.bridgeUrl != nil {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = try? await self.bridgeRequest(path: "player-theme", body: ["mode": nextMode])
+            }
+        }
     }
 
     private func reloadSponsorSegments(version: Int) {
@@ -1997,24 +2130,34 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         if dur.isFinite && dur > 0 {
             if !progressBar.isScrubbing {
                 let clampedCur = cur.isFinite ? max(0, min(dur, cur)) : 0
-                progressBar.progress = clampedCur / dur
+                let frac = clampedCur / dur
+                progressBar.progress = frac
+                miniProgressBar.progress = frac
                 setTimeLabel("\(formatDuration(clampedCur)) / \(formatDuration(dur))")
             }
             if let item = player.currentItem {
                 let bufEnd = bufferedEnd(item, at: player.currentTime())
                 if bufEnd.isFinite {
-                    progressBar.buffered = min(1, max(0, bufEnd / dur))
+                    let bfrac = min(1, max(0, bufEnd / dur))
+                    progressBar.buffered = bfrac
+                    miniProgressBar.buffered = bfrac
                 }
             }
             if progressBar.sponsorRanges.count != sponsorSegments.count {
-                progressBar.sponsorRanges = sponsorSegments.map { (max(0, min(1, $0.start / dur)), max(0, min(1, $0.end / dur))) }
+                let ranges = sponsorSegments.map { (max(0, min(1, $0.start / dur)), max(0, min(1, $0.end / dur))) }
+                progressBar.sponsorRanges = ranges
+                miniProgressBar.sponsorRanges = ranges
             }
             if progressBar.chapterMarks.count != chapters.count {
-                progressBar.chapterMarks = chapters.map { max(0, min(1, Double($0.fromMs) / 1000.0 / dur)) }
+                let marks = chapters.map { max(0, min(1, Double($0.fromMs) / 1000.0 / dur)) }
+                progressBar.chapterMarks = marks
+                miniProgressBar.chapterMarks = marks
             }
         } else if !progressBar.isScrubbing {
             progressBar.progress = 0
             progressBar.buffered = 0
+            miniProgressBar.progress = 0
+            miniProgressBar.buffered = 0
             setTimeLabel("00:00 / 00:00")
         }
     }
@@ -3575,6 +3718,13 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         liveChatButton.contentTintColor = liveDrawerActive ? pink : NSColor.white.withAlphaComponent(0.92)
         liveChatButton.layer?.backgroundColor = liveDrawerActive ? pink.withAlphaComponent(0.22).cgColor : NSColor.clear.cgColor
         progressBar.isHidden = classic || isLiveMode
+        let showMiniProgress = !classic && !systemControls && chromeHidden && !isLiveMode && listenOverlay.isHidden
+        miniProgressBar.isHidden = !showMiniProgress
+        miniProgressBar.frame = NSRect(x: 0, y: 0, width: videoWidth, height: 3.5)
+
+        let showThemeBtn = !systemControls && (!chromeHidden || !listenOverlay.isHidden)
+        playerThemeButton.isHidden = !showThemeBtn
+        playerThemeButton.frame = NSRect(x: max(12, videoWidth - 40), y: max(12, bounds.height - 40), width: 28, height: 28)
 
         listenOverlay.frame = view.bounds
         let compactListen = view.bounds.height < 340
@@ -5356,6 +5506,13 @@ MainActor.assumeIsolated {
         let sleepActive = delegate.sleepDeadline != nil && !delegate.sleepTimerButton.title.isEmpty
         delegate.cancelSleepTimer(showToast: false)
         checks["sleepTimerWorks"] = sleepActive && delegate.sleepDeadline == nil && delegate.sleepTimerButton.title == "定时"
+        let filteredTicks = BiliProgressBarView.computeChapterTickPositions(marks: [0.0, 0.25, 0.251, 0.6, 1.0], width: 1000, minGap: 6.0)
+        checks["chapterTickFiltering"] = filteredTicks.count == 2 && abs(filteredTicks[0] - 250) < 1 && abs(filteredTicks[1] - 600) < 1
+        let wasLight = delegate.currentChromeIsLight
+        delegate.togglePlayerTheme()
+        let toggledLight = delegate.currentChromeIsLight
+        delegate.togglePlayerTheme()
+        checks["playerThemeToggleWorks"] = (toggledLight != wasLight) && (delegate.currentChromeIsLight == wasLight) && (delegate.playerThemeButton.image != nil)
         let tsView = TimestampTextView(text: "空降 01:23 和 1:02:35", maxSeconds: 7200, onSeek: nil)
         checks["timestampTextSafe"] = tsView.string.contains("01:23")
         for turn in 1...4 {
@@ -5373,9 +5530,11 @@ MainActor.assumeIsolated {
             RunLoop.main.run(until: Date().addingTimeInterval(delegate.chromeHideDelay + 0.25))
             checks["idleHidden\(fullscreen)"] = delegate.chromeHidden && delegate.toolbar.isHidden
                 && delegate.toolbarContainer.isHidden && !delegate.sidebar.isHidden && delegate.view.frame.minY == 0
+                && !delegate.miniProgressBar.isHidden && delegate.miniProgressBar.frame.minY == 0
             delegate.showChromeAndScheduleHide()
             checks["activityRestores\(fullscreen)"] = !delegate.chromeHidden && !delegate.toolbar.isHidden
                 && !delegate.toolbarContainer.isHidden && !delegate.sidebar.isHidden && delegate.view.frame.minY == 0
+                && delegate.miniProgressBar.isHidden
             delegate.closePicker()
             checks["drawerClosed\(fullscreen)"] = delegate.sidebar.isHidden
                 && abs(delegate.view.frame.width - delegate.window.contentView!.bounds.width) < 1

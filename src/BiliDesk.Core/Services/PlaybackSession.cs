@@ -556,6 +556,18 @@ public sealed class PlaybackBridge : IDisposable
                 SettingsStore.Instance.SaveDebounced();
                 result = new { ok = true, volume = vol };
             }
+            else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/player-theme") {
+                if (r.ContentLength64 < 0 || r.ContentLength64 > 512) throw new ArgumentException("主题请求长度错误");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                var bytes = new byte[(int)r.ContentLength64]; await r.InputStream.ReadExactlyAsync(bytes, timeout.Token);
+                using var body = JsonDocument.Parse(bytes);
+                var mode = body.RootElement.GetProperty("mode").GetString()?.Trim().ToLowerInvariant();
+                if (mode is not ("light" or "dark")) throw new ArgumentException("播放器主题仅支持 light 或 dark");
+                SettingsStore.Instance.PlayerChromeTheme = mode == "light" ? PlayerChromeThemeMode.Light : PlayerChromeThemeMode.Dark;
+                SettingsStore.Instance.Save();
+                SettingsStore.Instance.NotifyPlayerChromeChanged();
+                result = new { ok = true, mode };
+            }
             else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/danmaku-settings") {
                 var s = SettingsStore.Instance;
                 result = new {

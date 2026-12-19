@@ -149,6 +149,30 @@ public sealed class SettingsView : Grid
             MacTheme.Apply();
         };
 
+        // Player Theme (renamed from 播放器控制栏配色 & moved into General -> Appearance)
+        var playerThemeCombo = new ComboBox
+        {
+            ItemsSource = new[] { "跟随应用主题", "始终深色", "始终浅色" },
+            SelectedIndex = (int)s.PlayerChromeTheme,
+            MinWidth = 150
+        };
+        bool syncingPlayerTheme = false;
+        playerThemeCombo.SelectionChanged += (_, _) =>
+        {
+            if (syncingPlayerTheme || playerThemeCombo.SelectedIndex < 0) return;
+            s.PlayerChromeTheme = (PlayerChromeThemeMode)Math.Clamp(playerThemeCombo.SelectedIndex, 0, 2);
+            s.Save();
+            s.NotifyPlayerChromeChanged();
+        };
+        void OnPlayerChromeChanged() => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            syncingPlayerTheme = true;
+            try { playerThemeCombo.SelectedIndex = Math.Clamp((int)s.PlayerChromeTheme, 0, 2); }
+            finally { syncingPlayerTheme = false; }
+        });
+        playerThemeCombo.AttachedToVisualTree += (_, _) => s.PlayerChromeChanged += OnPlayerChromeChanged;
+        playerThemeCombo.DetachedFromVisualTree += (_, _) => s.PlayerChromeChanged -= OnPlayerChromeChanged;
+
         // Accent presets + system follow + custom HEX
         var accentRow = new StackPanel { Spacing = 8 };
         var swatchWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
@@ -383,7 +407,8 @@ public sealed class SettingsView : Grid
         };
         root.Children.Add(SectionCard("外观与布局",
             SettingRow("骨架屏动效", "控制首屏加载时的明暗变化", skeleton),
-            SettingRow("深浅色主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
+            SettingRow("应用主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
+            SettingRow("播放器主题", "控制栏、弹层、提示气泡、视频边带与听视频画布配色（浅色采用压暗中性白 #E5E5E5，播放器右上角也可一键切换）", playerThemeCombo),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
             SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
@@ -474,20 +499,6 @@ public sealed class SettingsView : Grid
         var cloudHistory = new ToggleSwitch { IsChecked = s.MacReportCloudHistory, OnContent = "开", OffContent = "关" };
         cloudHistory.IsCheckedChanged += (_, _) => { s.MacReportCloudHistory = cloudHistory.IsChecked == true; s.Save(); };
 
-        var chromeThemeCombo = new ComboBox
-        {
-            ItemsSource = new[] { "跟随主题", "始终深色", "始终浅色" },
-            SelectedIndex = (int)s.PlayerChromeTheme,
-            MinWidth = 140
-        };
-        chromeThemeCombo.SelectionChanged += (_, _) =>
-        {
-            if (chromeThemeCombo.SelectedIndex < 0) return;
-            s.PlayerChromeTheme = (PlayerChromeThemeMode)Math.Clamp(chromeThemeCombo.SelectedIndex, 0, 2);
-            s.Save();
-            s.NotifyPlayerChromeChanged();
-        };
-
         var autoOpenComments = new ToggleSwitch { IsChecked = s.AutoOpenCommentsOnPlay, OnContent = "开", OffContent = "关" };
         autoOpenComments.IsCheckedChanged += (_, _) => { s.AutoOpenCommentsOnPlay = autoOpenComments.IsChecked == true; s.Save(); };
 
@@ -530,7 +541,6 @@ public sealed class SettingsView : Grid
             SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
             SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
             SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
-            SettingRow("播放器控制栏配色", "控制栏、弹层与边带底色（浅色使用护眼暖白 #F2F0EB，新开播放器生效）", chromeThemeCombo),
             SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
             SettingRow("打开视频时默认展开评论区", "开启后，每次进入视频播放器时自动打开右侧评论区", autoOpenComments),
             SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
@@ -842,7 +852,12 @@ public sealed class SettingsView : Grid
                 var found = await new MacUpdateService(http).CheckAsync(s.MacUpdateRepository, s.MacUpdateChannel);
                 updateStatus.Text = found.Message;
                 if (found.Available && found.ReleaseUrl is not null)
-                    _toast?.Invoke($"发现新版本 {found.Version}，可前往 GitHub 下载");
+                {
+                    if (OwnerWindow is { } owner)
+                        await MainWindow.ShowUpdatePrompt(owner, found, showSkipButton: false);
+                    else
+                        _toast?.Invoke($"发现新版本 {found.Version}，可前往 GitHub 下载");
+                }
             }
             catch (Exception ex) { updateStatus.Text = "检查失败：" + ex.Message; }
             finally { checkBtn.IsEnabled = true; }

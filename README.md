@@ -3,9 +3,9 @@
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 > 每三天对齐一次上游仓库，同时修复一些我自己测试出来的bug和优化体验
 
-**v1.2.3 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.2.4 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.3-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.4-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -16,6 +16,20 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.2.4 更新内容
+
+同步上游 `ABING1111/BiliDesk`（至 `v2.0.3` 及 2026-12-19 最新提交）全部适用 macOS 的体验更新：
+
+- **播放器底部迷你进度条与章节刻度增强**：
+  - 控制栏自动收起时在视频最底边常驻一条细进度条（展示已播进度、缓冲段、SponsorBlock 片段与章节刻度，不接管鼠标手势，唤出控制栏时自动隐藏；直播与听视频模式自动退场）。
+  - 主进度条与迷你进度条统一采用双色高对比章节刻度，并跳过第 1 章起点及过密重叠刻度。
+- **播放器主题与浅色中性白升级**：
+  - 原「播放器控制栏配色」更名为「播放器主题」并迁移至「通用 → 外观与布局」（紧贴「应用主题」，首项「跟随应用主题」）。
+  - 播放器右上角新增太阳/月亮快捷按钮，点击即时在浅/深色播放器主题间切换并持久化同步回设置页。
+  - 浅色模式视频边带与听视频画布从暖纸白 `#F2F0EB` 调整为压暗中性白 `#E5E5E5`（去除偏黄调）。
+- **应用内下载更新安装包**：
+  - 启动检测或设置页点击「立即检查更新」发现新版本时，可直接在弹窗内流式下载 `.dmg` 安装包（实时显示已下载/总大小、速度与剩余时间，支持随时取消并清理 `.part` 临时文件、自动 SHA256 校验，完成后一键打开安装包或在 Finder 中显示）。
 
 ## v1.2.3 更新内容
 
@@ -164,7 +178,7 @@
 ## 安装与开始使用
 
 1. 退出旧版主窗口和独立播放器。
-2. 从源码构建或打开 `BiliDesk-Mac-1.2.3-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
+2. 从源码构建或打开 `BiliDesk-Mac-1.2.4-arm64.dmg`，将 `BiliDesk Mac.app` 拖入 Applications，替换旧版（原有账号与配置保留）。
 3. 在访达启动应用。首次启动遇到开发者提示，可在“系统设置 → 隐私与安全性”选择“仍要打开”，保持系统整体防护开启。
 4. 首页浏览热门，输入关键词、BV 号、视频链接或 B 站短链搜索。搜索类型支持视频、直播、番剧与观看历史。
 5. 左下角扫码登录，或选择“官方网页登录 / 补全会话”；网页密码和验证码由 B 站官方页面处理。
