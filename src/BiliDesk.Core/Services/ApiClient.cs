@@ -103,7 +103,9 @@ public class ApiClient : IDisposable
             // fingerprint=false 时**故意不带**设备指纹 Cookie(见 GetCommentsAsync 的说明)
             if (fingerprint)
             {
-                var cookie = AppendFingerprint(SessionManager.Instance.BuildCookieHeader());
+                var anonymousSearch = IncognitoService.Instance.IsActive &&
+                    (url.Contains("/search/", StringComparison.Ordinal) || url.EndsWith("/suggest", StringComparison.Ordinal));
+                var cookie = AppendFingerprint(anonymousSearch ? "" : SessionManager.Instance.BuildCookieHeader());
                 if (cookie.Length > 0) req.Headers.TryAddWithoutValidation("Cookie", cookie);
             }
             // Referer 逐请求设置: 部分接口(如空间)校验 Referer 域名
@@ -977,6 +979,19 @@ public class ApiClient : IDisposable
                 Desc = GetStr(d, "desc"),
                 DurationSec = GetInt(d, "duration")
             };
+            if (d.TryGetProperty("desc_v2", out var segments) && segments.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var segment in segments.EnumerateArray())
+                {
+                    if (segment.ValueKind != JsonValueKind.Object) continue;
+                    detail.DescSegments.Add(new VideoDescSegment
+                    {
+                        Text = GetStr(segment, "raw_text"),
+                        Type = GetIntSafe(segment, "type"),
+                        BizId = GetLongSafe(segment, "biz_id")
+                    });
+                }
+            }
             if (d.TryGetProperty("owner", out var o))
             {
                 detail.Owner = GetStr(o, "name");
@@ -3082,11 +3097,26 @@ public class ApiClient : IDisposable
         }
     }
 
+    private static FavFolder ParseFavFolder(JsonElement f)
+    {
+        var attr = GetLongSafe(f, "attr");
+        var title = GetStr(f, "title");
+        return new FavFolder
+        {
+            Id = GetLongSafe(f, "id"),
+            Title = title,
+            MediaCount = GetIntSafe(f, "media_count"),
+            Cover = UrlUtil.Normalize(GetStr(f, "cover")),
+            Privacy = FavFolder.PrivacyFromAttr(attr),
+            IsDefault = (attr & 2) == 0 || title == "默认收藏夹",
+            HasVideo = GetIntSafe(f, "fav_state") == 1
+        };
+    }
+
     /// <summary>
     /// 当前登录用户的收藏夹列表(**带封面/隐私字段**, 「我的」页的文件夹卡片用)。
     /// 接口: /x/v3/fav/folder/created/list(分页接口, pn=1/ps=50 一次拿够)。
-    /// 与 GetFavFoldersAsync(list-all) 的区别: 那个只取 id/标题/数量(收藏页 chip 够用),
-    /// 这个才下发 cover 和 privacy。失败语义与 GetFavFoldersAsync 一致。
+    /// 与 GetFavFoldersAsync 共用 attr 解析逻辑；此接口还提供封面。
     /// </summary>
     public async Task<(bool ok, string? err, List<FavFolder>? folders)> GetFavFoldersFullAsync()
     {
@@ -3119,18 +3149,7 @@ public class ApiClient : IDisposable
                 foreach (var f in arr.EnumerateArray())
                 {
                     if (f.ValueKind != JsonValueKind.Object) continue;
-                    // ★ 公开/私密不是 privacy 字段 —— 列表接口里根本没有它, 藏在 attr 位掩码里:
-                    //   attr bit0 = 是否默认收藏夹, attr bit1 = 1 表示私密(bilibili-API-collect 收藏夹文档)。
-                    //   之前按 privacy 解析永远是 0, 私密夹全显示成"公开"。
-                    var attr = GetLong(f, "attr");
-                    list.Add(new FavFolder
-                    {
-                        Id = GetLong(f, "id"),
-                        Title = GetStr(f, "title"),
-                        MediaCount = GetInt(f, "media_count"),
-                        Cover = UrlUtil.Normalize(GetStr(f, "cover")),
-                        Privacy = (attr & 2) != 0 ? 1 : 0
-                    });
+                    list.Add(ParseFavFolder(f));
                 }
             }
             return (true, null, list);
@@ -3525,7 +3544,8 @@ public class ApiClient : IDisposable
     /// 11201(已经收藏过了) / 11202(已经取消收藏了)。
     /// </summary>
     private async Task<(int code, string? msg)> PostFormCodeAsync(
-        string url, Dictionary<string, string> ps, string? referer = null)
+        string url, Dictionary<string, string> ps, string? referer = null,
+        Action<JsonElement>? onSuccess = null)
     {
         var account = SessionManager.Instance.Current;
         var csrf = account.BiliJct;
@@ -3558,6 +3578,7 @@ public class ApiClient : IDisposable
                     errMsg = m.GetString() ?? errMsg;
                 return (code, errMsg);
             }
+            onSuccess?.Invoke(doc.RootElement);
             return (0, null);
         }
         catch (Exception ex) { return (-999, ex.Message); }
@@ -3747,7 +3768,8 @@ public class ApiClient : IDisposable
     /// <param name="parentRpid">被回复的那条 id; 传 0 表示"回复楼主"(自动用 rootRpid)</param>
     /// <param name="pictures">已上传的评论图片列表（最多 9 张）</param>
     public async Task<(bool ok, string? err)> PostCommentAsync(
-        long aid, string message, long rootRpid = 0, long parentRpid = 0, List<UploadedCommentImage>? pictures = null, int type = 1)
+        long aid, string message, long rootRpid = 0, long parentRpid = 0, List<UploadedCommentImage>? pictures = null, int type = 1,
+        string bvid = "", string sourceTitle = "", string replyToUser = "", string targetUrl = "")
     {
         if (aid <= 0) return (false, "没拿到评论区 oid, 暂时不能评论");
         bool hasPics = pictures is { Count: > 0 };
@@ -3787,10 +3809,32 @@ public class ApiClient : IDisposable
             form["gaia_source"] = "main_web";
         }
 
+        long rpid = 0;
         var (code, msg) = await PostFormCodeAsync(
             "https://api.bilibili.com/x/v2/reply/add", form,
-            referer: type == 1 ? "https://www.bilibili.com/" : "https://t.bilibili.com/");
-        if (code == 0) return (true, null);
+            referer: type == 1 ? "https://www.bilibili.com/" : "https://t.bilibili.com/",
+            onSuccess: response =>
+            {
+                if (!response.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object) return;
+                rpid = GetLongSafe(data, "rpid");
+                if (rpid == 0 && data.TryGetProperty("reply", out var reply) && reply.ValueKind == JsonValueKind.Object)
+                    rpid = GetLongSafe(reply, "rpid");
+            });
+        if (code == 0)
+        {
+            if (SettingsStore.Instance.RecordComments)
+            {
+                if (targetUrl.Length == 0)
+                    targetUrl = type == 1 ? "https://www.bilibili.com/video/" + (bvid.Length > 0 ? bvid : $"av{aid}")
+                        : type is 11 or 17 ? $"https://t.bilibili.com/{aid}" : "";
+                CommentRecordService.Instance.Add(new CommentRecord
+                {
+                    Oid = aid, Type = type, Rpid = rpid, RootRpid = rootRpid, Content = safeMessage,
+                    Bvid = bvid, SourceTitle = sourceTitle, ReplyToUser = replyToUser, TargetUrl = targetUrl
+                });
+            }
+            return (true, null);
+        }
 
         // 这几个码给用户看得懂的话, 其余原样透出服务端的 message
         var friendly = code switch
@@ -4132,7 +4176,7 @@ public class ApiClient : IDisposable
     {
         if (aid <= 0 || rpid <= 0) return (false, "参数不完整");
         if (!SessionManager.Instance.HasLogin) return (false, "请先登录后再删除");
-        var (ok, msg) = await PostFormAsync(
+        var (code, msg) = await PostFormCodeAsync(
             "https://api.bilibili.com/x/v2/reply/del",
             new Dictionary<string, string>
             {
@@ -4141,8 +4185,11 @@ public class ApiClient : IDisposable
                 ["rpid"] = rpid.ToString()
             },
             referer: referer ?? (type is 11 or 17 ? "https://t.bilibili.com/" : $"https://www.bilibili.com/video/av{aid}"));
-        if (ok) return (true, null);
-        if (msg is not null && msg.Contains("12022", StringComparison.Ordinal)) return (true, null);
+        if (code is 0 or 12022 || msg?.Contains("12022", StringComparison.Ordinal) == true)
+        {
+            CommentRecordService.Instance.RemoveByRpid(rpid);
+            return (true, null);
+        }
         return (false, msg ?? "删除评论失败");
     }
 
@@ -5142,9 +5189,9 @@ public class ApiClient : IDisposable
                     {
                         if (m.ValueKind != JsonValueKind.Object) continue;
                         var uid = GetLong(m, "sender_uid");
-                        var msgType = GetInt(m, "msg_type");
+                        var msgType = GetIntSafe(m, "msg_type");
                         var ts = GetLong(m, "timestamp");
-                        var content = GetStr(m, "content");
+                        var content = MessageContent(m);
 
                         var item = new MsgItem
                         {
@@ -5162,7 +5209,14 @@ public class ApiClient : IDisposable
                             item.ImageUrl = ExtractImageUrl(content);
                             if (item.ImageUrl.Length == 0) item.Text = "[图片]";
                         }
-                        else
+                        else if (msgType == 18 || TryDecodeSystemTip(content, out var sysTip))
+                        {
+                            item.IsSystemTip = true;
+                            item.IsMine = false;
+                            item.Text = TryDecodeSystemTip(content, out var t) ? t : DecodeMsgContent(content);
+                            if (item.Text.Length == 0) item.Text = "[系统提示]";
+                        }
+                        else if (!MsgNotifyParser.TryParse(msgType, content, item))
                         {
                             item.Text = DecodeMsgContent(content);
                             if (item.Text.Length == 0) item.Text = "[暂不支持的消息类型]";
@@ -5235,6 +5289,9 @@ public class ApiClient : IDisposable
         catch { /* 已读回执失败不影响功能 */ }
     }
 
+    private static string MessageContent(JsonElement message) =>
+        message.TryGetProperty("content", out var content) ? content.ToString() : "";
+
     /// <summary>会话列表里的 last_msg: 可能是对象, 也可能是被序列化成字符串的 JSON</summary>
     private static string PreviewOf(JsonElement lastMsg)
     {
@@ -5249,7 +5306,10 @@ public class ApiClient : IDisposable
             catch { return ""; }
         }
         if (lastMsg.ValueKind != JsonValueKind.Object) return "";
-        var text = DecodeMsgContent(GetStr(lastMsg, "content"));
+        var content = MessageContent(lastMsg);
+        var item = new MsgItem();
+        if (MsgNotifyParser.TryParse(GetIntSafe(lastMsg, "msg_type"), content, item)) return item.Text;
+        var text = DecodeMsgContent(content);
         if (text.Length > 0) return text;
         return GetInt(lastMsg, "msg_type") == 2 ? "[图片]" : "";
     }
@@ -5259,9 +5319,62 @@ public class ApiClient : IDisposable
     /// 文字是 {"content":"..."}; 分享卡片有 title/text; 图片是 url。
     /// 解不出来时原样返回, 至少不让消息凭空消失。
     /// </summary>
+    private static bool TryDecodeSystemTip(string contentJson, out string text)
+    {
+        text = "";
+        if (string.IsNullOrWhiteSpace(contentJson)) return false;
+        var trimmed = contentJson.Trim();
+        try
+        {
+            using var doc = JsonDocument.Parse(trimmed);
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                return TryExtractTextArray(root, out text);
+            }
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("content", out var inner))
+                {
+                    if (inner.ValueKind == JsonValueKind.Array && TryExtractTextArray(inner, out text))
+                        return true;
+                    if (inner.ValueKind == JsonValueKind.String)
+                    {
+                        var innerStr = inner.GetString()?.Trim();
+                        if (!string.IsNullOrEmpty(innerStr) && innerStr.StartsWith('[') && TryDecodeSystemTip(innerStr, out text))
+                            return true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool TryExtractTextArray(JsonElement arr, out string text)
+    {
+        text = "";
+        if (arr.ValueKind != JsonValueKind.Array || arr.GetArrayLength() == 0) return false;
+        var sb = new System.Text.StringBuilder();
+        foreach (var el in arr.EnumerateArray())
+        {
+            if (el.ValueKind == JsonValueKind.Object &&
+                el.TryGetProperty("text", out var tp) &&
+                tp.ValueKind == JsonValueKind.String)
+            {
+                sb.Append(tp.GetString());
+            }
+        }
+        var joined = sb.ToString().Trim();
+        if (joined.Length == 0) return false;
+        text = joined;
+        return true;
+    }
+
     private static string DecodeMsgContent(string contentJson)
     {
         if (string.IsNullOrEmpty(contentJson)) return "";
+        if (TryDecodeSystemTip(contentJson, out var sysTip)) return sysTip;
         try
         {
             using var doc = JsonDocument.Parse(contentJson);
@@ -5271,7 +5384,11 @@ public class ApiClient : IDisposable
                 if (root.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String)
                 {
                     var s = v.GetString();
-                    if (!string.IsNullOrEmpty(s)) return s!;
+                    if (!string.IsNullOrEmpty(s))
+                    {
+                        if (TryDecodeSystemTip(s!, out var innerTip)) return innerTip;
+                        return s!;
+                    }
                 }
             if (root.TryGetProperty("url", out _)) return "[图片]";
             return "";
@@ -5647,12 +5764,7 @@ public class ApiClient : IDisposable
                 foreach (var f in arr.EnumerateArray())
                 {
                     if (f.ValueKind != JsonValueKind.Object) continue;
-                    list.Add(new FavFolder
-                    {
-                        Id = GetLong(f, "id"),
-                        Title = GetStr(f, "title"),
-                        MediaCount = GetInt(f, "media_count")
-                    });
+                    list.Add(ParseFavFolder(f));
                 }
             }
             return (true, null, list);
@@ -5782,14 +5894,7 @@ public class ApiClient : IDisposable
                 foreach (var f in arr.EnumerateArray())
                 {
                     if (f.ValueKind != JsonValueKind.Object) continue;
-                    list.Add(new FavFolder
-                    {
-                        Id = GetLong(f, "id"),
-                        Title = GetStr(f, "title"),
-                        MediaCount = GetInt(f, "media_count"),
-                        // fav_state 为 1 表示该视频已在此收藏夹中
-                        HasVideo = GetInt(f, "fav_state") == 1
-                    });
+                    list.Add(ParseFavFolder(f));
                 }
             }
             return (true, null, list);
@@ -6111,6 +6216,7 @@ public class ApiClient : IDisposable
     /// </summary>
     public async Task<(bool ok, string? err)> ReportHistoryAsync(long aid, long cid, long progressSeconds)
     {
+        if (IncognitoService.Instance.IsActive) return (true, null);
         if (!SessionManager.Instance.HasLogin) return (false, "未登录");
         if (aid <= 0 || cid <= 0) return (false, "参数不完整");
 
@@ -6830,6 +6936,7 @@ public class ApiClient : IDisposable
 
     public async Task<(bool ok, string? err)> ReportArticleHistoryAsync(string cvId)
     {
+        if (IncognitoService.Instance.IsActive) return (true, null);
         if (!SessionManager.Instance.HasLogin || string.IsNullOrWhiteSpace(cvId)) return (false, "未登录");
         try
         {

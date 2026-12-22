@@ -741,6 +741,64 @@ public sealed partial class FeaturePages
     }
 
     // ---- REBUILT MINE PAGE (Avatar, LV badge, XP progress bar, 3-col stats, quick tiles, fav folder cover wall) ----
+    private static Button IncognitoButton()
+    {
+        var service = IncognitoService.Instance;
+        var button = new Button();
+        var session = new Button { HorizontalAlignment = HorizontalAlignment.Stretch };
+        var permanent = new CheckBox { Content = "永久保存无痕模式" };
+        var flyout = new Flyout { Content = new StackPanel { Spacing = 6, Children = { session, permanent } } };
+        button.Flyout = flyout;
+        void Sync()
+        {
+            button.Content = service.IsPermanent ? "无痕模式 · 永久" : service.IsActive ? "无痕模式 · 本次" : "无痕模式 · 关";
+            session.Content = service.IsPermanent ? "关闭无痕模式" : service.IsActive ? "仅本次关闭" : "仅本次开启";
+            permanent.IsChecked = service.IsPermanent;
+        }
+        void Changed() => Avalonia.Threading.Dispatcher.UIThread.Post(Sync);
+        button.AttachedToVisualTree += (_, _) => { service.Changed += Changed; Sync(); };
+        button.DetachedFromVisualTree += (_, _) => service.Changed -= Changed;
+        session.Click += (_, _) => { service.Set(!service.IsActive, false); flyout.Hide(); };
+        permanent.Click += (_, _) => service.Set(service.IsActive || permanent.IsChecked == true, permanent.IsChecked == true);
+        return button;
+    }
+
+    private Control CommentRecords()
+    {
+        var records = CommentRecordService.Instance;
+        var list = new StackPanel { Spacing = 10 };
+        var clear = new Button { Content = "清空记录", HorizontalAlignment = HorizontalAlignment.Right };
+        clear.Click += (_, _) => records.Clear();
+        void Refresh()
+        {
+            list.Children.Clear();
+            var items = records.GetAll();
+            clear.IsEnabled = items.Count > 0;
+            if (!clear.IsEnabled) list.Children.Add(CardBorder(Text("暂无本地评论记录")));
+            foreach (var item in items)
+            {
+                var body = new StackPanel { Spacing = 6 };
+                var source = string.IsNullOrWhiteSpace(item.SourceTitle) ? $"来源 {item.Oid}" : item.SourceTitle;
+                body.Children.Add(Text($"{source}  ·  {item.CreatedAtUtc.ToLocalTime():yyyy-MM-dd HH:mm}", 12));
+                if (!string.IsNullOrWhiteSpace(item.ReplyToUser)) body.Children.Add(Text("回复 @" + item.ReplyToUser, 12));
+                body.Children.Add(Text(item.Content, 14, true));
+                var link = item.TargetUrl;
+                if (string.IsNullOrWhiteSpace(link) && item.Type == 1)
+                    link = "https://www.bilibili.com/video/" + (item.Bvid.Length > 0 ? item.Bvid : $"av{item.Oid}");
+                var open = new Button { Content = "打开来源", IsEnabled = !string.IsNullOrWhiteSpace(link) };
+                open.Click += (_, _) => MainWindow.OpenInlineLink(link);
+                var remove = new Button { Content = "删除" };
+                remove.Click += (_, _) => records.RemoveById(item.Id);
+                body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { open, remove } });
+                list.Children.Add(CardBorder(body));
+            }
+        }
+        void Changed() => Avalonia.Threading.Dispatcher.UIThread.Post(Refresh);
+        list.AttachedToVisualTree += (_, _) => { records.Changed += Changed; Refresh(); };
+        list.DetachedFromVisualTree += (_, _) => records.Changed -= Changed;
+        return new ScrollViewer { Content = new StackPanel { Spacing = 12, Children = { clear, list } } };
+    }
+
     private Control Mine()
     {
         if (!SessionManager.Instance.HasLogin)
@@ -774,6 +832,10 @@ public sealed partial class FeaturePages
             empty.Children.Add(avatarCircle);
             empty.Children.Add(hint);
             empty.Children.Add(loginBtn);
+            var local = new Button { Content = "评论记录", HorizontalAlignment = HorizontalAlignment.Center };
+            local.Click += (_, _) => openEmbedded?.Invoke("评论记录", CommentRecords());
+            empty.Children.Add(local);
+            empty.Children.Add(IncognitoButton());
             return empty;
         }
 
@@ -844,46 +906,55 @@ public sealed partial class FeaturePages
         actionCol.Children.Add(webBtn);
         foreach (var child in actionCol.Children) child.Margin = new Thickness(3);
 
-        var profileGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto"), ColumnSpacing = 18 };
-        profileGrid.Children.Add(avBorder);
-        Grid.SetColumn(leftInfo, 1); profileGrid.Children.Add(leftInfo);
-        Grid.SetColumn(statsPanel, 2); profileGrid.Children.Add(statsPanel);
-        Grid.SetColumn(actionCol, 3); profileGrid.Children.Add(actionCol);
-        root.Children.Add(CardBorder(profileGrid, new Thickness(20, 18)));
-
-        // 4 Quick-entry tiles
-        var tilesGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,*,*"), ColumnSpacing = 12 };
-        void AddTile(int col, string title, string sub, string targetSection)
+        nameLbl.MaxWidth = 210;
+        nameLbl.MaxLines = 1;
+        nameLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+        var identity = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { avBorder, leftInfo } };
+        var profileGrid = new WrapPanel { ItemSpacing = 24, LineSpacing = 12, Children = { identity, statsPanel, actionCol } };
+        var strip = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        void Tile(string label, string section)
         {
-            var inner = new StackPanel { Spacing = 4 };
-            inner.Children.Add(Text(title, 15, true));
-            inner.Children.Add(Text(sub, 12));
-            var b = new Button
+            var tile = new Button { Content = label, Padding = new Thickness(14, 8), CornerRadius = new CornerRadius(9) };
+            if (!SettingsStore.Instance.MacReduceMotion)
             {
-                Content = inner,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                Padding = new Thickness(16, 14),
-                CornerRadius = new CornerRadius(12)
+                tile.Transitions = new Avalonia.Animation.Transitions
+                {
+                    new Avalonia.Animation.DoubleTransition { Property = Visual.OpacityProperty, Duration = TimeSpan.FromMilliseconds(140) }
+                };
+                tile.Opacity = .84;
+                tile.PointerEntered += (_, _) => tile.Opacity = 1;
+                tile.PointerExited += (_, _) => tile.Opacity = .84;
+            }
+            tile.Click += async (_, _) =>
+            {
+                if (section == "评论记录") openEmbedded?.Invoke(section, CommentRecords());
+                else if (navigateSection != null) await navigateSection(section, null, null);
             };
-            b.Click += async (_, _) => { if (navigateSection is not null) await navigateSection(targetSection, null, null); };
-            Grid.SetColumn(b, col);
-            tilesGrid.Children.Add(b);
+            strip.Children.Add(tile);
         }
-        AddTile(0, "观看历史", "视频与直播观看记录", "历史");
-        AddTile(1, "我的收藏", "全部收藏夹与一键连播", "收藏");
-        AddTile(2, "稍后再看", "待看列表与批量管理", "稍后再看");
-        AddTile(3, "下载与离线", "离线任务与 MP4 导出", "下载");
-        root.Children.Add(tilesGrid);
+        Tile("观看历史", "历史");
+        Tile("我的收藏", "收藏");
+        Tile("稍后再看", "稍后再看");
+        Tile("下载与离线", "下载");
+        Tile("评论记录", "评论记录");
+        Tile("订阅合集", "订阅合集");
+        root.Children.Add(CardBorder(new StackPanel { Spacing = 16, Children = { profileGrid, strip } }, new Thickness(20, 18)));
 
-        var subs = new Button { Content = "我的订阅合集" };
-        subs.Click += async (_, _) => { if (navigateSection != null) await navigateSection("订阅合集", null, null); };
-        root.Children.Add(subs);
-        // Favorite folder cover wall
-        var favHeader = Text("我的收藏夹", 17, true);
+        var favHeader = Text("我的收藏", 17, true);
+        favHeader.VerticalAlignment = VerticalAlignment.Center;
+        var all = new Button { Content = "查看全部" };
+        all.Click += async (_, _) => { if (navigateSection != null) await navigateSection("收藏", null, null); };
+        var header = new DockPanel();
+        var privacy = IncognitoButton();
+        DockPanel.SetDock(privacy, Dock.Right);
+        DockPanel.SetDock(all, Dock.Right);
+        all.Margin = new Thickness(0, 0, 8, 0);
+        header.Children.Add(privacy);
+        header.Children.Add(all);
+        header.Children.Add(favHeader);
         var favWall = new CardWallPanel { MinCardWidth = 195, ColumnGap = 14, RowGap = 14 };
         var spinner = new LoadingRing(26) { HorizontalAlignment = HorizontalAlignment.Center };
-        root.Children.Add(favHeader);
+        root.Children.Add(header);
         root.Children.Add(spinner);
         root.Children.Add(favWall);
 
@@ -895,7 +966,8 @@ public sealed partial class FeaturePages
                 var uTask = api.GetUserStateAsync();
                 var stTask = api.GetUserNavStatAsync();
                 var favTask = api.GetFavFoldersAsync();
-                await Task.WhenAll(uTask, stTask, favTask);
+                var coversTask = api.GetFavFoldersFullAsync();
+                await Task.WhenAll(uTask, stTask, favTask, coversTask);
                 if (!scope.Active) return;
 
                 if (uTask.Result.ok && uTask.Result.data is { } u)
@@ -915,8 +987,13 @@ public sealed partial class FeaturePages
                 statFan.Text = FormatCount(st.follower);
 
                 favWall.Children.Clear();
-                if (favTask.Result.ok && favTask.Result.folders is { Count: > 0 } folders)
+                var covers = coversTask.Result.folders ?? new();
+                var folders = (favTask.Result.folders ?? covers).Where(f => f.Id > 0).ToList();
+                if (!favTask.Result.ok && !coversTask.Result.ok) favWall.Children.Add(CardBorder(Text(favTask.Result.err ?? "收藏夹加载失败")));
+                else
                 {
+                    favHeader.Text = $"我的收藏 ({folders.Count})";
+                    if (folders.Count == 0) root.Children.Add(CardBorder(Text("还没有收藏夹。打开喜欢的视频，点击「收藏」创建你的第一个收藏夹。")));
                     foreach (var folder in folders)
                     {
                         var f = folder;
@@ -924,14 +1001,15 @@ public sealed partial class FeaturePages
                         var covGrid = new Grid { Height = 108, ClipToBounds = true };
                         covGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
                         covGrid.Children.Add(cov);
-                        if (!string.IsNullOrWhiteSpace(f.Cover)) _ = LoadCoverAsync(f.Cover, cov, scope, 320);
+                        var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
+                        if (!string.IsNullOrWhiteSpace(coverUrl)) _ = LoadCoverAsync(coverUrl, cov, scope, 320);
 
                         var countBadge = new Border
                         {
                             Background = Brush.Parse("#B812151E"), CornerRadius = new CornerRadius(5),
                             Padding = new Thickness(6, 2), Margin = new Thickness(7),
                             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-                            Child = new TextBlock { Text = $"{f.MediaCount} 个视频", Foreground = Brushes.White, FontSize = 11 }
+                            Child = new TextBlock { Text = $"📁  {f.MediaCount} 个视频", Foreground = Brushes.White, FontSize = 11 }
                         };
                         covGrid.Children.Add(countBadge);
 
@@ -941,7 +1019,7 @@ public sealed partial class FeaturePages
                         fTitle.MaxLines = 1; fTitle.TextTrimming = TextTrimming.CharacterEllipsis;
                         fTitle.Margin = new Thickness(2, 7, 2, 0);
                         cardBody.Children.Add(fTitle);
-                        cardBody.Children.Add(Text(f.PrivacyText + "收藏夹", 11.5));
+                        cardBody.Children.Add(Text(f.PrivacyText, 11.5));
 
                         var cardBtn = new Button
                         {
@@ -1200,18 +1278,275 @@ public sealed partial class FeaturePages
         long oldest = 0;
         bool busy = false;
         bool hasMore = false;
+        Dictionary<string, ApiClient.ReplyEmoteItem>? emoteMap = null;
+        var pendingEmoteBlocks = new List<(SelectableTextBlock Block, string RawText, bool IsMine)>();
+        var videoDetailCache = new Dictionary<string, VideoDetail>(StringComparer.OrdinalIgnoreCase);
+        var tokenRegex = new System.Text.RegularExpressions.Regex(
+            @"\[[^\[\]\r\n]{1,24}\]|(?:https?://[^\s<>""'】）\]，。！？；、]+)|(?<![A-Za-z0-9])(?:BV[0-9A-Za-z]{10}|(?:av|cv|ep|ss)\d+)(?:\?p=\d+)?(?![A-Za-z0-9])",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var bvidRegex = new System.Text.RegularExpressions.Regex(@"(?<![A-Za-z0-9])(BV[0-9A-Za-z]{10})(?![A-Za-z0-9])");
+
+        void RenderMessageText(SelectableTextBlock block, string raw, bool isMine)
+        {
+            var inlines = block.Inlines;
+            if (inlines is null) { block.Text = raw; return; }
+            inlines.Clear();
+            if (string.IsNullOrEmpty(raw)) return;
+
+            bool hasBracket = raw.Contains('[') && raw.Contains(']');
+            if (emoteMap is null && hasBracket)
+                pendingEmoteBlocks.Add((block, raw, isMine));
+
+            int pos = 0;
+            foreach (System.Text.RegularExpressions.Match match in tokenRegex.Matches(raw))
+            {
+                if (match.Index > pos)
+                    inlines.Add(new Avalonia.Controls.Documents.Run(raw[pos..match.Index]));
+
+                string val = match.Value;
+                if (val.StartsWith('[') && val.EndsWith(']'))
+                {
+                    if (emoteMap is not null && emoteMap.TryGetValue(val, out var emote) && !string.IsNullOrWhiteSpace(emote.url))
+                    {
+                        double dim = emote.size >= 2 ? 32 : 20;
+                        var img = new Image
+                        {
+                            Width = dim,
+                            Height = dim,
+                            Margin = new Thickness(1, 0),
+                            Stretch = Stretch.Uniform,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        ToolTip.SetTip(img, val);
+                        _ = CoverLoader.LoadAsync(emote.url, img, decodeWidth: (int)(dim * 2), token: parentScope.Cancel.Token);
+                        inlines.Add(new Avalonia.Controls.Documents.InlineUIContainer
+                        {
+                            Child = img,
+                            BaselineAlignment = BaselineAlignment.Center
+                        });
+                    }
+                    else
+                    {
+                        inlines.Add(new Avalonia.Controls.Documents.Run(val));
+                    }
+                }
+                else
+                {
+                    string target = val.TrimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '】', '）', '》');
+                    string trailing = val[target.Length..];
+                    var linkText = new TextBlock
+                    {
+                        Text = target,
+                        FontSize = 13.5,
+                        TextDecorations = TextDecorations.Underline,
+                        Foreground = isMine ? Brushes.White : Brush.Parse("#00A1D6"),
+                        TextWrapping = TextWrapping.Wrap
+                    };
+                    var linkBtn = new Button
+                    {
+                        Content = linkText,
+                        Padding = new Thickness(0),
+                        Margin = new Thickness(0),
+                        BorderThickness = new Thickness(0),
+                        Background = Brushes.Transparent,
+                        Cursor = new Cursor(StandardCursorType.Hand),
+                        VerticalAlignment = VerticalAlignment.Bottom
+                    };
+                    linkBtn.Click += (_, _) => MainWindow.OpenInlineLink(target);
+                    inlines.Add(new Avalonia.Controls.Documents.InlineUIContainer
+                    {
+                        Child = linkBtn,
+                        BaselineAlignment = BaselineAlignment.Baseline
+                    });
+                    if (!string.IsNullOrEmpty(trailing))
+                        inlines.Add(new Avalonia.Controls.Documents.Run(trailing));
+                }
+                pos = match.Index + match.Length;
+            }
+            if (pos < raw.Length)
+                inlines.Add(new Avalonia.Controls.Documents.Run(raw[pos..]));
+        }
+
+        Control BuildInlineVideoCard(string bvid)
+        {
+            var covImg = new Image { Width = 280, Height = 158, Stretch = Stretch.UniformToFill };
+            var durBadge = new Border
+            {
+                Background = Brush.Parse("#B8000000"),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(6, 2),
+                Margin = new Thickness(7),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                IsVisible = false,
+                Child = new TextBlock { Text = "", Foreground = Brushes.White, FontSize = 11 }
+            };
+            var playPill = new Border
+            {
+                Background = Brush.Parse("#A8000000"),
+                CornerRadius = new CornerRadius(18),
+                Width = 36,
+                Height = 36,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "▶",
+                    Foreground = Brushes.White,
+                    FontSize = 14,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(2, 0, 0, 0)
+                }
+            };
+            var covGrid = new Grid { Width = 280, Height = 158, ClipToBounds = true };
+            covGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+            covGrid.Children.Add(covImg);
+            covGrid.Children.Add(playPill);
+            covGrid.Children.Add(durBadge);
+
+            var titleLbl = Text($"正在加载视频 {bvid}…", 13.5, true);
+            titleLbl.MaxLines = 2;
+            titleLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+            titleLbl.TextWrapping = TextWrapping.Wrap;
+            var metaLbl = Text(bvid, 11.5);
+            metaLbl.MaxLines = 1;
+            metaLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+
+            var infoBox = new StackPanel { Spacing = 4, Margin = new Thickness(10, 8, 10, 9), Width = 260 };
+            infoBox.Children.Add(titleLbl);
+            infoBox.Children.Add(metaLbl);
+
+            var cardContent = new StackPanel { Width = 280 };
+            cardContent.Children.Add(new Border { CornerRadius = new CornerRadius(10, 10, 0, 0), ClipToBounds = true, Child = covGrid });
+            cardContent.Children.Add(infoBox);
+
+            var cardBtn = new Button
+            {
+                Content = cardContent,
+                Padding = new Thickness(0),
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            cardBtn[!Avalonia.Controls.Primitives.TemplatedControl.BackgroundProperty] = new DynamicResourceExtension("CardBackground");
+            cardBtn[!Avalonia.Controls.Primitives.TemplatedControl.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+            cardBtn.Click += (_, _) => MainWindow.OpenInlineLink(bvid);
+
+            void Populate(VideoDetail d)
+            {
+                titleLbl.Text = string.IsNullOrWhiteSpace(d.Title) ? bvid : d.Title;
+                var parts = new List<string>();
+                if (!string.IsNullOrWhiteSpace(d.Owner)) parts.Add(d.Owner);
+                if (d.ViewCount > 0) parts.Add($"{FormatCount(d.ViewCount)} 播放");
+                metaLbl.Text = parts.Count > 0 ? string.Join(" · ", parts) : bvid;
+                if (d.DurationSec > 0 && durBadge.Child is TextBlock dt)
+                {
+                    dt.Text = d.Duration;
+                    durBadge.IsVisible = true;
+                }
+                if (!string.IsNullOrWhiteSpace(d.Pic))
+                    _ = LoadCoverAsync(d.Pic, covImg, parentScope, 560);
+            }
+
+            if (videoDetailCache.TryGetValue(bvid, out var cached))
+            {
+                Populate(cached);
+            }
+            else
+            {
+                _ = Task.Run(async () =>
+                {
+                    var res = await api.GetVideoAsync(bvid);
+                    if (!res.ok || res.data is null || !parentScope.Active) return;
+                    var detail = res.data;
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!parentScope.Active) return;
+                        videoDetailCache[bvid] = detail;
+                        Populate(detail);
+                    });
+                });
+            }
+            return cardBtn;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            var res = await api.GetReplyEmotesAsync();
+            if (!res.ok || res.packages is null || !parentScope.Active) return;
+            var map = new Dictionary<string, ApiClient.ReplyEmoteItem>(StringComparer.Ordinal);
+            foreach (var pkg in res.packages)
+                foreach (var em in pkg.items)
+                    if (!string.IsNullOrWhiteSpace(em.text) && !string.IsNullOrWhiteSpace(em.url))
+                        map.TryAdd(em.text, em);
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (!parentScope.Active) return;
+                emoteMap = map;
+                var pending = pendingEmoteBlocks.ToList();
+                pendingEmoteBlocks.Clear();
+                foreach (var (blk, rawText, mine) in pending)
+                    RenderMessageText(blk, rawText, mine);
+            });
+        });
 
         Control BuildBubble(MsgItem m)
         {
+            if (m.IsSystemTip)
+            {
+                var tipStack = new StackPanel { Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4) };
+                if (!string.IsNullOrWhiteSpace(m.TimeText))
+                {
+                    var tipTime = Text(m.TimeText, 10.5);
+                    tipTime.HorizontalAlignment = HorizontalAlignment.Center;
+                    tipStack.Children.Add(tipTime);
+                }
+                var tipLbl = Text(m.Text, 12);
+                tipLbl.TextWrapping = TextWrapping.Wrap;
+                tipLbl.TextAlignment = TextAlignment.Center;
+                var tipPill = new Border
+                {
+                    Padding = new Thickness(12, 5),
+                    CornerRadius = new CornerRadius(10),
+                    MaxWidth = 460,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Child = tipLbl
+                };
+                tipPill[!Border.BackgroundProperty] = new DynamicResourceExtension("SubtleBackground");
+                tipStack.Children.Add(tipPill);
+                return tipStack;
+            }
+
             var stack = new StackPanel { Spacing = 4, MaxWidth = 460 };
             var time = Text(m.TimeText, 10.5);
             time.HorizontalAlignment = m.IsMine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             stack.Children.Add(time);
 
             Control body;
-            if (m.IsImage && !string.IsNullOrWhiteSpace(m.ImageUrl))
+            if (m.IsOfficialNotify)
             {
-                var img = new Image { MaxWidth = 260, MaxHeight = 220, Stretch = Stretch.Uniform };
+                var notice = new StackPanel { Spacing = 8 };
+                notice.Children.Add(Text(string.IsNullOrWhiteSpace(m.NotifyTitle) ? "官方通知" : m.NotifyTitle, 15, true));
+                if (!string.IsNullOrWhiteSpace(m.NotifyCover))
+                {
+                    var cover = new Image { Height = 126, Stretch = Stretch.UniformToFill };
+                    notice.Children.Add(new Border { ClipToBounds = true, CornerRadius = new CornerRadius(8), Child = cover });
+                    _ = LoadCoverAsync(m.NotifyCover, cover, parentScope, 460);
+                }
+                notice.Children.Add(Text(m.NotifyBody, 13.5));
+                if (!string.IsNullOrWhiteSpace(m.NotifyLink))
+                {
+                    var link = new Button { Content = "查看详情 →" };
+                    link.Click += (_, _) => MainWindow.OpenInlineLink(m.NotifyLink);
+                    notice.Children.Add(link);
+                }
+                body = CardBorder(notice);
+            }
+            else if (m.IsImage && !string.IsNullOrWhiteSpace(m.ImageUrl))
+            {
+                var img = new Image { MaxWidth = 260, Height = 220, Stretch = Stretch.Uniform };
                 var imgBox = new Border { CornerRadius = new CornerRadius(10), ClipToBounds = true, Cursor = new Cursor(StandardCursorType.Hand), Child = img };
                 imgBox[!Border.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
                 imgBox.PointerPressed += (_, _) => ImagePreviewWindow.Show(MainOwner, m.ImageUrl, "私信图片");
@@ -1222,11 +1557,11 @@ public sealed partial class FeaturePages
             {
                 var txt = new SelectableTextBlock
                 {
-                    Text = m.Text,
                     FontSize = 13.5,
                     TextWrapping = TextWrapping.Wrap,
                     Foreground = m.IsMine ? MacTheme.BrushOf("TextOnAccentBrush") : MacTheme.BrushOf("HeadingBrush")
                 };
+                RenderMessageText(txt, m.Text, m.IsMine);
                 var bubble = new Border
                 {
                     Padding = new Thickness(12, 8),
@@ -1239,6 +1574,19 @@ public sealed partial class FeaturePages
                 body = bubble;
             }
             stack.Children.Add(body);
+            if (!m.IsImage && !m.IsOfficialNotify && !string.IsNullOrEmpty(m.Text) && m.Text.Contains("BV", StringComparison.Ordinal))
+            {
+                var seenBv = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (System.Text.RegularExpressions.Match bm in bvidRegex.Matches(m.Text))
+                {
+                    var bv = bm.Groups[1].Value;
+                    if (!seenBv.Add(bv)) continue;
+                    var card = BuildInlineVideoCard(bv);
+                    card.HorizontalAlignment = m.IsMine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+                    stack.Children.Add(card);
+                    if (seenBv.Count >= 2) break;
+                }
+            }
             stack.HorizontalAlignment = m.IsMine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             return stack;
         }
@@ -1253,7 +1601,14 @@ public sealed partial class FeaturePages
                 if (!parentScope.Active) return;
                 if (!r.ok) { status.Text = r.err ?? "读取消息失败"; return; }
                 var batch = (r.items ?? new()).OrderByDescending(x => x.Seqno).ToList();
+                var offset = msgScroll.Offset;
+                double height = msgScroll.Extent.Height;
                 foreach (var m in batch) msgList.Children.Insert(0, BuildBubble(m));
+                if (!initial && batch.Count > 0)
+                {
+                    msgScroll.UpdateLayout();
+                    msgScroll.Offset = new Vector(offset.X, offset.Y + msgScroll.Extent.Height - height);
+                }
                 if (batch.Count > 0) oldest = batch.Min(x => x.Seqno);
                 hasMore = r.hasMore;
                 status.Text = hasMore ? "顶部点击可加载更早消息" : "已显示全部历史消息";

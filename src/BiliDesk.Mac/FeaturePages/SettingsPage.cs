@@ -149,6 +149,24 @@ public sealed class SettingsView : Grid
             MacTheme.Apply();
         };
 
+        var imageTheme = new ComboBox
+        {
+            ItemsSource = new[] { "跟随应用主题", "始终深色", "始终浅色" },
+            SelectedIndex = (int)s.ImageViewerTheme, MinWidth = 150
+        };
+        void SyncImageTheme() => imageTheme.SelectedIndex = (int)s.ImageViewerTheme;
+        imageTheme.AttachedToVisualTree += (_, _) =>
+        {
+            SyncImageTheme();
+            ImagePreviewWindow.ThemeChanged += SyncImageTheme;
+        };
+        imageTheme.DetachedFromVisualTree += (_, _) => ImagePreviewWindow.ThemeChanged -= SyncImageTheme;
+        imageTheme.SelectionChanged += (_, _) =>
+        {
+            if (imageTheme.SelectedIndex >= 0)
+                ImagePreviewWindow.SetTheme((ImageViewerThemeMode)imageTheme.SelectedIndex);
+        };
+
         // Player Theme (renamed from 播放器控制栏配色 & moved into General -> Appearance)
         var playerThemeCombo = new ComboBox
         {
@@ -409,6 +427,7 @@ public sealed class SettingsView : Grid
             SettingRow("骨架屏动效", "控制首屏加载时的明暗变化", skeleton),
             SettingRow("应用主题", "切换明暗外观或跟随 macOS 系统设置", themeCombo),
             SettingRow("播放器主题", "控制栏、弹层、提示气泡、视频边带与听视频画布配色（浅色采用压暗中性白 #E5E5E5，播放器右上角也可一键切换）", playerThemeCombo),
+            SettingRow("图片查看器主题", "图片预览窗口也可随时切换", imageTheme),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
             SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
@@ -420,6 +439,13 @@ public sealed class SettingsView : Grid
             accentRow));
 
         // Tray
+        var record = new ToggleSwitch { IsChecked = s.RecordComments };
+        record.IsCheckedChanged += (_, _) => { s.RecordComments = record.IsChecked == true; s.Save(); };
+        root.Children.Add(SectionCard("常规 / 隐私",
+            SettingRow("记录评论", "本地保存自己发表的评论与回复，可在「我的 → 评论记录」查看", record)));
+
+        var pageNav = new ToggleSwitch { IsChecked = s.EnableMouseSideKeyPageNav };
+        pageNav.IsCheckedChanged += (_, _) => { s.EnableMouseSideKeyPageNav = pageNav.IsChecked == true; s.Save(); };
         var sideKeys = new ToggleSwitch { IsChecked = s.EnableMouseSideKeys };
         var mapping = new ComboBox { ItemsSource = new[] { "XButton1 返回 · XButton2 前进", "XButton2 返回 · XButton1 前进" },
             SelectedIndex = s.MouseBackButton == "XButton1" ? 0 : 1, IsEnabled = s.EnableMouseSideKeys };
@@ -433,6 +459,7 @@ public sealed class SettingsView : Grid
         };
         root.Children.Add(SectionCard("快捷键 · 鼠标侧键",
             SettingRow("启用鼠标侧键", "在图片预览和动态评论窗口中，任一侧键均可关闭窗口", sideKeys),
+            SettingRow("页面翻页", "关闭后返回侧键仅关闭弹层/返回上一级，前进侧键停用", pageNav),
             SettingRow("主窗口导航", null, mapping)));
 
         var closeToTray = new ToggleSwitch { IsEnabled = _minimizeToTray is not null, IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };

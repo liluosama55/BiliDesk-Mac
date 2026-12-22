@@ -1093,6 +1093,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             reloadVideoShot()
         }
         detailLoadTask?.cancel(); detailLoadedBvid = nil; commentsLoadedBvid = nil
+        commentsPanel.invalidateVideo()
+        drawerTabs.setLabel("评论", forSegment: 1)
         if picker != nil && descriptor.bridgeUrl != nil {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.picker != nil else { return }
@@ -3931,8 +3933,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         drawerTabs.isHidden = isLiveMode
         sidebarClose.isHidden = isLiveMode
         liveDanmakuPanel.isHidden = !isLiveMode
-        detailPanel.isHidden = isLiveMode || activeDrawerTab != 0
-        commentsPanel.isHidden = isLiveMode || activeDrawerTab != 1
+        detailPanel.setVisible(!isLiveMode && activeDrawerTab == 0)
+        commentsPanel.setVisible(!isLiveMode && activeDrawerTab == 1)
         episodesContainer.isHidden = isLiveMode || activeDrawerTab != 2
     }
 
@@ -3965,6 +3967,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 let payload = try JSONDecoder().decode(VideoDetailPayload.self, from: data)
                 self.detailLoadedBvid = bvid
                 self.detailPanel.maxDurationSeconds = self.player.currentItem?.duration.seconds ?? Double(self.descriptor?.durationSeconds ?? 0)
+                if let count = payload.replyCount, self.commentsLoadedBvid != bvid {
+                    self.commentsPanel.onTotalChanged?(count)
+                }
                 self.detailPanel.render(payload)
             } catch is CancellationError { }
               catch {
@@ -4213,6 +4218,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         guard !sidebarBuilt else { return }; sidebarBuilt = true
 
         drawerTabs.segmentStyle = .rounded
+        drawerTabs.controlSize = .large
+        drawerTabs.segmentDistribution = .fill
+        drawerTabs.font = .systemFont(ofSize: 14, weight: .semibold)
+        drawerTabs.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        commentsPanel.onTotalChanged = { [weak self] count in
+            self?.drawerTabs.setLabel("评论 \(formatCompactCount(count))", forSegment: 1)
+        }
+        detailPanel.onShowEpisodes = { [weak self] in self?.openDrawer(tab: 2) }
         drawerTabs.selectedSegment = activeDrawerTab
         drawerTabs.target = self
         drawerTabs.action = #selector(drawerTabChanged)
@@ -4347,7 +4360,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         NSLayoutConstraint.activate([
             drawerTabs.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 12),
             drawerTabs.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 12),
-            drawerTabs.trailingAnchor.constraint(lessThanOrEqualTo: sidebarClose.leadingAnchor, constant: -8),
+            drawerTabs.trailingAnchor.constraint(equalTo: sidebarClose.leadingAnchor, constant: -8),
             sidebarClose.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
             sidebarClose.centerYAnchor.constraint(equalTo: drawerTabs.centerYAnchor),
             sidebarClose.widthAnchor.constraint(equalToConstant: 22),
@@ -5154,6 +5167,16 @@ MainActor.assumeIsolated {
         dm.enabled = false
         checks["vodHiddenClears"] = dm.hoverFrame == nil && dm.drawnCount == 0
         dm.enabled = true
+        let segmentData = Data(#"{"text":"测试","type":2,"bizId":5000000000}"#.utf8)
+        let segment = try? JSONDecoder().decode(DescSegmentItem.self, from: segmentData)
+        checks["descSegmentDecoding"] = segment?.text == "测试" && segment?.type == 2 && segment?.bizId == 5000000000
+        let rich = TimestampTextView(text: "🎬@测试 01:23 av123", onSeek: nil)
+        rich.highlightMentions([(NSRange(location: 2, length: 3), 5000000000)])
+        let links = rich.textStorage
+        checks["descSegmentMixedLinks"] =
+            (links?.attribute(.link, at: 2, effectiveRange: nil) as? String) == "bilidesk-inline:https://space.bilibili.com/5000000000"
+            && (links?.attribute(.link, at: 6, effectiveRange: nil) as? URL)?.scheme == "bilidesk-seek"
+            && (links?.attribute(.link, at: 12, effectiveRange: nil) as? String) == "bilidesk-inline:av123"
         checks["commentsThreshold"] = CommentsPanelView.shouldLoadMore(distance: 160, busy: false, hasMore: true, count: 1)
             && !CommentsPanelView.shouldLoadMore(distance: 161, busy: false, hasMore: true, count: 1)
             && !CommentsPanelView.shouldLoadMore(distance: 0, busy: true, hasMore: true, count: 1)

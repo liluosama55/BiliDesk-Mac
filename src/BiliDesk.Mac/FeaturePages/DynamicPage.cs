@@ -884,6 +884,7 @@ public sealed partial class FeaturePages
                 bool cBusy = false;
                 bool cLoadedOnce = false;
                 long replyRoot = 0, replyParent = 0;
+                string replyName = "";
                 var seenRpids = new HashSet<long>();
 
                 var cmStack = new StackPanel { Spacing = 8 };
@@ -942,7 +943,7 @@ public sealed partial class FeaturePages
 
                 void ClearReplyTarget()
                 {
-                    replyRoot = replyParent = 0;
+                    replyRoot = replyParent = 0; replyName = "";
                     replyHintRow.IsVisible = false;
                     replyHintTb.Text = "";
                 }
@@ -976,7 +977,7 @@ public sealed partial class FeaturePages
                     rpBtn.Click += (_, _) =>
                     {
                         replyRoot = rootRpid;
-                        replyParent = item.Rpid;
+                        replyParent = item.Rpid; replyName = item.UserName;
                         replyHintTb.Text = "回复 @" + item.UserName;
                         replyHintRow.IsVisible = true;
                         cmInput.FocusInput();
@@ -1088,7 +1089,9 @@ public sealed partial class FeaturePages
                     cmSendBtn.IsEnabled = false;
                     try
                     {
-                        var r = await api.PostCommentAsync(cOid, text, replyRoot, replyParent, type: cType);
+                        var r = await api.PostCommentAsync(cOid, text, replyRoot, replyParent, type: cType,
+                            sourceTitle: string.IsNullOrWhiteSpace(post.Title) ? $"{post.AuthorName} 的动态" : post.Title,
+                            replyToUser: replyName, targetUrl: $"https://t.bilibili.com/{post.Id}");
                         if (!r.ok) { report(r.err ?? "评论发送失败"); return; }
                         cmInput.Clear();
                         ClearReplyTarget();

@@ -32,6 +32,7 @@ public sealed class DynamicCommentsWindow : Window
     private bool alive = true, commentsBusy;
     private int commentPage = 1, mode = 3;
     private long replyRoot, replyParent;
+    private string replyName = "";
     private readonly HashSet<long> commentIds = new();
 
     private static TextBlock Text(string text, double size = 13.5, bool bold = false)
@@ -541,7 +542,9 @@ public sealed class DynamicCommentsWindow : Window
                     uploaded.Add(up.image!);
                 }
             }
-            var r = await api.PostCommentAsync(oid, value, replyRoot, replyParent, uploaded, type: commentType);
+            var r = await api.PostCommentAsync(oid, value, replyRoot, replyParent, uploaded, type: commentType,
+                sourceTitle: string.IsNullOrWhiteSpace(post.Title) ? $"{post.AuthorName} 的动态" : post.Title,
+                replyToUser: replyName, targetUrl: $"https://t.bilibili.com/{post.Id}");
             Ensure(r.ok, r.err);
             entry.Clear();
             pendingImagePaths.Clear();
@@ -613,7 +616,7 @@ public sealed class DynamicCommentsWindow : Window
 
     private void ClearReply()
     {
-        replyRoot = replyParent = 0;
+        replyRoot = replyParent = 0; replyName = "";
         replying.Text = "";
         replying.IsVisible = false;
         entry.Watermark = "发表动态评论…（支持添加图片）";
@@ -707,7 +710,7 @@ public sealed class DynamicCommentsWindow : Window
         actions.Children.Add(MakeAction("回复", () =>
         {
             replyRoot = root;
-            replyParent = item.Rpid;
+            replyParent = item.Rpid; replyName = item.UserName;
             replying.Text = "回复 @" + item.UserName;
             replying.IsVisible = true;
             entry.FocusInput();

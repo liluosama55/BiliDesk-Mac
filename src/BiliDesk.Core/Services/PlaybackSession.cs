@@ -206,7 +206,7 @@ public sealed class PlaybackSession
         if (position < 0 || position > 86400) throw new ArgumentOutOfRangeException(nameof(position));
         long aid; bool shouldReportCloud = false; await gate.WaitAsync();
         try {
-            if (current is null || current.Bvid != bvid || cid != reportedCid) return;
+            if (IncognitoService.Instance.IsActive || current is null || current.Bvid != bvid || cid != reportedCid) return;
             int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
             aid = current.Aid; PlaybackProgressStore.Save(bvid,cid,duration > 0 && position >= duration - 3 ? 0 : position);
             string key = $"{bvid}|{reportedCid}";
@@ -217,7 +217,7 @@ public sealed class PlaybackSession
                 shouldReportCloud = true;
             }
         } finally { gate.Release(); }
-        if (report is not null && shouldReportCloud) try { await report(aid,reportedCid,position); } catch { /* History synchronization never interrupts playback. */ }
+        if (report is not null && shouldReportCloud && !IncognitoService.Instance.IsActive) try { await report(aid,reportedCid,position); } catch { /* History synchronization never interrupts playback. */ }
     }
 
     public async Task<NavigationState> StateAsync(bool expandQueue = false)
@@ -712,6 +712,7 @@ public sealed class PlaybackBridge : IDisposable
                 var relatedList = (rel.ok ? rel.items : null) ?? new List<VideoItem>();
                 result = new {
                     bvid = d.Bvid, aid = d.Aid, title = d.Title, desc = d.Desc, cover = d.Pic,
+                    descSegments = d.DescSegments.Select(s => new { text = s.Text, type = s.Type, bizId = s.BizId }),
                     owner = d.Owner, ownerMid = d.OwnerMid, ownerFace = d.OwnerFace,
                     ownerFollower = upCard.ok ? upCard.follower : 0,
                     ownerLikes = upCard.ok ? upCard.likes : 0,
@@ -904,7 +905,10 @@ public sealed class PlaybackBridge : IDisposable
                     }
                     if (string.IsNullOrEmpty(text) && (pics is null || pics.Count == 0))
                         throw new ArgumentException("评论内容不能为空");
-                    var res = await api.PostCommentAsync(d.Aid, text, rootRpid, parentRpid, pics);
+                    var replyTo = root.TryGetProperty("replyToUser", out var user) && user.ValueKind == JsonValueKind.String
+                        ? user.GetString() ?? "" : "";
+                    var res = await api.PostCommentAsync(d.Aid, text, rootRpid, parentRpid, pics,
+                        bvid: d.Bvid, sourceTitle: d.Title, replyToUser: replyTo);
                     if (!res.ok) throw new InvalidOperationException(res.err ?? "发送评论失败");
                     result = new { ok = true };
                 } else if (action == "comment_delete") {

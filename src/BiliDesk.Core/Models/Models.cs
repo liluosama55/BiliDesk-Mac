@@ -272,6 +272,7 @@ public class VideoItem : System.ComponentModel.INotifyPropertyChanged
 /// <summary>视频详情</summary>
 public class VideoDetail
 {
+    public List<VideoDescSegment> DescSegments { get; set; } = [];
     public string Bvid { get; set; } = "";
     public string Title { get; set; } = "";
     public string Pic { get; set; } = "";
@@ -892,6 +893,8 @@ public class CommentItem : System.ComponentModel.INotifyPropertyChanged
 /// <summary>云端收藏夹(账号下的一个收藏夹分组)</summary>
 public class FavFolder : System.ComponentModel.INotifyPropertyChanged
 {
+    public static int PrivacyFromAttr(long attr) => (attr & 1) != 0 ? 1 : 0;
+    public bool IsDefault { get; set; }
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
     public long Id { get; set; }
@@ -1023,6 +1026,12 @@ public class MsgSession : System.ComponentModel.INotifyPropertyChanged
 /// <summary>一条私信</summary>
 public class MsgItem
 {
+    public bool IsOfficialNotify { get; set; }
+    public bool IsSystemTip { get; set; }
+    public string NotifyTitle { get; set; } = "";
+    public string NotifyBody { get; set; } = "";
+    public string NotifyCover { get; set; } = "";
+    public string NotifyLink { get; set; } = "";
     public long SenderUid { get; set; }
     /// <summary>消息序号: 用它排序而不是靠接口返回顺序 —— 接口在新旧方向上没有稳定保证</summary>
     public long Seqno { get; set; }
@@ -1198,6 +1207,10 @@ public static class PlayerBarDefaults
 /// <summary>应用设置</summary>
 public class AppSettings
 {
+    public bool IncognitoPermanent { get; set; }
+    public bool RecordComments { get; set; } = true;
+    public ImageViewerThemeMode ImageViewerTheme { get; set; } = ImageViewerThemeMode.FollowTheme;
+    public bool EnableMouseSideKeyPageNav { get; set; } = true;
     public string SkeletonAnimationMode { get; set; } = "follow";
     public double ImagePreviewWidth { get; set; } = 1120;
     public double ImagePreviewHeight { get; set; } = 760;
@@ -1735,4 +1748,28 @@ public static class SponsorCategories
                 return item.ColorHex;
         return "#00D400";
     }
+}
+
+public enum ImageViewerThemeMode { FollowTheme = 0, Dark = 1, Light = 2 }
+
+public sealed class VideoDescSegment
+{
+    public string Text { get; set; } = "";
+    public int Type { get; set; }
+    public long BizId { get; set; }
+}
+
+public sealed record CommentRecord
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public long Oid { get; init; }
+    public int Type { get; init; } = 1;
+    public long Rpid { get; init; }
+    public long RootRpid { get; init; }
+    public string Bvid { get; init; } = "";
+    public string SourceTitle { get; init; } = "";
+    public string TargetUrl { get; init; } = "";
+    public string Content { get; init; } = "";
+    public string ReplyToUser { get; init; } = "";
+    public DateTime CreatedAtUtc { get; init; } = DateTime.UtcNow;
 }

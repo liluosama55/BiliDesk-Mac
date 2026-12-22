@@ -29,6 +29,7 @@ public sealed class VideoDetailsWindow : Window
     private bool alive = true, commentsBusy, relatedLoaded, liked, inLater, followed;
     private int commentPage = 1, mode = 3;
     private long replyRoot, replyParent;
+    private string replyName = "";
     private readonly HashSet<long> commentIds = new();
     private static TextBlock Text(string text, double size = 14) => new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
     public VideoDetailsWindow(ApiClient api, string bvid, Func<string,Task> play, System.Action? download = null)
@@ -105,7 +106,8 @@ public sealed class VideoDetailsWindow : Window
                     uploaded.Add(up.image!);
                 }
             }
-            var r = await api.PostCommentAsync(detail!.Aid, value, replyRoot, replyParent, uploaded);
+            var r = await api.PostCommentAsync(detail!.Aid, value, replyRoot, replyParent, uploaded,
+                bvid: bvid, sourceTitle: detail.Title, replyToUser: replyName);
             Ensure(r.ok, r.err);
             entry.Clear();
             pendingImagePaths.Clear();
@@ -218,7 +220,7 @@ public sealed class VideoDetailsWindow : Window
         try { var r = await api.GetRelatedAsync(bvid); if (!alive) return; Ensure(r.ok,r.err); related.Children.Clear(); foreach (var item in r.items ?? new()) related.Children.Add(Action(item.Title + " · " + item.Author, () => play(item.Bvid))); if (related.Children.Count == 0) related.Children.Add(Text("暂无相关推荐")); }
         catch (Exception ex) { relatedLoaded = false; if (alive) status.Text = ex.Message; }
     }
-    private void ClearReply() { replyRoot = replyParent = 0; replying.Text = ""; entry.Watermark = "评论内容，点击发送才提交"; }
+    private void ClearReply() { replyRoot = replyParent = 0; replyName = ""; replying.Text = ""; entry.Watermark = "评论内容，点击发送才提交"; }
     private bool commentsHasMore = true;
     private async Task LoadComments()
     {
@@ -236,7 +238,7 @@ public sealed class VideoDetailsWindow : Window
         var actions = new WrapPanel(); Button? commentLike = null, dislike = null;
         commentLike = Action((item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount, async () => { var r = await api.CommentLikeAsync(detail!.Aid,item.Rpid,!item.IsLiked); Ensure(r.ok,r.err); item.IsLiked = !item.IsLiked; item.LikeCount = Math.Max(0, item.LikeCount + (item.IsLiked ? 1 : -1)); if (item.IsLiked) item.IsDisliked = false; commentLike!.Content = (item.IsLiked ? "已赞 " : "赞 ") + item.LikeCount; });
         dislike = Action(item.IsDisliked ? "取消点踩" : "点踩", async () => { var r = await api.CommentDislikeAsync(detail!.Aid,item.Rpid,!item.IsDisliked); Ensure(r.ok,r.err); item.IsDisliked = !item.IsDisliked; if (item.IsDisliked) item.IsLiked = false; dislike!.Content = item.IsDisliked ? "取消点踩" : "点踩"; }); actions.Children.Add(commentLike); actions.Children.Add(dislike);
-        actions.Children.Add(Action("回复", () => { replyRoot = root; replyParent = item.Rpid; replying.Text = "回复 @" + item.UserName; entry.FocusInput(); return Task.CompletedTask; }));
+        actions.Children.Add(Action("回复", () => { replyRoot = root; replyParent = item.Rpid; replyName = item.UserName; replying.Text = "回复 @" + item.UserName; entry.FocusInput(); return Task.CompletedTask; }));
         var replies = new StackPanel { Spacing = 8, Margin = new Thickness(16,0,0,0) }; int page = 1; var seen = new HashSet<long>();
         if (item.Rpid == root) actions.Children.Add(Action("查看更多回复", async () => { var r = await api.GetReplyRepliesAsync(detail!.Aid,root,page); Ensure(r.ok,r.err); page++; foreach (var reply in r.items) if (seen.Add(reply.Rpid)) replies.Children.Add(CommentRow(reply,root)); }));
         var card = new Border { Child = body, Padding = new Thickness(14), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10) };

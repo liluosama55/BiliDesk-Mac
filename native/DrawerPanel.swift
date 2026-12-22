@@ -104,11 +104,20 @@ struct RelatedVideoItem: Decodable {
     var viewCountText: String?
 }
 
+struct DescSegmentItem: Decodable {
+    let text: String
+    let type: Int
+    let bizId: Int64
+}
+
 struct VideoDetailPayload: Decodable {
     var bvid: String
     var aid: Int64
     var title: String
     var desc: String
+    var descSegments: [DescSegmentItem]?
+    var tags: [String]?
+    var replyCount: Int64?
     var cover: String?
     var owner: String
     var ownerMid: Int64
@@ -280,6 +289,23 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
         }
         textStorage?.setAttributedString(attr)
         invalidateIntrinsicContentSize()
+    }
+
+    // Parse the full string once, then give explicit desc_v2 links precedence.
+    func highlightMentions(_ mentions: [(NSRange, Int64)]) {
+        guard !mentions.isEmpty, let storage = textStorage else { return }
+        let blue = linkTextAttributes?[.foregroundColor] as? NSColor ?? .linkColor
+        linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { link, range, _ in
+            if link != nil { storage.addAttribute(.foregroundColor, value: blue, range: range) }
+        }
+        let pink = NSColor(srgbRed: 251/255, green: 114/255, blue: 153/255, alpha: 1)
+        for (range, mid) in mentions {
+            storage.addAttributes([
+                .link: "bilidesk-inline:https://space.bilibili.com/\(mid)",
+                .foregroundColor: pink
+            ], range: range)
+        }
     }
 
     func applyEmotes(_ emotes: [String: CommentEmoteEntry], fontSize: CGFloat, loadImage: @escaping (String) async -> NSImage?) {
@@ -465,14 +491,41 @@ final class RelatedRowButton: NSView {
 }
 
 @MainActor
+private final class DrawerScrollView: NSScrollView {
+    private var savedOrigin = NSPoint.zero
+
+    func setPanelVisible(_ visible: Bool) {
+        if visible {
+            documentView?.layoutSubtreeIfNeeded()
+            contentView.scroll(to: savedOrigin)
+            reflectScrolledClipView(contentView)
+        } else {
+            savedOrigin = contentView.bounds.origin
+        }
+    }
+
+    func resetPosition() {
+        savedOrigin = .zero
+        setPanelVisible(true)
+    }
+}
+
 final class DetailPanelView: NSView {
-    private let scroll = NSScrollView()
+    private let scroll = DrawerScrollView()
+
+    func setVisible(_ visible: Bool) {
+        guard isHidden == visible else { return }
+        isHidden = !visible
+        scroll.setPanelVisible(visible)
+    }
+
     private let content = FlippedView()
     private let stack = NSStackView()
     private let loadingLabel = NSTextField(labelWithString: "正在加载视频简介…")
     private var detail: VideoDetailPayload?
     private var onlineViewersText: String?
     private weak var statsLabelRef: NSTextField?
+    var onShowEpisodes: (() -> Void)?
     private var descExpanded = false
     private var avatarTask: Task<Void, Never>?
 
@@ -562,8 +615,7 @@ final class DetailPanelView: NSView {
         descExpanded = false
         relatedExpanded = false
         rebuild()
-        scroll.contentView.scroll(to: .zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
+        scroll.resetPosition()
     }
 
     private func rebuild() {
@@ -735,44 +787,64 @@ final class DetailPanelView: NSView {
         stack.addArrangedSubview(actionBar)
         actionBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        // 4. 简介正文卡片
-        let cleanDesc = d.desc.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanDesc.isEmpty && cleanDesc != "-" {
-            let descCard = NSView()
-            descCard.wantsLayer = true
-            descCard.layer?.cornerRadius = 10
-            descCard.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-            descCard.translatesAutoresizingMaskIntoConstraints = false
-
-            let displayDesc = (!descExpanded && cleanDesc.count > 130) ? String(cleanDesc.prefix(130)) + "…" : cleanDesc
-            let descText = TimestampTextView(text: displayDesc, fontSize: 12, textColor: NSColor.white.withAlphaComponent(0.84), maxSeconds: maxDurationSeconds, onSeek: onSeek)
-            descText.translatesAutoresizingMaskIntoConstraints = false
-            descCard.addSubview(descText)
-
-            var constraints = [
-                descText.topAnchor.constraint(equalTo: descCard.topAnchor, constant: 10),
-                descText.leadingAnchor.constraint(equalTo: descCard.leadingAnchor, constant: 10),
-                descText.trailingAnchor.constraint(equalTo: descCard.trailingAnchor, constant: -10)
-            ]
-            if cleanDesc.count > 130 {
-                let toggle = NSButton(title: descExpanded ? "收起简介" : "展开全部简介", target: self, action: #selector(toggleDescExpand))
-                toggle.isBordered = false
-                toggle.font = .systemFont(ofSize: 11.5, weight: .medium)
-                toggle.contentTintColor = pink
-                toggle.translatesAutoresizingMaskIntoConstraints = false
-                descCard.addSubview(toggle)
-                constraints.append(contentsOf: [
-                    toggle.topAnchor.constraint(equalTo: descText.bottomAnchor, constant: 6),
-                    toggle.leadingAnchor.constraint(equalTo: descCard.leadingAnchor, constant: 10),
-                    toggle.bottomAnchor.constraint(equalTo: descCard.bottomAnchor, constant: -8)
-                ])
+        var body = ""
+        var mentions: [(NSRange, Int64)] = []
+        for segment in d.descSegments ?? [] {
+            if segment.type == 2 && !segment.text.isEmpty {
+                let name = segment.text.hasPrefix("@") ? segment.text : "@" + segment.text
+                if segment.bizId > 0 {
+                    mentions.append((NSRange(location: body.utf16.count, length: name.utf16.count), segment.bizId))
+                }
+                body += name
             } else {
-                constraints.append(descText.bottomAnchor.constraint(equalTo: descCard.bottomAnchor, constant: -10))
+                body += segment.text
             }
-            NSLayoutConstraint.activate(constraints)
-            stack.addArrangedSubview(descCard)
-            descCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
+        if body.isEmpty { body = d.desc.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if body == "-" { body = "" }
+        let tags = (d.tags ?? []).filter { !$0.isEmpty }.map { "#" + $0 }.joined(separator: "  ")
+        if !tags.isEmpty { body += (body.isEmpty ? "" : "\n\n") + tags }
+
+        if !body.isEmpty {
+            let label = tags.isEmpty ? "简介" : "简介与标签"
+            let toggle = NSButton(title: (descExpanded ? "收起" : "展开") + label,
+                                  target: self, action: #selector(toggleDescExpand))
+            toggle.isBordered = false
+            toggle.font = .systemFont(ofSize: 13, weight: .medium)
+            toggle.contentTintColor = pink
+            stack.addArrangedSubview(toggle)
+            toggle.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            if descExpanded {
+                let text = TimestampTextView(text: body, fontSize: 13, maxSeconds: maxDurationSeconds, onSeek: onSeek)
+                text.highlightMentions(mentions)
+                text.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(text)
+                text.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+        }
+
+        let entry = NSButton(title: "", target: self, action: #selector(showEpisodes))
+        entry.isBordered = false
+        entry.wantsLayer = true
+        entry.layer?.cornerRadius = 10
+        entry.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        let caption = NSTextField(wrappingLabelWithString: "合集 / 选集 / 播放顺序  ›")
+        caption.font = .systemFont(ofSize: 15, weight: .semibold)
+        caption.textColor = .white
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        entry.setAccessibilityLabel(caption.stringValue)
+        let passthrough = PassThroughStackView()
+        passthrough.translatesAutoresizingMaskIntoConstraints = false
+        passthrough.addArrangedSubview(caption)
+        entry.addSubview(passthrough)
+        stack.addArrangedSubview(entry)
+        NSLayoutConstraint.activate([
+            entry.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            passthrough.leadingAnchor.constraint(equalTo: entry.leadingAnchor, constant: 14),
+            passthrough.trailingAnchor.constraint(equalTo: entry.trailingAnchor, constant: -14),
+            passthrough.topAnchor.constraint(equalTo: entry.topAnchor, constant: 14),
+            passthrough.bottomAnchor.constraint(equalTo: entry.bottomAnchor, constant: -14)
+        ])
 
         // 5. 相关推荐（最多 40 条，默认展开前 5 条 + 一键展开剩余）
         if !d.related.isEmpty {
@@ -800,6 +872,8 @@ final class DetailPanelView: NSView {
     }
 
     private var relatedExpanded = false
+
+    @objc private func showEpisodes() { onShowEpisodes?() }
 
     @objc private func expandRelated() {
         relatedExpanded = true
@@ -962,12 +1036,70 @@ final class DetailPanelView: NSView {
 }
 
 @MainActor
+// Track the stationary envelope, never the sliding buttons. Only the
+// exposed strip accepts clicks while closed.
+private final class CommentHandle: NSView {
+    let write = NSButton(title: "写评论", target: nil, action: nil)
+    let top = NSButton(title: "回到顶部", target: nil, action: nil)
+    private let tray = NSView(frame: NSRect(x: 86, y: 2, width: 90, height: 72))
+    private var expanded = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        tray.wantsLayer = true
+        tray.layer?.cornerRadius = 12
+        tray.layer?.backgroundColor = NSColor(white: 0.22, alpha: 0.97).cgColor
+        addSubview(tray)
+        for (index, button) in [write, top].enumerated() {
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 13, weight: .medium)
+            button.contentTintColor = .white
+            button.frame = NSRect(x: 4, y: index == 0 ? 36 : 2, width: 82, height: 34)
+            tray.addSubview(button)
+        }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+            .mouseEnteredAndExited, .mouseMoved], owner: self, userInfo: nil))
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !expanded && convert(point, from: superview).x < 86 { return nil }
+        return super.hitTest(point)
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        if convert(event.locationInWindow, from: nil).x >= 78 { slide(true) }
+    }
+    override func mouseExited(with event: NSEvent) { slide(false) }
+
+    private func slide(_ open: Bool) {
+        guard expanded != open else { return }
+        expanded = open
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.16
+            tray.animator().setFrameOrigin(NSPoint(x: open ? 4 : 86, y: 2))
+        }
+    }
+}
+
 final class CommentsPanelView: NSView, NSTextFieldDelegate {
-    private let countLabel = NSTextField(labelWithString: "评论")
+    var onTotalChanged: ((Int64) -> Void)?
+    private let countLabel = NSTextField(labelWithString: "评论排序")
     private let hotBtn = NSButton(title: "最热", target: nil, action: nil)
     private let newBtn = NSButton(title: "最新", target: nil, action: nil)
     private let refreshBtn = NSButton(title: "", target: nil, action: nil)
-    private let scroll = NSScrollView()
+    private let scroll = DrawerScrollView()
+
+    func setVisible(_ visible: Bool) {
+        guard isHidden == visible else { return }
+        isHidden = !visible
+        scroll.setPanelVisible(visible)
+    }
+
     private let content = FlippedView()
     private let stack = NSStackView()
     private let loadMoreBtn = NSButton(title: "加载更多评论", target: nil, action: nil)
@@ -1263,6 +1395,31 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         ])
 
         updateSortStyle()
+        let handle = CommentHandle(frame: .zero)
+        handle.translatesAutoresizingMaskIntoConstraints = false
+        handle.write.target = self
+        handle.write.action = #selector(focusComposer)
+        handle.top.target = self
+        handle.top.action = #selector(scrollToTop)
+        addSubview(handle)
+        NSLayoutConstraint.activate([
+            handle.trailingAnchor.constraint(equalTo: trailingAnchor),
+            handle.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            handle.widthAnchor.constraint(equalToConstant: 94),
+            handle.heightAnchor.constraint(equalToConstant: 76)
+        ])
+    }
+
+    @objc private func focusComposer() {
+        window?.makeFirstResponder(inputField)
+    }
+
+    @objc private func scrollToTop() { scroll.resetPosition() }
+
+    func invalidateVideo() {
+        requestGeneration += 1
+        hasMore = false
+        scroll.resetPosition()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -1276,6 +1433,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     }
 
     func resetAndLoad() {
+        scroll.resetPosition()
         clearReplyTarget()
         requestGeneration += 1
         busy = false
@@ -1346,7 +1504,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
                 guard generation == requestGeneration else { return }
                 page = reqPage
                 total = payload.total
-                countLabel.stringValue = "评论 \(formatCompactCount(total))"
+                onTotalChanged?(total)
                 if reset {
                     clearList()
                     items = []

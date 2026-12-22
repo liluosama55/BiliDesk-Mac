@@ -52,11 +52,16 @@ public sealed class SettingsStore : AppSettings
             }
         }
         catch (Exception error) { CoreDiagnostics.ReportError(error); }
-        finally { Sanitize(); }
+        finally
+        {
+            Sanitize();
+            if (ReferenceEquals(this, Instance)) IncognitoService.Instance.InitializeFromSettings();
+        }
     }
 
     public void Sanitize()
     {
+        if (!Enum.IsDefined(ImageViewerTheme)) ImageViewerTheme = ImageViewerThemeMode.FollowTheme;
         if (DownloadSaveFormat != "split") DownloadSaveFormat = "mp4";
         if (SkeletonAnimationMode is not ("always" or "never")) SkeletonAnimationMode = "follow";
         ImagePreviewWidth = Math.Clamp(ImagePreviewWidth, 480, 16384);

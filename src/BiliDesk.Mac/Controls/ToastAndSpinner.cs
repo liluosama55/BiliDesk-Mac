@@ -1,3 +1,4 @@
+using BiliDesk.Models;
 using Avalonia;
 using Avalonia.Animation;
 using Avalonia.Controls;
@@ -160,6 +161,16 @@ public sealed class LoadingRing : Control
 /// </summary>
 public sealed class ImagePreviewWindow : Window
 {
+    internal static event Action? ThemeChanged;
+    internal static void SetTheme(ImageViewerThemeMode mode)
+    {
+        var settings = SettingsStore.Instance;
+        if (settings.ImageViewerTheme == mode) return;
+        settings.ImageViewerTheme = mode;
+        settings.Save();
+        ThemeChanged?.Invoke();
+    }
+
     private const int MaxOriginalBytes = 32 * 1024 * 1024;
     private double _scale = 1.0;
     private double _tx, _ty;
@@ -234,7 +245,7 @@ public sealed class ImagePreviewWindow : Window
         PropertyChanged += (_, e) => { if (e.Property == WindowStateProperty) Remember(); };
         Closing += (_, _) => { Remember(); ready = false; settings.Flush(); };
 
-        _status[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("MutedBrush");
+        _status.TextTrimming = TextTrimming.CharacterEllipsis;
         RenderOptions.SetBitmapInterpolationMode(_image, BitmapInterpolationMode.HighQuality);
         _image.RenderTransform = new TransformGroup { Children = { _scaleTransform, _translate } };
         _image.RenderTransformOrigin = new RelativePoint(0.5, 0.5, RelativeUnit.Relative);
@@ -359,6 +370,8 @@ public sealed class ImagePreviewWindow : Window
         var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var button in new[] { resetBtn, copyBtn, saveBtn })
             button.CornerRadius = new CornerRadius(18);
+        var themeButton = new Button { FontSize = 18, Width = 40, HorizontalContentAlignment = HorizontalAlignment.Center };
+        rightBtns.Children.Add(themeButton);
         rightBtns.Children.Add(resetBtn);
         rightBtns.Children.Add(copyBtn);
         rightBtns.Children.Add(saveBtn);
@@ -368,8 +381,30 @@ public sealed class ImagePreviewWindow : Window
 
         var root = new Grid();
         root.Children.Add(stage);
-        bar.VerticalAlignment = VerticalAlignment.Bottom;
-        root.Children.Add(bar);
+        var footer = new Border { Child = bar, VerticalAlignment = VerticalAlignment.Bottom };
+        root.RowDefinitions = new RowDefinitions("*,Auto");
+        Grid.SetRow(footer, 1);
+        root.Children.Add(footer);
+        bool Dark() => settings.ImageViewerTheme switch
+        {
+            ImageViewerThemeMode.Dark => true,
+            ImageViewerThemeMode.Light => false,
+            _ => ActualThemeVariant == Avalonia.Styling.ThemeVariant.Dark
+        };
+        void ApplyViewerTheme()
+        {
+            bool dark = Dark();
+            stage.Background = Brush.Parse(dark ? "#101219" : "#F1F2F5");
+            footer.Background = Brush.Parse(dark ? "#20232B" : "#FFFFFF");
+            _status.Foreground = Brush.Parse(dark ? "#E3E6EF" : "#343641");
+            themeButton.Content = dark ? "☀" : "☾";
+            ToolTip.SetTip(themeButton, dark ? "切换至浅色" : "切换至深色");
+        }
+        themeButton.Click += (_, _) => SetTheme(Dark() ? ImageViewerThemeMode.Light : ImageViewerThemeMode.Dark);
+        ActualThemeVariantChanged += (_, _) => ApplyViewerTheme();
+        Opened += (_, _) => { ThemeChanged += ApplyViewerTheme; ApplyViewerTheme(); };
+        Closed += (_, _) => ThemeChanged -= ApplyViewerTheme;
+        ApplyViewerTheme();
 
         KeyDown += (_, e) =>
         {

@@ -69,6 +69,7 @@ internal static class Program
             return;
         }
         SettingsStore.Instance.Load();
+        IncognitoService.Instance.InitializeFromSettings();
         SessionManager.Instance.Load();
         SearchHistoryService.Instance.Load();
         if (!string.IsNullOrWhiteSpace(SettingsStore.Instance.DownloadDir))

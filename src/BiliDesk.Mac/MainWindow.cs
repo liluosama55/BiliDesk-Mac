@@ -94,6 +94,8 @@ public sealed class MainWindow : Window
     private Button? authorSubBackBtn;
     private Button? authorFollowingsChip;
     private StackPanel? floatingQuickBar;
+    private readonly Border quickAction = new();
+    private readonly Border scrollTopAction;
     private Button? authorThemeButton;
     private DayNightIcon? authorThemeIcon;
     private readonly ContentControl dynamicHost = new() { IsVisible = false };
@@ -321,7 +323,15 @@ public sealed class MainWindow : Window
 
     private async void NavigateSide(bool back)
     {
+        if (back)
+        {
+            if (partitionPanel?.IsVisible == true) { HidePartitionFlyout(); return; }
+            if (authorSearchDropdown?.IsVisible == true) { CollapseAuthorSearch(); return; }
+            if (filterPopover?.IsVisible == true) { filterPopover.IsVisible = false; return; }
+            if (editMode) { SetEditMode(false); return; }
+        }
         if (embeddedHost.IsVisible) { if (back) CloseEmbedded(); return; }
+        if (!SettingsStore.Instance.EnableMouseSideKeyPageNav) return;
         var from = back ? backVisits : forwardVisits;
         if (currentVisit == null || !from.TryPop(out var visit)) return;
         (back ? forwardVisits : backVisits).Push(currentVisit);
@@ -404,8 +414,10 @@ public sealed class MainWindow : Window
 
         var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, VerticalAlignment = VerticalAlignment.Bottom };
         titleRow.PointerPressed += (_, e) => { if (e.Source == titleRow && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) BeginMoveDrag(e); };
-        greetingText.VerticalAlignment = VerticalAlignment.Bottom;
-        greetingText.Margin = new Thickness(0, 0, 0, 4);
+        greetingText.VerticalAlignment = VerticalAlignment.Top;
+        greetingText.Margin = new Thickness(0, 2, 0, 0);
+        greetingText.LineHeight = 18;
+        greetingText.MaxLines = 2;
         titleRow.Children.Add(authorSubBackBtn);
         titleRow.Children.Add(heading);
         titleRow.Children.Add(greetingText);
@@ -439,7 +451,9 @@ public sealed class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 10, 12)
         };
-        floatingQuickBar.Children.Add(FeaturePages.MakeFloatingSquareBtn("回到顶部", "M12 19V5M6 11L12 5L18 11", () => { scroll.Offset = default; return Task.CompletedTask; }));
+        scrollTopAction = FeaturePages.MakeFloatingSquareBtn("回到顶部", "M12 19V5M6 11L12 5L18 11", () => { scroll.Offset = default; return Task.CompletedTask; });
+        quickAction.Child = scrollTopAction;
+        floatingQuickBar.Children.Add(quickAction);
         floatingQuickBar.Children.Add(FeaturePages.MakeFloatingSquareBtn("刷新当前页面", "M20 12A8 8 0 1 1 17.6 6.3M20 4V9H15", () => LoadPageAsync(forceRefresh: true)));
 
         // Floating Theme toggle (#3)
@@ -490,6 +504,15 @@ public sealed class MainWindow : Window
         Grid.SetRowSpan(authorSearchCard, 2);
         main.Children.Add(authorSearchScrim);
         main.Children.Add(authorSearchCard);
+        greetingText.TextTrimming = TextTrimming.CharacterEllipsis;
+        greetingText.TextWrapping = TextWrapping.Wrap;
+        main.LayoutUpdated += (_, _) =>
+        {
+            if (!greetingText.IsVisible || greetingText.TranslatePoint(default, main) is not { } origin) return;
+            double edge = authorSearchCard.IsVisible ? authorSearchCard.Bounds.Left : main.Bounds.Width;
+            double limit = Math.Max(0, Math.Floor(edge - origin.X - 16));
+            if (greetingText.MaxWidth != limit) greetingText.MaxWidth = limit;
+        };
 
         // Inline Embedded Page Host (covers intro + content inside main column with Back bar)
         var backBtn = new Button { Content = "← 返回", Padding = new Thickness(12, 6) };
@@ -538,12 +561,7 @@ public sealed class MainWindow : Window
         {
             var pt = e.GetCurrentPoint(this);
             var props = pt.Properties;
-            if (props.IsXButton1Pressed || props.IsXButton2Pressed)
-            {
-                if (partitionPanel?.IsVisible == true) { HidePartitionFlyout(); e.Handled = true; }
-                else if (embeddedHost.IsVisible) { CloseEmbedded(); e.Handled = true; }
-                return;
-            }
+            if (props.IsXButton1Pressed || props.IsXButton2Pressed) return; // handled by MouseNavigation
             if (!e.Handled && props.IsLeftButtonPressed && pt.Position.Y <= 78 && !IsInteractiveControl(e.Source))
             {
                 if (e.ClickCount == 2)
@@ -1503,17 +1521,12 @@ public sealed class MainWindow : Window
         }
     }
 
-    private static string TimeGreeting()
+    private void RefreshGreeting()
     {
-        int h = DateTime.Now.Hour;
-        return h switch
-        {
-            >= 5 and < 11 => "早上好 (・ω・)ノ",
-            >= 11 and < 14 => "中午好 ~",
-            >= 14 and < 18 => "下午好 ~",
-            >= 18 and < 23 => "晚上好 ~",
-            _ => "夜深了 (-ω-)zZ"
-        };
+        greetingText.Text = IsAuthorHomeSection(section)
+            ? BiliDesk.Helpers.GreetingPolicy.GetGreeting(SessionManager.Instance.HasLogin ? cachedUser?.Name : null)
+            : "";
+        greetingText.IsVisible = !string.IsNullOrEmpty(greetingText.Text);
     }
 
     private async Task SwitchSectionAsync(string key)
@@ -1616,9 +1629,7 @@ public sealed class MainWindow : Window
             _ when IsAuthorHomeSection(section) => "首页",
             _ => section
         };
-        bool isHome = IsAuthorHomeSection(section);
-        greetingText.Text = isHome ? TimeGreeting() : "";
-        greetingText.IsVisible = !string.IsNullOrEmpty(greetingText.Text);
+        RefreshGreeting();
         if (authorSubBackBtn is not null)
             authorSubBackBtn.IsVisible = section is "历史" or "收藏" or "稍后再看" or "消息" or "关注" or "分区" or "搜索";
         if (authorFollowingsChip is not null)
@@ -1712,7 +1723,7 @@ public sealed class MainWindow : Window
                 keyword = target.Value;
             }
             else keyword = value;
-            SearchHistoryService.Instance.Add(keyword, CurrentSearchScope());
+            if (!IncognitoService.Instance.IsActive) SearchHistoryService.Instance.Add(keyword, CurrentSearchScope());
             section = "搜索"; page = 1; await LoadPageAsync(forceRefresh: true);
         }
         catch (Exception ex) { NotifyToast("解析搜索输入失败：" + ex.Message); }
@@ -1766,10 +1777,20 @@ public sealed class MainWindow : Window
 
     private void AddPlayAllControls(Panel bar, Func<Task> onPlayAll, Action rebuildBar)
     {
-        var playAll = new Button { Content = "▶ 播放全部", Padding = new Thickness(12, 5) };
-        playAll.Classes.Add("accent-btn");
-        playAll.Click += async (_, _) => await onPlayAll();
-        bar.Children.Add(playAll);
+        if (section == "收藏")
+        {
+            quickAction.Child = FeaturePages.MakeFloatingSquareBtn("播放全部", "M6 4L20 12L6 20Z", onPlayAll);
+            var top = new Button { Content = "↑ 回到顶部", Padding = new Thickness(12, 5) };
+            top.Click += (_, _) => scroll.Offset = default;
+            bar.Children.Add(top);
+        }
+        else
+        {
+            var playAll = new Button { Content = "▶ 播放全部", Padding = new Thickness(12, 5) };
+            playAll.Classes.Add("accent-btn");
+            playAll.Click += async (_, _) => await onPlayAll();
+            bar.Children.Add(playAll);
+        }
 
         var orderBtn = new Button { Content = $"顺序：{PlayAllOrderLabel()} ▾", Padding = new Thickness(11, 5) };
         orderBtn.Classes.Add("glass-chip");
@@ -1820,7 +1841,7 @@ public sealed class MainWindow : Window
                 selectedFolderId = f.Id;
                 selectedFolderTitle = f.Title;
                 page = 1;
-                await LoadPageAsync(forceRefresh: true);
+                await LoadPageAsync();
             };
             favFolderBar.Children.Add(btn);
         }
@@ -1875,6 +1896,7 @@ public sealed class MainWindow : Window
         SetEditMode(false);
         searchSortBar.IsVisible = false;
         historyKindBar.IsVisible = false;
+        quickAction.Child = scrollTopAction;
         favFolderBar.IsVisible = false;
         editBar.IsVisible = false;
 
@@ -1925,6 +1947,7 @@ public sealed class MainWindow : Window
         dynamicHost.IsVisible = false;
         scroll.IsVisible = true;
         scroll.Content = scrollInner;
+        cards.IsVisible = section != "收藏";
         cards.Children.Clear();
         scroll.Offset = default;
         renderedKeys.Clear();
@@ -2086,7 +2109,7 @@ public sealed class MainWindow : Window
         }
         finally
         {
-            if (request == generation) mainSpinner.IsActive = false;
+            if (request == generation) { mainSpinner.IsActive = false; cards.IsVisible = true; }
         }
     }
 
@@ -2524,6 +2547,7 @@ public sealed class MainWindow : Window
             bool refresh = accountMid.HasValue;
             accountMid = mid;
             cachedUser = null;
+            RefreshGreeting();
             cachedUserAvatar = null;
             cachedFavFolders.Clear();
             selectedFolderId = null;
@@ -2550,6 +2574,7 @@ public sealed class MainWindow : Window
         {
             SessionManager.Instance.UpdateProfile(user.data);
             cachedUser = user.data;
+            RefreshGreeting();
             featurePageCache.Clear();
             if (!string.IsNullOrWhiteSpace(user.data.Face))
             {
@@ -2876,9 +2901,10 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 播放器底部迷你进度条与章节刻度增强：控制栏自动收起时在视频最底边保留一条细进度线（含缓冲、SponsorBlock 片段与双色高对比章节刻度，自动过滤重叠刻度），鼠标移动唤出控制栏后自动隐去。\n\n" +
-            "• 播放器主题升级：原「播放器控制栏配色」更名为「播放器主题」并移入「通用 → 外观与布局」（默认跟随应用主题）；浅色视频边带与听视频画布调整为压暗中性白 #E5E5E5；播放器右上角新增太阳/月亮一键切换按钮，实时生效并同步写回设置。\n\n" +
-            "• 应用内更新下载：检查更新弹窗支持直接流式下载 Mac 安装包（实时显示下载速度、进度与剩余时间，支持随时取消并清理临时文件、自动核对 SHA256，完成后一键打开安装包或在 Finder 中显示）。";
+            "• 收藏夹隐私修复 &「我的」页改版：修复默认收藏夹被误显为「公开」的问题（正确按 attr bit0 解析隐私）；重做「我的」页资料卡与快捷入口、收藏夹标题行与空夹引导、切换收藏夹防残留骨架覆盖，并互换「回到顶部 / 播放全部」按钮顺序。\n\n" +
+            "• 无痕浏览模式 & 本机评论记录：支持「仅本次 / 永久保存」无痕浏览（匿名搜索、不上报观看/阅读历史、不写本地进度与搜索历史）；本地记录自己发出的评论与回复，可在「我的 → 评论记录」查看、跳转来源或删除。\n\n" +
+            "• 播放器右侧栏升级：解析视频简介 desc_v2，支持 B 站粉可点击 @提及；扩大「简介 / 评论 / 选集」标签热区并纳入评论数点击、独立记忆滚动位置、简介/标签默认收起、放大合集入口，评论区新增右侧贴边悬停滑出把手。\n\n" +
+            "• 私信、图片查看器与首页体验：私信支持官方通知卡片、居中系统提示条（消除原始 JSON 痕迹）、内联 B 站表情、蓝链直达与应用内视频封面卡片；图片查看器支持浅/深色独立主题与太阳月亮实时切换；首页新增带昵称趣味问候语与鼠标侧键翻页开关。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {
