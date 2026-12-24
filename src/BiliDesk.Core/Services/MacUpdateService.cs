@@ -28,7 +28,7 @@ public sealed record MacUpdateDownloadProgress(
 /// <summary>Anonymous release checks and user-initiated DMG downloads.</summary>
 public sealed class MacUpdateService
 {
-    public const string CurrentVersion = "1.2.5";
+    public const string CurrentVersion = "1.2.6";
     private readonly HttpClient client;
     public MacUpdateService(HttpClient client) { this.client = client; }
 
