@@ -2,18 +2,70 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+private func adaptiveDrawerColor(light: NSColor, dark: NSColor) -> NSColor {
+    NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua ? light : dark
+    }
+}
+
+private extension NSView {
+    var isLightDrawerAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+    }
+}
+
+private final class AdaptiveSurfaceView: NSView {
+    var dynamicBackgroundColor: NSColor? { didSet { needsDisplay = true } }
+    var dynamicBorderColor: NSColor? { didSet { needsDisplay = true } }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if let bg = dynamicBackgroundColor {
+                layer?.backgroundColor = bg.cgColor
+            }
+            if let border = dynamicBorderColor {
+                layer?.borderColor = border.cgColor
+            }
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
 /// Borderless pill button cell that geometrically centers its title horizontally and vertically
 /// without Aqua push-button bezel/baseline offsets.
 final class CenteredPillButtonCell: NSButtonCell {
     var horizontalPadding: CGFloat = 10
     var pillTextColor: NSColor = .white
 
-    private func resolvedAttributedTitle() -> NSAttributedString {
+    private func resolvedColor(in controlView: NSView?, alpha: CGFloat) -> NSColor {
+        guard alpha < 0.999 else { return pillTextColor }
+        var resolved = pillTextColor
+        let appearance = controlView?.effectiveAppearance ?? NSApp?.effectiveAppearance
+        let resolve = {
+            if let srgb = self.pillTextColor.usingColorSpace(.sRGB) {
+                resolved = srgb.withAlphaComponent(srgb.alphaComponent * alpha)
+            }
+        }
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+            resolve()
+        }
+        return resolved
+    }
+
+    private func resolvedAttributedTitle(in controlView: NSView? = nil) -> NSAttributedString {
         let f = font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
         let alpha: CGFloat = !isEnabled ? 0.45 : (isHighlighted ? 0.72 : 1.0)
         return NSAttributedString(string: title, attributes: [
             .font: f,
-            .foregroundColor: pillTextColor.withAlphaComponent(pillTextColor.alphaComponent * alpha)
+            .foregroundColor: resolvedColor(in: controlView, alpha: alpha)
         ])
     }
 
@@ -25,7 +77,7 @@ final class CenteredPillButtonCell: NSButtonCell {
     override func drawBezel(withFrame frame: NSRect, in controlView: NSView) {}
 
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
-        let attr = resolvedAttributedTitle()
+        let attr = resolvedAttributedTitle(in: controlView)
         let sz = attr.size()
         let x = cellFrame.minX + round((cellFrame.width - sz.width) / 2.0)
         let y = cellFrame.minY + round((cellFrame.height - sz.height) / 2.0)
@@ -199,7 +251,7 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
     var onOpenSpace: ((Int64) -> Void)?
     private static let timeRegex = try? NSRegularExpression(pattern: "(?<![0-9:])(\\d{1,2})[：:](\\d{2})(?:[：:](\\d{2}))?(?![0-9:])")
 
-    init(text: String, fontSize: CGFloat = 12.5, textColor: NSColor = NSColor.white.withAlphaComponent(0.92), maxSeconds: Double = .infinity, atNameToMid: [String: Int64]? = nil, onOpenSpace: ((Int64) -> Void)? = nil, onSeek: ((Double, String) -> Void)?) {
+    init(text: String, fontSize: CGFloat = 12.5, textColor: NSColor = .labelColor, maxSeconds: Double = .infinity, atNameToMid: [String: Int64]? = nil, onOpenSpace: ((Int64) -> Void)? = nil, onSeek: ((Double, String) -> Void)?) {
         self.onSeek = onSeek
         self.onOpenSpace = onOpenSpace
         super.init(frame: .zero, textContainer: nil)
@@ -220,7 +272,10 @@ final class TimestampTextView: NSTextView, NSTextViewDelegate {
         textContainerInset = .zero
         delegate = self
         linkTextAttributes = [
-            .foregroundColor: NSColor(calibratedRed: 0.42, green: 0.78, blue: 1.0, alpha: 1.0),
+            .foregroundColor: adaptiveDrawerColor(
+                light: NSColor(calibratedRed: 0.0, green: 0.45, blue: 0.85, alpha: 1.0),
+                dark: NSColor(calibratedRed: 0.42, green: 0.78, blue: 1.0, alpha: 1.0)
+            ),
             .cursor: NSCursor.pointingHand
         ]
         setRichText(text, fontSize: fontSize, textColor: textColor, maxSeconds: maxSeconds, atNameToMid: atNameToMid)
@@ -423,7 +478,7 @@ final class RelatedRowButton: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 9
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+        layer?.backgroundColor = (isLightDrawerAppearance ? NSColor.black.withAlphaComponent(0.05) : NSColor.white.withAlphaComponent(0.05)).cgColor
         translatesAutoresizingMaskIntoConstraints = false
 
         coverView.wantsLayer = true
@@ -443,7 +498,7 @@ final class RelatedRowButton: NSView {
 
         let title = NSTextField(wrappingLabelWithString: item.title)
         title.font = .systemFont(ofSize: 13, weight: .medium)
-        title.textColor = NSColor.white.withAlphaComponent(0.94)
+        title.textColor = .labelColor
         title.maximumNumberOfLines = 2
         title.lineBreakMode = .byTruncatingTail
         title.translatesAutoresizingMaskIntoConstraints = false
@@ -484,6 +539,11 @@ final class RelatedRowButton: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { loadTask?.cancel() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = (isLightDrawerAppearance ? NSColor.black.withAlphaComponent(0.05) : NSColor.white.withAlphaComponent(0.05)).cgColor
+    }
 
     override func mouseDown(with event: NSEvent) {
         onClick()
@@ -602,6 +662,11 @@ final class DetailPanelView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { avatarTask?.cancel() }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if detail != nil { rebuild() }
+    }
+
     func showLoading(_ text: String = "正在加载视频简介…") {
         detail = nil
         avatarTask?.cancel()
@@ -625,6 +690,10 @@ final class DetailPanelView: NSView {
 
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
 
+        let isLight = isLightDrawerAppearance
+        let surfaceBg = (isLight ? NSColor.black.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.08)).cgColor
+        let subtleBg = (isLight ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.14)).cgColor
+
         // 1. UP 主信息行
         let upRow = NSView()
         upRow.translatesAutoresizingMaskIntoConstraints = false
@@ -632,7 +701,7 @@ final class DetailPanelView: NSView {
         avatar.wantsLayer = true
         avatar.layer?.cornerRadius = 18
         avatar.layer?.masksToBounds = true
-        avatar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        avatar.layer?.backgroundColor = (isLight ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.12)).cgColor
         avatar.imageScaling = .scaleProportionallyUpOrDown
         avatar.translatesAutoresizingMaskIntoConstraints = false
         if let face = d.ownerFace, !face.isEmpty {
@@ -643,7 +712,7 @@ final class DetailPanelView: NSView {
         }
         let upName = NSTextField(labelWithString: d.owner)
         upName.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        upName.textColor = .white
+        upName.textColor = .labelColor
         upName.lineBreakMode = .byTruncatingTail
         upName.translatesAutoresizingMaskIntoConstraints = false
         if d.ownerMid > 0 {
@@ -661,10 +730,10 @@ final class DetailPanelView: NSView {
         configureCenteredPillButton(
             followBtn,
             font: .systemFont(ofSize: 11.5, weight: .semibold),
-            textColor: d.followed ? NSColor.white.withAlphaComponent(0.85) : .white,
+            textColor: d.followed ? .labelColor : .white,
             horizontalPadding: 12)
         followBtn.layer?.cornerRadius = 12
-        followBtn.layer?.backgroundColor = d.followed ? NSColor.white.withAlphaComponent(0.14).cgColor : pink.cgColor
+        followBtn.layer?.backgroundColor = d.followed ? subtleBg : pink.cgColor
         followBtn.translatesAutoresizingMaskIntoConstraints = false
 
         var upStatsParts: [String] = []
@@ -704,7 +773,7 @@ final class DetailPanelView: NSView {
         // 2. 标题与统计
         let titleLabel = NSTextField(wrappingLabelWithString: d.title)
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = .white
+        titleLabel.textColor = .labelColor
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(titleLabel)
         titleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -732,12 +801,12 @@ final class DetailPanelView: NSView {
             b.isBordered = false
             b.wantsLayer = true
             b.layer?.cornerRadius = 10
-            b.layer?.backgroundColor = active ? pink.withAlphaComponent(0.22).cgColor : NSColor.white.withAlphaComponent(0.08).cgColor
+            b.layer?.backgroundColor = active ? pink.withAlphaComponent(0.22).cgColor : surfaceBg
             b.translatesAutoresizingMaskIntoConstraints = false
             b.heightAnchor.constraint(equalToConstant: 48).isActive = true
             b.setAccessibilityLabel(title)
 
-            let tint = active ? pink : NSColor.white.withAlphaComponent(0.9)
+            let tint = active ? pink : NSColor.labelColor
             let contentStack = PassThroughStackView()
             contentStack.orientation = .vertical
             contentStack.alignment = .centerX
@@ -827,10 +896,10 @@ final class DetailPanelView: NSView {
         entry.isBordered = false
         entry.wantsLayer = true
         entry.layer?.cornerRadius = 10
-        entry.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        entry.layer?.backgroundColor = surfaceBg
         let caption = NSTextField(wrappingLabelWithString: "合集 / 选集 / 播放顺序  ›")
         caption.font = .systemFont(ofSize: 15, weight: .semibold)
-        caption.textColor = .white
+        caption.textColor = .labelColor
         caption.translatesAutoresizingMaskIntoConstraints = false
         entry.setAccessibilityLabel(caption.stringValue)
         let passthrough = PassThroughStackView()
@@ -850,7 +919,7 @@ final class DetailPanelView: NSView {
         if !d.related.isEmpty {
             let relHeader = NSTextField(labelWithString: "相关推荐（\(d.related.count)）")
             relHeader.font = .systemFont(ofSize: 13.5, weight: .semibold)
-            relHeader.textColor = NSColor.white.withAlphaComponent(0.9)
+            relHeader.textColor = .labelColor
             stack.addArrangedSubview(relHeader)
 
             let initialCount = relatedExpanded ? d.related.count : min(5, d.related.count)
@@ -1105,6 +1174,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private let loadMoreBtn = NSButton(title: "加载更多评论", target: nil, action: nil)
 
     private let composerBar = NSView()
+    private let composerDivider = NSView()
     private let replyBanner = NSStackView()
     private let replyLabel = NSTextField(labelWithString: "")
     private let cancelReplyBtn = NSButton(title: "×", target: nil, action: nil)
@@ -1162,7 +1232,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
         countLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        countLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        countLabel.textColor = .labelColor
         countLabel.translatesAutoresizingMaskIntoConstraints = false
 
         for btn in [hotBtn, newBtn] {
@@ -1220,20 +1290,18 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
             loadMoreBtn,
             title: "加载更多评论",
             font: .systemFont(ofSize: 12, weight: .medium),
-            textColor: NSColor.white.withAlphaComponent(0.85),
+            textColor: .labelColor,
             horizontalPadding: 14)
         loadMoreBtn.layer?.cornerRadius = 8
-        loadMoreBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         loadMoreBtn.translatesAutoresizingMaskIntoConstraints = false
         loadMoreBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
         // Composer bar
         composerBar.wantsLayer = true
-        composerBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
         composerBar.translatesAutoresizingMaskIntoConstraints = false
 
-        let divider = NSView()
-        divider.wantsLayer = true; divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.1).cgColor
+        let divider = composerDivider
+        divider.wantsLayer = true
         divider.translatesAutoresizingMaskIntoConstraints = false
 
         replyLabel.font = .systemFont(ofSize: 11); replyLabel.textColor = pink
@@ -1284,34 +1352,34 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         inputCell.isBordered = false
         inputCell.isBezeled = false
         inputCell.font = .systemFont(ofSize: 12.5, weight: .regular)
-        inputCell.textColor = .white
+        inputCell.textColor = .labelColor
         inputCell.placeholderAttributedString = NSAttributedString(
             string: "发一条友善的评论（支持回车/发图）",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.45)
+                .foregroundColor: NSColor.placeholderTextColor
             ])
         inputField.cell = inputCell
         inputField.allowsEditingTextAttributes = true
         inputField.importsGraphics = false
         inputField.focusRingType = .none
-        inputField.appearance = NSAppearance(named: .darkAqua)
         inputField.wantsLayer = true
-        inputField.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
         inputField.layer?.cornerRadius = 8
         inputField.layer?.borderWidth = 0.75
-        inputField.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         inputField.delegate = self
         inputField.translatesAutoresizingMaskIntoConstraints = false
+
+        let iconTint = adaptiveDrawerColor(
+            light: NSColor.black.withAlphaComponent(0.72),
+            dark: NSColor.white.withAlphaComponent(0.84)
+        )
 
         pickEmoteBtn.image = NSImage(systemSymbolName: "face.smiling", accessibilityDescription: "插入表情")
         pickEmoteBtn.isBordered = false
         pickEmoteBtn.wantsLayer = true
         pickEmoteBtn.layer?.cornerRadius = 8
-        pickEmoteBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
         pickEmoteBtn.layer?.borderWidth = 0.75
-        pickEmoteBtn.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        pickEmoteBtn.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+        pickEmoteBtn.contentTintColor = iconTint
         pickEmoteBtn.toolTip = "插入 B 站表情"
         pickEmoteBtn.target = self
         pickEmoteBtn.action = #selector(toggleCommentEmotePicker)
@@ -1321,10 +1389,8 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         pickImageBtn.isBordered = false
         pickImageBtn.wantsLayer = true
         pickImageBtn.layer?.cornerRadius = 8
-        pickImageBtn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
         pickImageBtn.layer?.borderWidth = 0.75
-        pickImageBtn.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        pickImageBtn.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+        pickImageBtn.contentTintColor = iconTint
         pickImageBtn.toolTip = "添加图片（最多 9 张，支持 PNG/JPG/GIF/WebP/HEIC）"
         pickImageBtn.target = self
         pickImageBtn.action = #selector(pickCommentImages)
@@ -1395,6 +1461,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         ])
 
         updateSortStyle()
+        applyAppearanceColors()
         let handle = CommentHandle(frame: .zero)
         handle.translatesAutoresizingMaskIntoConstraints = false
         handle.write.target = self
@@ -1425,6 +1492,30 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit { for t in avatarTasks { t.cancel() } }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
+    }
+
+    private func applyAppearanceColors() {
+        let isLight = isLightDrawerAppearance
+        let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
+        let fieldBg = (isLight ? NSColor.black.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.09)).cgColor
+        let fieldBorder = (isLight ? NSColor.black.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.14)).cgColor
+        loadMoreBtn.layer?.backgroundColor = (isLight ? NSColor.black.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.08)).cgColor
+        composerBar.layer?.backgroundColor = (isLight ? NSColor.black.withAlphaComponent(0.04) : NSColor.black.withAlphaComponent(0.28)).cgColor
+        composerDivider.layer?.backgroundColor = (isLight ? NSColor.black.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.10)).cgColor
+        inputField.layer?.backgroundColor = fieldBg
+        inputField.layer?.borderColor = fieldBorder
+        pickEmoteBtn.layer?.backgroundColor = fieldBg
+        pickEmoteBtn.layer?.borderColor = fieldBorder
+        pickImageBtn.layer?.backgroundColor = fieldBg
+        pickImageBtn.layer?.borderColor = pendingImages.isEmpty ? fieldBorder : pink.withAlphaComponent(0.6).cgColor
+        hotBtn.needsDisplay = true
+        newBtn.needsDisplay = true
+        loadMoreBtn.needsDisplay = true
+    }
+
     func clearDraft() {
         inputField.stringValue = ""
         pendingImages.removeAll()
@@ -1447,9 +1538,9 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
     private func updateSortStyle() {
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
-        hotBtn.setPillTextColor(mode == 3 ? pink : NSColor.white.withAlphaComponent(0.60))
+        hotBtn.setPillTextColor(mode == 3 ? pink : .secondaryLabelColor)
         hotBtn.layer?.backgroundColor = mode == 3 ? pink.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor
-        newBtn.setPillTextColor(mode == 2 ? pink : NSColor.white.withAlphaComponent(0.60))
+        newBtn.setPillTextColor(mode == 2 ? pink : .secondaryLabelColor)
         newBtn.layer?.backgroundColor = mode == 2 ? pink.withAlphaComponent(0.18).cgColor : NSColor.clear.cgColor
     }
 
@@ -1538,10 +1629,13 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
 
     private func makeCommentCard(_ item: CommentEntry, rootRpid: Int64, isSub: Bool) -> NSView {
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
-        let card = NSView()
+        let card = AdaptiveSurfaceView()
         card.wantsLayer = true
         card.layer?.cornerRadius = isSub ? 7 : 10
-        card.layer?.backgroundColor = NSColor.white.withAlphaComponent(isSub ? 0.04 : 0.06).cgColor
+        card.dynamicBackgroundColor = adaptiveDrawerColor(
+            light: NSColor.black.withAlphaComponent(isSub ? 0.04 : 0.055),
+            dark: NSColor.white.withAlphaComponent(isSub ? 0.04 : 0.06)
+        )
         card.translatesAutoresizingMaskIntoConstraints = false
 
         let avatarSize: CGFloat = isSub ? 22 : 28
@@ -1549,7 +1643,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         avatar.wantsLayer = true
         avatar.layer?.cornerRadius = avatarSize / 2
         avatar.layer?.masksToBounds = true
-        avatar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        avatar.layer?.backgroundColor = (isLightDrawerAppearance ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.12)).cgColor
         avatar.imageScaling = .scaleProportionallyUpOrDown
         avatar.translatesAutoresizingMaskIntoConstraints = false
         if let face = item.userFace, !face.isEmpty {
@@ -1572,7 +1666,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         if item.isPinned { nameParts = "[置顶] " + nameParts }
         let nameLabel = NSTextField(labelWithString: nameParts)
         nameLabel.font = .systemFont(ofSize: isSub ? 11.5 : 12, weight: .semibold)
-        nameLabel.textColor = (item.isUp || item.isPinned) ? pink : NSColor.white.withAlphaComponent(0.88)
+        nameLabel.textColor = (item.isUp || item.isPinned) ? pink : .labelColor
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         if let mid = item.mid, mid > 0 {
@@ -1806,7 +1900,7 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
     private func insertEmoteIntoInput(emoji: String, url: String) {
         let baseAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
-            .foregroundColor: NSColor.white
+            .foregroundColor: NSColor.labelColor
         ]
         func insertAttr(_ attr: NSAttributedString) {
             if let editor = inputField.currentEditor() as? NSTextView, let storage = editor.textStorage {
@@ -2002,10 +2096,15 @@ final class CommentsPanelView: NSView, NSTextFieldDelegate {
         let hasImages = !pendingImages.isEmpty
         attachedScroll.isHidden = !hasImages
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
-        pickImageBtn.contentTintColor = hasImages ? pink : NSColor.white.withAlphaComponent(0.84)
+        let isLight = isLightDrawerAppearance
+        let iconTint = adaptiveDrawerColor(
+            light: NSColor.black.withAlphaComponent(0.72),
+            dark: NSColor.white.withAlphaComponent(0.84)
+        )
+        pickImageBtn.contentTintColor = hasImages ? pink : iconTint
         pickImageBtn.layer?.borderColor = hasImages
             ? pink.withAlphaComponent(0.6).cgColor
-            : NSColor.white.withAlphaComponent(0.14).cgColor
+            : (isLight ? NSColor.black.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.14)).cgColor
 
         guard hasImages else { return }
 
@@ -2155,7 +2254,7 @@ private final class CommentThumbnailView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        layer?.backgroundColor = (isLightDrawerAppearance ? NSColor.black.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.08)).cgColor
         translatesAutoresizingMaskIntoConstraints = false
         let initial: CGFloat = singleMode ? 112 : 82
         widthConstraint = widthAnchor.constraint(equalToConstant: initial)
