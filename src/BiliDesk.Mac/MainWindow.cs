@@ -349,7 +349,71 @@ public sealed class MainWindow : Window
     {
         MouseNavigation.Bind(this, NavigateSide);
         Title = "BiliDesk · Mac";
-        Width = 1280; Height = 840; MinWidth = 880; MinHeight = 600;
+        MinWidth = 880; MinHeight = 600;
+        var winSettings = SettingsStore.Instance;
+        PixelPoint? savedPos = winSettings.MainWindowX is int wx && winSettings.MainWindowY is int wy ? new(wx, wy) : null;
+        var targetScreen = savedPos is { } wp ? Screens.ScreenFromPoint(wp) ?? Screens.Primary : Screens.Primary;
+        double startWidth = Math.Clamp(winSettings.MainWindowWidth, MinWidth, 16384);
+        double startHeight = Math.Clamp(winSettings.MainWindowHeight, MinHeight, 16384);
+        bool restoreMaximized = winSettings.MainWindowMaximized;
+        if (targetScreen is not null)
+        {
+            var area = targetScreen.WorkingArea;
+            var scale = Math.Max(1.0, targetScreen.Scaling);
+            double maxW = area.Width / scale;
+            double maxH = area.Height / scale;
+            // Heal previously polluted saved Normal bounds that filled the entire working area when maximized.
+            if (restoreMaximized && startWidth >= maxW - 4 && startHeight >= maxH - 4)
+            {
+                startWidth = 1280;
+                startHeight = 840;
+            }
+            startWidth = Math.Max(MinWidth, Math.Min(startWidth, maxW));
+            startHeight = Math.Max(MinHeight, Math.Min(startHeight, maxH));
+            Width = startWidth;
+            Height = startHeight;
+            if (savedPos is { } pos)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Position = new PixelPoint(
+                    Math.Clamp(pos.X, area.X, Math.Max(area.X, area.Right - (int)Math.Ceiling(startWidth * scale))),
+                    Math.Clamp(pos.Y, area.Y, Math.Max(area.Y, area.Bottom - (int)Math.Ceiling(startHeight * scale))));
+            }
+            else
+            {
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+        }
+        else
+        {
+            Width = startWidth;
+            Height = startHeight;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+        bool placementReady = false;
+        void RememberMainWindowPlacement()
+        {
+            if (!placementReady || WindowState is WindowState.Minimized or WindowState.FullScreen) return;
+            winSettings.MainWindowMaximized = WindowState == WindowState.Maximized;
+            if (WindowState == WindowState.Normal && Bounds.Width >= MinWidth && Bounds.Height >= MinHeight)
+            {
+                winSettings.MainWindowWidth = Math.Round(Bounds.Width);
+                winSettings.MainWindowHeight = Math.Round(Bounds.Height);
+                winSettings.MainWindowX = Position.X;
+                winSettings.MainWindowY = Position.Y;
+            }
+            winSettings.SaveDebounced(350);
+        }
+        Opened += (_, _) =>
+        {
+            if (restoreMaximized && WindowState == WindowState.Normal)
+                WindowState = WindowState.Maximized;
+            placementReady = true;
+        };
+        SizeChanged += (_, _) => RememberMainWindowPlacement();
+        PositionChanged += (_, _) => RememberMainWindowPlacement();
+        PropertyChanged += (_, e) => { if (e.Property == WindowStateProperty) RememberMainWindowPlacement(); };
+        Closing += (_, _) => { RememberMainWindowPlacement(); winSettings.Flush(); };
         MacTheme.StyleWindow(this, extendTitleBar: true);
         MacTheme.Changed += RefreshNavPalette;
         FilterService.Instance.Changed += ApplyFilterToCurrentWall;
@@ -2632,7 +2696,27 @@ public sealed class MainWindow : Window
 
     private async Task ShowLoginAsync(bool fresh = false)
     {
-        var dialog = new Window { Title = "哔哩哔哩登录", Width = 440, Height = 640, CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        double uiFactor = Math.Clamp(SettingsStore.Instance.UiScalePercent / 100.0, 0.8, 1.5);
+        double loginW = Math.Round(440 * Math.Max(1.0, uiFactor));
+        double loginH = Math.Round(640 * Math.Max(1.0, uiFactor));
+        var loginScreen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+        if (loginScreen is not null)
+        {
+            var area = loginScreen.WorkingArea;
+            var scale = Math.Max(1.0, loginScreen.Scaling);
+            loginW = Math.Max(380, Math.Min(loginW, area.Width / scale - 40));
+            loginH = Math.Max(460, Math.Min(loginH, area.Height / scale - 40));
+        }
+        var dialog = new Window
+        {
+            Title = "哔哩哔哩登录",
+            Width = loginW,
+            Height = loginH,
+            MinWidth = 380,
+            MinHeight = 460,
+            CanResize = true,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
         var stack = new StackPanel { Margin = new Thickness(28), Spacing = 16, HorizontalAlignment = HorizontalAlignment.Stretch };
         stack.Children.Add(Text("使用哔哩哔哩 App 扫码", 20, true));
         var qr = new Image { Width = 240, Height = 240 }; stack.Children.Add(qr);
@@ -2901,10 +2985,10 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 收藏夹隐私修复 &「我的」页改版：修复默认收藏夹被误显为「公开」的问题（正确按 attr bit0 解析隐私）；重做「我的」页资料卡与快捷入口、收藏夹标题行与空夹引导、切换收藏夹防残留骨架覆盖，并互换「回到顶部 / 播放全部」按钮顺序。\n\n" +
-            "• 无痕浏览模式 & 本机评论记录：支持「仅本次 / 永久保存」无痕浏览（匿名搜索、不上报观看/阅读历史、不写本地进度与搜索历史）；本地记录自己发出的评论与回复，可在「我的 → 评论记录」查看、跳转来源或删除。\n\n" +
-            "• 播放器右侧栏升级：解析视频简介 desc_v2，支持 B 站粉可点击 @提及；扩大「简介 / 评论 / 选集」标签热区并纳入评论数点击、独立记忆滚动位置、简介/标签默认收起、放大合集入口，评论区新增右侧贴边悬停滑出把手。\n\n" +
-            "• 私信、图片查看器与首页体验：私信支持官方通知卡片、居中系统提示条（消除原始 JSON 痕迹）、内联 B 站表情、蓝链直达与应用内视频封面卡片；图片查看器支持浅/深色独立主题与太阳月亮实时切换；首页新增带昵称趣味问候语与鼠标侧键翻页开关。";
+            "• 主窗口几何与最大化状态记忆（#196）：自动记住主窗口位置、常规尺寸与最大化状态；从最大化还原时准确回到原常规尺寸，不再污染记忆数据。\n\n" +
+            "• 全屏控制栏自动收起优化（#198）：全屏模式下鼠标停留在控制栏区域不再阻止自动收起，暂停或播放后画面更纯净（拖动进度/音量或输入弹幕时仍保持常显）。\n\n" +
+            "• 登录弹窗高缩放防裁切（#199）：扫码登录窗口支持自由调整大小，并按当前界面缩放倍率自动放大初始尺寸（适配屏幕工作区），高缩放下二维码与操作按钮完整可见。\n\n" +
+            "• 选集封面尺寸对齐：播放器右侧「选集 / 合集」列表封面由 120×68 调整为 128×72（圆角 8pt），与「相关推荐」卡片尺寸保持统一。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {

@@ -96,7 +96,7 @@ final class CoverRowCell: NSTableCellView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true; layer?.cornerRadius = 7
-        coverView.wantsLayer = true; coverView.layer?.cornerRadius = 6; coverView.layer?.masksToBounds = true
+        coverView.wantsLayer = true; coverView.layer?.cornerRadius = 8; coverView.layer?.masksToBounds = true
         coverView.layer?.backgroundColor = NSColor(calibratedWhite: 0.22, alpha: 1).cgColor
         coverView.imageScaling = .scaleProportionallyUpOrDown
         titleLabel.maximumNumberOfLines = 2; titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
@@ -106,7 +106,7 @@ final class CoverRowCell: NSTableCellView {
         durationLabel.drawsBackground = true; durationLabel.backgroundColor = NSColor.black.withAlphaComponent(0.7)
         for child in [coverView, titleLabel, authorLabel, durationLabel] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
         NSLayoutConstraint.activate([
-            coverView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), coverView.centerYAnchor.constraint(equalTo: centerYAnchor), coverView.widthAnchor.constraint(equalToConstant: 120), coverView.heightAnchor.constraint(equalToConstant: 68),
+            coverView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), coverView.centerYAnchor.constraint(equalTo: centerYAnchor), coverView.widthAnchor.constraint(equalToConstant: 128), coverView.heightAnchor.constraint(equalToConstant: 72),
             titleLabel.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 10), titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8), titleLabel.topAnchor.constraint(equalTo: coverView.topAnchor, constant: 1), titleLabel.heightAnchor.constraint(equalToConstant: 38),
             authorLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor), authorLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor), authorLabel.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -1),
             durationLabel.trailingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: -4), durationLabel.bottomAnchor.constraint(equalTo: coverView.bottomAnchor, constant: -4)
@@ -3343,9 +3343,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         chromeTimer = Timer.scheduledTimer(withTimeInterval: chromeHideDelay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                // Do not remove a focused search field or interrupt a drag/menu interaction.
+                // Do not remove a focused input field or interrupt a drag/menu interaction.
+                // In fullscreen, allow idle auto-hide even when the pointer rests on the bottom bar.
+                let isFullscreen = self.window.styleMask.contains(.fullScreen)
                 let mouse = self.toolbarContainer.convert(self.window.mouseLocationOutsideOfEventStream, from: nil)
-                if (self.window.isVisible && !self.toolbarContainer.isHidden && self.toolbarContainer.bounds.contains(mouse))
+                if (!isFullscreen && self.window.isVisible && !self.toolbarContainer.isHidden && self.toolbarContainer.bounds.contains(mouse))
                     || (self.window.firstResponder as? NSTextView)?.isFieldEditor == true
                     || NSEvent.pressedMouseButtons != 0 || self.progressBar.isScrubbing || self.volumeSlider.isDragging {
                     self.showChromeAndScheduleHide(); return

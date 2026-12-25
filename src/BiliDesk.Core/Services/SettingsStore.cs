@@ -66,6 +66,8 @@ public sealed class SettingsStore : AppSettings
         if (SkeletonAnimationMode is not ("always" or "never")) SkeletonAnimationMode = "follow";
         ImagePreviewWidth = Math.Clamp(ImagePreviewWidth, 480, 16384);
         ImagePreviewHeight = Math.Clamp(ImagePreviewHeight, 360, 16384);
+        MainWindowWidth = Math.Clamp(MainWindowWidth, 880, 16384);
+        MainWindowHeight = Math.Clamp(MainWindowHeight, 600, 16384);
         if (MouseBackButton != "XButton2") MouseBackButton = "XButton1";
         MouseForwardButton = MouseBackButton == "XButton1" ? "XButton2" : "XButton1";
         UiScalePercent = Math.Clamp(UiScalePercent, 80, 150);

@@ -1217,6 +1217,11 @@ public class AppSettings
     public int? ImagePreviewX { get; set; }
     public int? ImagePreviewY { get; set; }
     public bool ImagePreviewMaximized { get; set; }
+    public double MainWindowWidth { get; set; } = 1280;
+    public double MainWindowHeight { get; set; } = 840;
+    public int? MainWindowX { get; set; }
+    public int? MainWindowY { get; set; }
+    public bool MainWindowMaximized { get; set; }
     public bool EnableMouseSideKeys { get; set; } = true;
     public string MouseBackButton { get; set; } = "XButton1";
     public string MouseForwardButton { get; set; } = "XButton2";
