@@ -1339,6 +1339,7 @@ public class AppSettings
     /// </summary>
     public bool DownloadSaveDanmaku { get; set; } = true;
     public bool DownloadSaveSubtitles { get; set; } = true;
+    public bool DownloadSaveCover { get; set; } = true;
     public string DownloadSaveFormat { get; set; } = "mp4";
     public string DownloadDir { get; set; } = "";
 

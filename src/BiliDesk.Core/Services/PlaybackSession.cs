@@ -92,15 +92,19 @@ public sealed class PlaybackSession
         async Task<PlaybackDescriptor> Resolve(string bvid,long cid,int qn) {
             var r = await api.GetPlayUrlAsync(bvid,cid,qn);
             if (!r.ok || string.IsNullOrEmpty(r.url)) throw new InvalidOperationException(r.err ?? "读取播放地址失败");
-            selected = qn;
             return new PlaybackDescriptor("",r.url,r.audioUrl,"https://www.bilibili.com/",Helpers.HttpDefaults.UserAgent,volume:Math.Clamp(SettingsStore.Instance.PlayerVolume,0,100),danmakuAvailable:true,danmakuEnabled:SettingsStore.Instance.DanmakuEnabled,qualityQn:r.actualQn,qualityOptions:r.qualities.Select(q => new PlaybackQuality(q.qn,q.label)).ToList(),backupUrls:r.backups,chromeHideSeconds:Math.Clamp(SettingsStore.Instance.PlayerChromeHideSeconds,0.5,8.0),videoCodec:r.remux?.VideoCodecs,audioCodec:r.remux?.AudioCodecs,audioBackupUrls:r.remux?.AudioBackupUrls,autoOpenComments:SettingsStore.Instance.AutoOpenCommentsOnPlay,chromeTheme:ResolveChromeTheme()).WithPlayerBar();
+        }
+        async Task<PlaybackDescriptor> ChangeQuality(string bvid, long cid, int qn) {
+            var descriptor = await Resolve(bvid, cid, qn);
+            selected = qn;
+            return descriptor;
         }
         return new PlaybackSession(
             async bvid => { var r = await api.GetVideoAsync(bvid); return r.ok && r.data is not null ? r.data : throw new InvalidOperationException(r.err ?? "读取视频失败"); },
             (bvid,cid) => Resolve(bvid,cid,selected),
             async bvid => { var r = await api.GetSeasonAsync(bvid); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取合集失败"); return r.data; },
             folderId.HasValue ? async pn => { var r = await api.GetFavResourcesAsync(folderId.Value,pn); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取收藏夹失败"); return new FavoritePage(r.items ?? new(),r.hasMore); } : null,
-            folderTitle ?? "播放列表",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },Resolve, initialQueue);
+            folderTitle ?? "播放列表",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },ChangeQuality, initialQueue);
     }
 
     public async Task<PlaybackDescriptor> SwitchAudioModeAsync(string bvid, long reportedCid, bool audioOnly, long position)
@@ -298,11 +302,32 @@ public sealed class PlaybackSession
 
     private async Task<PlaybackDescriptor> SwitchAsync(string bvid, long? requestedCid, bool useQueue, int index, int part = 1)
     {
-        var d = current?.Bvid == bvid ? current : await detail(bvid);
+        // 当已知目标 cid(如合集切集 / 分P切换)时，详情请求与播放地址解析并行发起，去串行缩短等待时间。
+        Task<PlaybackDescriptor>? speculativeResolve =
+            requestedCid is > 0 && part <= 1 ? resolve(bvid, requestedCid.Value) : null;
+        VideoDetail d;
+        try
+        {
+            d = current?.Bvid == bvid ? current : await detail(bvid);
+        }
+        catch
+        {
+            if (speculativeResolve != null) _ = speculativeResolve.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
+        }
         if (part > 1) requestedCid = d.Pages.FirstOrDefault(x => x.Page == part)?.Cid ?? throw new ArgumentException("分 P 不存在");
         var target = requestedCid ?? (d.Pages.FirstOrDefault()?.Cid ?? d.Cid);
         if (d.Pages.Count > 0 && !d.Pages.Any(p => p.Cid == target)) target = d.Pages[0].Cid;
-        var descriptor = await resolve(bvid, target);
+        PlaybackDescriptor descriptor;
+        if (speculativeResolve != null && requestedCid == target)
+        {
+            descriptor = await speculativeResolve;
+        }
+        else
+        {
+            if (speculativeResolve != null) _ = speculativeResolve.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            descriptor = await resolve(bvid, target);
+        }
         current = d; cid = target; inQueue = useQueue; queueIndex = index;
         var p = d.Pages.FindIndex(p => p.Cid == cid);
         var title = d.Title + (d.Pages.Count > 1 && p >= 0 ? $" · P{d.Pages[p].Page} {d.Pages[p].DisplayTitle}" : "");
@@ -345,6 +370,7 @@ public sealed class PlaybackBridge : IDisposable
     private readonly ApiClient? api;
     private readonly string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     private readonly CancellationTokenSource stop = new();
+    public CancellationToken StoppingToken => stop.Token;
     public string Url { get; }
     private static readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
     public PlaybackBridge(

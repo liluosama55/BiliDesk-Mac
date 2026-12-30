@@ -85,16 +85,34 @@ public static class DashRemuxer
             }
             var mdatPayload = offset;
 
+            var largeMdat = NeedsLargeMdat(mdatPayload);
+
             // 2) 占位偏移组一遍 moov, 只为拿长度
-            var moovProbe = BuildMoov(v, a, 0);
-            var mdatStart = v.Ftyp.Length + moovProbe.Length + 8;   // +8 是 mdat 自己的头
+            var moovProbe = BuildMoov(v, a, 0, useCo64: false);
+            var mdatStart = v.Ftyp.Length + moovProbe.Length + (largeMdat ? 16 : 8);
+            var useCo64 = NeedsCo64(mdatStart, mdatPayload);
 
             // 3) 填真实偏移重建(moov 里没有长度依赖偏移值的东西, 两次长度必须相等)
-            var moov = BuildMoov(v, a, mdatStart);
-            if (moov.Length != moovProbe.Length)
+            byte[] moov;
+            if (useCo64)
             {
-                error = "内部错误: moov 两次构建长度不一致";
-                return false;
+                var probe64 = BuildMoov(v, a, 0, useCo64: true);
+                mdatStart = v.Ftyp.Length + probe64.Length + (largeMdat ? 16 : 8);
+                moov = BuildMoov(v, a, mdatStart, useCo64: true);
+                if (moov.Length != probe64.Length)
+                {
+                    error = "内部错误: moov 两次构建长度不一致(co64)";
+                    return false;
+                }
+            }
+            else
+            {
+                moov = BuildMoov(v, a, mdatStart, useCo64: false);
+                if (moov.Length != moovProbe.Length)
+                {
+                    error = "内部错误: moov 两次构建长度不一致";
+                    return false;
+                }
             }
 
             using (var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write,
@@ -103,11 +121,21 @@ public static class DashRemuxer
                 dst.Write(v.Ftyp, 0, v.Ftyp.Length);
                 dst.Write(moov, 0, moov.Length);
 
-                // mdat: 先写头(用 total - 8 反推实际大小, 保证与实际写入一致)
-                var hdr = new byte[8];
-                WriteU32(hdr, 0, (uint)(mdatPayload + 8));
-                Encoding.ASCII.GetBytes("mdat").CopyTo(hdr, 4);
-                dst.Write(hdr, 0, 8);
+                if (largeMdat)
+                {
+                    var bigHdr = new byte[16];
+                    WriteU32(bigHdr, 0, 1);
+                    Encoding.ASCII.GetBytes("mdat").CopyTo(bigHdr, 4);
+                    WriteU64(bigHdr, 8, (ulong)(mdatPayload + 16));
+                    dst.Write(bigHdr, 0, 16);
+                }
+                else
+                {
+                    var hdr = new byte[8];
+                    WriteU32(hdr, 0, (uint)(mdatPayload + 8));
+                    Encoding.ASCII.GetBytes("mdat").CopyTo(hdr, 4);
+                    dst.Write(hdr, 0, 8);
+                }
 
                 foreach (var f in all) CopyBytes(f.Track.Fs, f.SrcDataStart, dst, f.TotalSize);
             }
@@ -129,6 +157,101 @@ public static class DashRemuxer
             aFs?.Dispose();
         }
     }
+
+    /// <summary>
+    /// 把单路 B 站音频 .m4s(fMP4 分片) 转成标准非分片 .m4a(moov 前置、完整 stbl),
+    /// 可选在 moov 里一次写入 <paramref name="tagsUdta"/>(由 <see cref="Mp4AudioTagWriter"/> 生成的 udta)。
+    /// </summary>
+    public static bool TryRemuxAudio(string audioPath, string outPath, out string? error, byte[]? tagsUdta = null)
+    {
+        error = null;
+        FileStream? aFs = null;
+        var tmp = outPath + ".tmp";
+        try
+        {
+            aFs = OpenRead(audioPath);
+            var a = SourceTrack.Parse(aFs, 1, out var aerr);
+            if (a == null) { error = "音频流: " + aerr; return false; }
+            if (a.Frags.Count == 0) { error = "音频流没有解析到分片"; return false; }
+
+            long mdatPayload = 0;
+            foreach (var f in a.Frags)
+            {
+                f.OutOffset = mdatPayload;
+                mdatPayload += f.TotalSize;
+            }
+            if (mdatPayload <= 0) { error = "音频流没有可用样本"; return false; }
+
+            var largeMdat = NeedsLargeMdat(mdatPayload);
+            var moovProbe = BuildAudioMoov(a, 0, useCo64: false, tagsUdta);
+            var mdatStart = a.Ftyp.Length + moovProbe.Length + (largeMdat ? 16 : 8);
+            var useCo64 = NeedsCo64(mdatStart, mdatPayload);
+
+            byte[] moov;
+            if (useCo64)
+            {
+                var probe64 = BuildAudioMoov(a, 0, useCo64: true, tagsUdta);
+                mdatStart = a.Ftyp.Length + probe64.Length + (largeMdat ? 16 : 8);
+                moov = BuildAudioMoov(a, mdatStart, useCo64: true, tagsUdta);
+                if (moov.Length != probe64.Length)
+                {
+                    error = "内部错误: 音频 moov 两次构建长度不一致(co64)";
+                    return false;
+                }
+            }
+            else
+            {
+                moov = BuildAudioMoov(a, mdatStart, useCo64: false, tagsUdta);
+                if (moov.Length != moovProbe.Length)
+                {
+                    error = "内部错误: 音频 moov 两次构建长度不一致";
+                    return false;
+                }
+            }
+
+            using (var dst = new FileStream(tmp, FileMode.Create, FileAccess.Write,
+                       FileShare.None, CopyBufSize, false))
+            {
+                dst.Write(a.Ftyp, 0, a.Ftyp.Length);
+                dst.Write(moov, 0, moov.Length);
+
+                if (largeMdat)
+                {
+                    var bigHdr = new byte[16];
+                    WriteU32(bigHdr, 0, 1);
+                    Encoding.ASCII.GetBytes("mdat").CopyTo(bigHdr, 4);
+                    WriteU64(bigHdr, 8, (ulong)(mdatPayload + 16));
+                    dst.Write(bigHdr, 0, 16);
+                }
+                else
+                {
+                    var hdr = new byte[8];
+                    WriteU32(hdr, 0, (uint)(mdatPayload + 8));
+                    Encoding.ASCII.GetBytes("mdat").CopyTo(hdr, 4);
+                    dst.Write(hdr, 0, 8);
+                }
+
+                foreach (var f in a.Frags) CopyBytes(a.Fs, f.SrcDataStart, dst, f.TotalSize);
+            }
+
+            if (File.Exists(outPath)) File.Delete(outPath);
+            File.Move(tmp, outPath);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            aFs?.Dispose();
+        }
+    }
+
+    private static bool NeedsLargeMdat(long mdatPayload) => mdatPayload + 8 > uint.MaxValue;
+    private static bool NeedsCo64(long mdatStart, long mdatPayload) => mdatStart + mdatPayload > uint.MaxValue;
 
     // ------------------------------------------------------------------ 数据模型
 
@@ -285,18 +408,26 @@ public static class DashRemuxer
                             if (elst.Count == 2)
                             {
                                 ElstVersion = moov[elst[1].Offset + 8];
-                                // entry_count 之后就是第一条编辑(见 ISO 14496-12: version/flags(4)
-                                // + entry_count(4) + entries)。第一条 media_time 为 -1 表示**空编辑**
-                                // (对位垫片): 它的 segment_duration 绝不能被"补真实时长"逻辑放大,
-                                // 否则整条轨被宣告成静默编辑期("有画面没声音", 见 BuildTrak 的说明)。
-                                // entry 大小: ver 0 是 segDur(u32)+mediaTime(u32 各 4B), ver 1 是各 8B。
-                                var firstEntry = elst[1].Offset + 16;
-                                var mtOff = firstEntry + (ElstVersion == 0 ? 4 : 8);
-                                var mediaTime = ElstVersion == 0
-                                    ? (long)(int)ReadU32(moov, mtOff)
-                                    : (long)ReadU64(moov, mtOff);
-                                ElstFirstEntryIsEmpty = mediaTime < 0;
-                                ElstSegDurOffset = elst[1].Offset + 16 - off;
+                                var entryCount = (int)ReadU32(moov, elst[1].Offset + 12);
+                                var entrySize = ElstVersion == 0 ? 12 : 20;
+                                var elstEnd = elst[1].Offset + elst[1].Size;
+                                ElstFirstEntryIsEmpty = true;
+                                ElstSegDurOffset = -1;
+                                for (var ei = 0; ei < entryCount; ei++)
+                                {
+                                    var entryOff = elst[1].Offset + 16 + ei * entrySize;
+                                    if (entryOff + entrySize > elstEnd) break;
+                                    var mtOff = entryOff + (ElstVersion == 0 ? 4 : 8);
+                                    var mediaTime = ElstVersion == 0
+                                        ? (long)(int)ReadU32(moov, mtOff)
+                                        : (long)ReadU64(moov, mtOff);
+                                    if (mediaTime >= 0)
+                                    {
+                                        ElstFirstEntryIsEmpty = false;
+                                        ElstSegDurOffset = entryOff - off;
+                                        break;
+                                    }
+                                }
                             }
                             break;
                         }
@@ -327,6 +458,7 @@ public static class DashRemuxer
             int[] flags = Array.Empty<int>();
             var trunVersion = 0;
             var trafSeen = 0;
+            var trunSeen = 0;
 
             foreach (var (type, off, size, hdr) in ChildrenOf(moof))
             {
@@ -343,7 +475,7 @@ public static class DashRemuxer
                                 var tid = (int)ReadU32(moof, p); p += 4;
                                 if (t.SrcTrackId == 0) t.SrcTrackId = tid;
                                 else if (tid != t.SrcTrackId) { error = $"tfhd.track_id 前后不一致({tid} != {t.SrcTrackId})"; return null; }
-                                if ((fl & 0x1) != 0) p += 8;                 // base_data_offset
+                                if ((fl & 0x1) != 0) { error = "不支持显式 tfhd.base_data_offset"; return null; }
                                 if ((fl & 0x2) != 0) p += 4;                 // sample_description_index
                                 if ((fl & 0x8) != 0) { defDur = ReadU32(moof, p); p += 4; }
                                 if ((fl & 0x10) != 0) { defSize = ReadU32(moof, p); p += 4; }
@@ -358,6 +490,7 @@ public static class DashRemuxer
                             }
                         case "trun":
                             {
+                                trunSeen++;
                                 trunVersion = moof[off2 + 8];
                                 var fl = (int)ReadU24(moof, off2 + 9);
                                 sampleCount = (int)ReadU32(moof, off2 + 12);
@@ -399,6 +532,7 @@ public static class DashRemuxer
             }
 
             if (trafSeen != 1) { error = $"一个 moof 里有 {trafSeen} 个 traf, 不认识"; return null; }
+            if (trunSeen != 1) { error = $"一个 traf 里有 {trunSeen} 个 trun, 不认识"; return null; }
             if (tfdt < 0) { error = "缺 tfdt"; return null; }
             if (sampleCount <= 0) { error = "缺 trun 或样本数为 0"; return null; }
 
@@ -427,7 +561,7 @@ public static class DashRemuxer
             }
             frag.TotalSize = total;
 
-            if (frag.SrcDataStart + total > mdat.Offset + mdat.Size)
+            if (frag.SrcDataStart < mdat.Offset + mdat.Header || frag.SrcDataStart + total > mdat.Offset + mdat.Size)
             {
                 error = "样本数据超出 mdat";
                 return null;
@@ -443,7 +577,7 @@ public static class DashRemuxer
     /// 每条 trak 都是**原样搬过来**再替换掉 stbl、打几个补丁 —— 这样 hdlr/stsd/编解码参数
     /// 全部保持 B 站原样, 只把我们能算准的表换成新的。
     /// </summary>
-    private static byte[] BuildMoov(SourceTrack v, SourceTrack a, long mdatStart)
+    private static byte[] BuildMoov(SourceTrack v, SourceTrack a, long mdatStart, bool useCo64)
     {
         var vDurMovie = ToMovieScale(v, v.MediaDuration);
         var aDurMovie = ToMovieScale(a, a.MediaDuration);
@@ -453,10 +587,23 @@ public static class DashRemuxer
         if (v.MvhdVersion == 0) WriteU32(mvhd, v.MvhdDurationOffset, (uint)maxDur);
         else WriteU64(mvhd, v.MvhdDurationOffset, (ulong)maxDur);
 
-        var vtrak = BuildTrak(v, v.MediaDuration, vDurMovie, trackId: 1, mdatStart);
-        var atrak = BuildTrak(a, a.MediaDuration, aDurMovie, trackId: 2, mdatStart);
+        var vtrak = BuildTrak(v, v.MediaDuration, vDurMovie, trackId: 1, mdatStart, useCo64, isVideo: true);
+        var atrak = BuildTrak(a, a.MediaDuration, aDurMovie, trackId: 2, mdatStart, useCo64, isVideo: false);
 
         return MakeBox("moov", Concat(mvhd, vtrak, atrak, v.Udta));
+    }
+
+    private static byte[] BuildAudioMoov(SourceTrack a, long mdatStart, bool useCo64, byte[]? tagsUdta)
+    {
+        var aDurMovie = ToMovieScale(a, a.MediaDuration);
+        var mvhd = (byte[])a.Mvhd.Clone();
+        if (a.MvhdVersion == 0) WriteU32(mvhd, a.MvhdDurationOffset, (uint)aDurMovie);
+        else WriteU64(mvhd, a.MvhdDurationOffset, (ulong)aDurMovie);
+
+        var atrak = BuildTrak(a, a.MediaDuration, aDurMovie, trackId: 1, mdatStart, useCo64, isVideo: false);
+        return MakeBox("moov", tagsUdta is { Length: > 0 }
+            ? Concat(mvhd, atrak, tagsUdta)
+            : Concat(mvhd, atrak));
     }
 
     private static long ToMovieScale(SourceTrack t, long mediaDuration) =>
@@ -464,9 +611,9 @@ public static class DashRemuxer
             : (long)Math.Round(mediaDuration / (double)t.MdhdTimescale * t.MvhdTimescale);
 
     private static byte[] BuildTrak(SourceTrack t, long mediaDuration, long movieDuration,
-        int trackId, long mdatStart)
+        int trackId, long mdatStart, bool useCo64, bool isVideo)
     {
-        var stbl = BuildStbl(t, mdatStart);
+        var stbl = BuildStbl(t, mdatStart, useCo64, isVideo);
 
         var (stblOff, stblSize) = FindStblInTrak(t);
         var trak = new byte[t.Trak.Length - stblSize + stbl.Length];
@@ -531,8 +678,8 @@ public static class DashRemuxer
         throw new InvalidOperationException("trak 里找不到 stbl");
     }
 
-    /// <summary>新 stbl: stsd(原样) + stts + [ctts] + [stss] + stsc + stsz + stco</summary>
-    private static byte[] BuildStbl(SourceTrack t, long mdatStart)
+    /// <summary>新 stbl: stsd(原样) + stts + [ctts] + [stss] + stsc + stsz + stco(或 co64)</summary>
+    private static byte[] BuildStbl(SourceTrack t, long mdatStart, bool useCo64, bool isVideo)
     {
         var sampleCount = 0;
         foreach (var f in t.Frags) sampleCount += f.Samples.Count;
@@ -542,7 +689,7 @@ public static class DashRemuxer
         var needCtts = false;
         var stss = new List<uint>();
         var sizes = new uint[sampleCount];
-        var chunkOffsets = new List<uint>();
+        var chunkOffsets = new List<ulong>();
         var stsc = new List<(uint FirstChunk, uint SamplesPerChunk)>();
 
         var idx = 0;
@@ -553,7 +700,7 @@ public static class DashRemuxer
             if (stsc.Count == 0 || stsc[^1].SamplesPerChunk != (uint)f.Samples.Count)
                 stsc.Add((chunkNo, (uint)f.Samples.Count));
 
-            chunkOffsets.Add((uint)(mdatStart + f.OutOffset));
+            chunkOffsets.Add((ulong)(mdatStart + f.OutOffset));
 
             foreach (var s in f.Samples)
             {
@@ -575,7 +722,7 @@ public static class DashRemuxer
                 }
 
                 // 同步样本表: 视频靠它才能精确跳到关键帧; 音频全是同步样本, 不写 stss
-                if (t.TrackId == 1 && s.IsSync) stss.Add((uint)(idx + 1));
+                if (isVideo && s.IsSync) stss.Add((uint)(idx + 1));
 
                 idx++;
             }
@@ -606,7 +753,7 @@ public static class DashRemuxer
             parts.Add(MakeFullBox("ctts", (byte)ver, cb));
         }
 
-        if (t.TrackId == 1 && stss.Count > 0)
+        if (isVideo && stss.Count > 0)
         {
             var sb = new byte[4 + stss.Count * 4];
             WriteU32(sb, 0, (uint)stss.Count);
@@ -630,10 +777,20 @@ public static class DashRemuxer
         for (var i = 0; i < sampleCount; i++) WriteU32(sz, 8 + i * 4, sizes[i]);
         parts.Add(MakeFullBox("stsz", 0, sz));
 
-        var co = new byte[4 + chunkOffsets.Count * 4];
-        WriteU32(co, 0, (uint)chunkOffsets.Count);
-        for (var i = 0; i < chunkOffsets.Count; i++) WriteU32(co, 4 + i * 4, chunkOffsets[i]);
-        parts.Add(MakeFullBox("stco", 0, co));
+        if (useCo64)
+        {
+            var co64 = new byte[4 + chunkOffsets.Count * 8];
+            WriteU32(co64, 0, (uint)chunkOffsets.Count);
+            for (var i = 0; i < chunkOffsets.Count; i++) WriteU64(co64, 4 + i * 8, chunkOffsets[i]);
+            parts.Add(MakeFullBox("co64", 0, co64));
+        }
+        else
+        {
+            var co = new byte[4 + chunkOffsets.Count * 4];
+            WriteU32(co, 0, (uint)chunkOffsets.Count);
+            for (var i = 0; i < chunkOffsets.Count; i++) WriteU32(co, 4 + i * 4, (uint)chunkOffsets[i]);
+            parts.Add(MakeFullBox("stco", 0, co));
+        }
 
         return MakeBox("stbl", Concat(parts.ToArray()));
     }

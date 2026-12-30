@@ -42,10 +42,12 @@ public static class DanmakuService
         }
         return result;
     }
-    public static async Task<DanmakuPayload> LoadAsync(ApiClient api,PlaybackSession session)
+    public static async Task<DanmakuPayload> LoadAsync(ApiClient api, PlaybackSession session, CancellationToken ct = default)
     {
-        var context = await session.DanmakuContextAsync(); var settings = SettingsStore.Instance;
-        var items = await api.GetDanmakuAsync(context.cid,context.duration,10000);
-        return new(context.cid,Filter(items,settings),new(Math.Clamp(settings.DanmakuAreaPercent,25,100),Math.Clamp(settings.DanmakuOpacityPercent,20,100),Math.Clamp(settings.DanmakuFontScalePercent,50,300),Math.Clamp(settings.DanmakuSpeedLevel,0,4),settings.DanmakuColorful, settings.DanmakuTextEffect, settings.DanmakuPillBackground));
+        var context = await session.DanmakuContextAsync();
+        var settings = SettingsStore.Instance;
+        var items = await api.GetDanmakuAsync(context.cid, context.duration, 10000, ct).ConfigureAwait(false);
+        var filtered = await Task.Run(() => Filter(items, settings), ct).ConfigureAwait(false);
+        return new(context.cid, filtered, new(Math.Clamp(settings.DanmakuAreaPercent, 25, 100), Math.Clamp(settings.DanmakuOpacityPercent, 20, 100), Math.Clamp(settings.DanmakuFontScalePercent, 50, 300), Math.Clamp(settings.DanmakuSpeedLevel, 0, 4), settings.DanmakuColorful, settings.DanmakuTextEffect, settings.DanmakuPillBackground));
     }
 }

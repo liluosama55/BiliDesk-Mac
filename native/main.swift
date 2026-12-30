@@ -653,6 +653,46 @@ final class BiliVolumeSliderView: NSView {
     }
 }
 
+struct LiveBufferingPolicy {
+    enum Action: Equatable {
+        case none
+        case showBuffering
+        case reconnect
+    }
+
+    static let hintAfterSec: Double = 1.2
+    static let reconnectAfterSec: Double = 10.0
+
+    private(set) var bufferingSince: Double? = nil
+    private(set) var hintShown: Bool = false
+
+    var isBuffering: Bool { bufferingSince != nil }
+
+    mutating func tick(now: Double, buffering: Bool, eligible: Bool) -> Action {
+        guard eligible, buffering else {
+            reset()
+            return .none
+        }
+        let start = bufferingSince ?? now
+        if bufferingSince == nil { bufferingSince = start }
+        let age = now - start
+        if age >= Self.reconnectAfterSec {
+            reset()
+            return .reconnect
+        }
+        if !hintShown && age >= Self.hintAfterSec {
+            hintShown = true
+            return .showBuffering
+        }
+        return .none
+    }
+
+    mutating func reset() {
+        bufferingSince = nil
+        hintShown = false
+    }
+}
+
 @MainActor
 final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcurrency AVPlayerViewPictureInPictureDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     var window: NSWindow!
@@ -778,6 +818,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     private let listenVolume = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let listenPlay = NSButton(title: "播放", target: nil, action: nil)
     private let listenSleep = NSButton(title: "睡眠定时", target: nil, action: nil)
+    let listenBackToVideoButton = NSButton(title: "切回视频画面", target: nil, action: nil)
     let listenCoverView = NSImageView()
     let listenTitleLabel = NSTextField(wrappingLabelWithString: "")
     let listenBarsStack = NSStackView()
@@ -845,6 +886,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     let episodesContainer = NSView()
     var liveAllLines: [String] = []
     var currentLiveLineIndex = 0
+    var liveBufferingPolicy = LiveBufferingPolicy()
+    var liveBufferingHintVisible = false
+    var liveReconnectCountByHost: [String: Int] = [:]
+    var liveTriedLineIndices: Set<Int> = []
+    var liveHealthySince: TimeInterval?
+    var progressTimer: Timer?
     var activeDrawerTab = 2
     var detailLoadedBvid: String?
     var commentsLoadedBvid: String?
@@ -944,6 +991,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(timer!, forMode: .common)
+        progressTimer = Timer(timeInterval: 0.033, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickSmoothProgress() }
+        }
+        RunLoop.main.add(progressTimer!, forMode: .common)
         do {
             let path = URL(fileURLWithPath: inputs[0]).standardizedFileURL
             let descriptor: Descriptor
@@ -969,6 +1020,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         generation += 1
         let version = generation
         wasPlaying = false; resumed = false; lastProgressSent = Date()
+        liveBufferingPolicy.reset()
+        liveBufferingHintVisible = false
+        liveHealthySince = nil
+        if !preserveLiveDanmaku { liveTriedLineIndices = [] }
         let oldTask = task, oldCacheTask = cacheTask
         oldTask?.cancel(); oldCacheTask?.cancel(); cacheTask = nil
         for asset in streamingAssets { asset.cancelLoading() }; streamingAssets = []
@@ -1004,6 +1059,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
             liveAllLines = lines
             currentLiveLineIndex = 0
+            liveTriedLineIndices = lines.isEmpty ? [] : [0]
         }
         updateQualityMenu()
         if initialPlayback {
@@ -1115,21 +1171,27 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 if !isHLS {
                 trackCounts = (try await asset.loadTracks(withMediaType: .video).count,
                                try await asset.loadTracks(withMediaType: .audio).count)
-                guard trackCounts.video > 0 else { throw PlayerError(message: "媒体没有视频轨道") }
-                for track in try await asset.loadTracks(withMediaType: .video) {
-                    for format in try await track.load(.formatDescriptions) {
-                        if CMFormatDescriptionGetMediaSubType(format) == 0x68657631 {
-                            throw PlayerError(message: "该视频采用 hev1，AVKit 可能只播放声音。请关闭播放器，在更新版客户端重新打开以获取 H.264 视频。")
+                if descriptor.audioOnly == true {
+                    guard trackCounts.audio > 0 else { throw PlayerError(message: "媒体没有音频轨道") }
+                } else {
+                    guard trackCounts.video > 0 else { throw PlayerError(message: "媒体没有视频轨道") }
+                    for track in try await asset.loadTracks(withMediaType: .video) {
+                        for format in try await track.load(.formatDescriptions) {
+                            if CMFormatDescriptionGetMediaSubType(format) == 0x68657631 {
+                                throw PlayerError(message: "该视频采用 hev1，AVKit 可能只播放声音。请关闭播放器，在更新版客户端重新打开以获取 H.264 视频。")
+                            }
                         }
                     }
+                    if selfTest && trackCounts.audio == 0 { throw PlayerError(message: "Self-test requires an audio track") }
                 }
-                if selfTest && trackCounts.audio == 0 { throw PlayerError(message: "Self-test requires an audio track") }
                 }
                 preparedAsset = asset; prepareSeconds = Date().timeIntervalSince(startedAt)
                 let item = AVPlayerItem(asset: asset)
                 // Let AVFoundation manage VOD forward buffering and wait for buffer/audio clock readiness;
-                // disabling automaticallyWaitsToMinimizeStalling can wedge AVPlayer in (.playing, rate == 0) on seek or Bluetooth audio wake.
-                item.preferredForwardBufferDuration = 0
+                // for Live (especially default 10000 原画), request a 5s forward buffer (6s if host reconnected >= 2 times) to absorb CDN jitter.
+                item.preferredForwardBufferDuration = descriptor.liveDanmakuUrl != nil
+                    ? self.liveForwardBufferSeconds(for: descriptor.videoUrl)
+                    : 0
                 player.automaticallyWaitsToMinimizeStalling = true
                 // Only attach 32BGRA videoOutput during self-tests: attaching 8-bit 32BGRA readback on normal playback
                 // interferes with 10-bit HEVC HDR hardware decoding on macOS AVKit.
@@ -1770,9 +1832,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             return bar
         }
 
-        let backToVideo = NSButton(title: "切回视频画面", target: self, action: #selector(toggleAudioOnlyMode))
-        backToVideo.bezelStyle = .rounded
-        let transport = NSStackView(views: [listenPlay, listenSleep, backToVideo])
+        listenBackToVideoButton.target = self
+        listenBackToVideoButton.action = #selector(toggleAudioOnlyMode)
+        listenBackToVideoButton.bezelStyle = .rounded
+        let transport = NSStackView(views: [listenPlay, listenSleep, listenBackToVideoButton])
         let volume = NSStackView(views: [NSTextField(labelWithString: "音量"), listenVolume])
         let controls = NSStackView(views: [listenBarsStack, listenTitleLabel, listenAuthor,
                                            listenProgress, listenTime, transport, volume])
@@ -2282,6 +2345,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     fileprivate func updateListenOverlay() {
         cancelSingleClick()
         listenOverlay.isHidden = !isAudioOnlyMode
+        listenBackToVideoButton.isHidden = descriptor?.bridgeUrl == nil
         let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
         listenButton.contentTintColor = isAudioOnlyMode ? pink : .white
         setBarTitle(listenButton, isAudioOnlyMode ? "看视频" : "听视频")
@@ -3214,6 +3278,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         guard let cur = descriptor, let rawUrl = cur.liveDanmakuUrl, let base = URL(string: rawUrl),
               base.scheme == "http", base.host == "127.0.0.1", let token = cur.liveDanmakuToken,
               let url = URL(string: "live-danmaku/playinfo?qn=\(targetQn)", relativeTo: base) else { return }
+        let requestGen = generation
         showBriefToast("正在切换直播画质…")
         Task { [weak self] in
             guard let self else { return }
@@ -3223,12 +3288,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 req.timeoutInterval = 15
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                 let (data, response) = try await URLSession.shared.data(for: req)
+                guard self.generation == requestGen else { return }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200...299).contains(code) else {
                     self.showBriefToast("切换画质失败 (\(code))")
                     return
                 }
                 let info = try JSONDecoder().decode(LivePlayInfoResponse.self, from: data)
+                guard self.generation == requestGen else { return }
                 guard info.ok, let nextUrl = info.url, !nextUrl.isEmpty else {
                     self.showBriefToast(info.error ?? "切换画质失败")
                     return
@@ -3236,6 +3303,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 let lines = (info.lines?.isEmpty == false) ? info.lines! : [nextUrl]
                 self.liveAllLines = lines
                 self.currentLiveLineIndex = 0
+                self.liveTriedLineIndices = lines.isEmpty ? [] : [0]
+                self.liveHealthySince = nil
                 var updated = cur
                 updated.videoUrl = lines[0]
                 updated.backupUrls = Array(lines.dropFirst())
@@ -3245,9 +3314,65 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 let qLabel = updated.qualityOptions?.first(where: { $0.qn == updated.qualityQn })?.label ?? sender.title
                 self.showBriefToast("已切换画质：\(qLabel)")
             } catch {
+                guard self.generation == requestGen else { return }
                 self.showBriefToast("切换画质失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    func liveForwardBufferSeconds(for urlString: String) -> TimeInterval {
+        guard let host = URL(string: urlString)?.host?.lowercased(), !host.isEmpty else { return 5.0 }
+        let count = liveReconnectCountByHost[host] ?? 0
+        return count >= 2 ? 6.0 : 5.0
+    }
+
+    private func recordLiveReconnect(for urlString: String) {
+        guard let host = URL(string: urlString)?.host?.lowercased(), !host.isEmpty else { return }
+        liveReconnectCountByHost[host, default: 0] += 1
+    }
+
+    private func nextUntriedLiveLineIndex() -> Int? {
+        guard liveAllLines.count > 1 else { return nil }
+        for offset in 1..<liveAllLines.count {
+            let idx = (currentLiveLineIndex + offset) % liveAllLines.count
+            if !liveTriedLineIndices.contains(idx) { return idx }
+        }
+        return nil
+    }
+
+    private func switchLiveLine(to idx: Int, resetTried: Bool, toast: String?) {
+        guard let cur = descriptor, idx >= 0, idx < liveAllLines.count else { return }
+        currentLiveLineIndex = idx
+        if resetTried {
+            liveTriedLineIndices = [idx]
+        } else {
+            liveTriedLineIndices.insert(idx)
+        }
+        liveHealthySince = nil
+        var updated = cur
+        updated.videoUrl = liveAllLines[idx]
+        var others = liveAllLines
+        others.remove(at: idx)
+        updated.backupUrls = others
+        updated.progressiveUrl = nil
+        hasFrame = false
+        playingSince = nil
+        load(updated, preserveLiveDanmaku: true)
+        if let toast { showBriefToast(toast) }
+    }
+
+    private func autoReconnectLiveStream() {
+        guard let cur = descriptor, cur.liveDanmakuUrl != nil, !isLiveRefreshing else { return }
+        recordLiveReconnect(for: cur.videoUrl)
+        liveTriedLineIndices.insert(currentLiveLineIndex)
+        if let nextIdx = nextUntriedLiveLineIndex() {
+            switchLiveLine(to: nextIdx, resetTried: false, toast: "直播缓冲超时，已自动切换至备用线路 \(nextIdx + 1)/\(liveAllLines.count)")
+            return
+        }
+        liveTriedLineIndices = []
+        hasFrame = false
+        playingSince = nil
+        refreshLiveStream()
     }
 
     @objc func refreshLiveStream() {
@@ -3258,6 +3383,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
               base.scheme == "http", base.host == "127.0.0.1",
               let token = cur.liveDanmakuToken,
               let url = URL(string: "live-danmaku/playinfo?qn=\(cur.qualityQn ?? 0)", relativeTo: base) else { return }
+        let requestGen = generation
         isLiveRefreshing = true
         updateButtons()
         showBriefToast("正在刷新直播画面…")
@@ -3273,12 +3399,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 req.timeoutInterval = 15
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                 let (data, response) = try await URLSession.shared.data(for: req)
+                guard self.generation == requestGen else { return }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard (200...299).contains(code) else {
                     self.showBriefToast("刷新直播失败 (\(code))")
                     return
                 }
                 let info = try JSONDecoder().decode(LivePlayInfoResponse.self, from: data)
+                guard self.generation == requestGen else { return }
                 guard info.ok, let nextUrl = info.url, !nextUrl.isEmpty else {
                     self.showBriefToast(info.error ?? "刷新直播失败")
                     return
@@ -3286,6 +3414,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 let lines = (info.lines?.isEmpty == false) ? info.lines! : [nextUrl]
                 self.liveAllLines = lines
                 self.currentLiveLineIndex = 0
+                self.liveTriedLineIndices = lines.isEmpty ? [] : [0]
+                self.liveHealthySince = nil
                 var updated = cur
                 updated.videoUrl = lines[0]
                 updated.backupUrls = Array(lines.dropFirst())
@@ -3294,6 +3424,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 self.load(updated, preserveLiveDanmaku: true)
                 self.showBriefToast("直播画面已刷新")
             } catch {
+                guard self.generation == requestGen else { return }
                 self.showBriefToast("刷新直播失败：\(error.localizedDescription)")
             }
         }
@@ -3301,16 +3432,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
     @objc func changeLiveLine(_ sender: NSMenuItem) {
         let idx = sender.tag
-        guard let cur = descriptor, idx >= 0, idx < liveAllLines.count else { return }
+        guard idx >= 0, idx < liveAllLines.count else { return }
         if idx == currentLiveLineIndex { return }
-        currentLiveLineIndex = idx
-        var updated = cur
-        updated.videoUrl = liveAllLines[idx]
-        var others = liveAllLines
-        others.remove(at: idx)
-        updated.backupUrls = others
-        load(updated, preserveLiveDanmaku: true)
-        showBriefToast(idx == 0 ? "已切换至主线路" : "已切换至备用线路 \(idx)")
+        switchLiveLine(to: idx, resetTried: true, toast: idx == 0 ? "已切换至主线路" : "已切换至备用线路 \(idx)")
     }
     @objc func rotatePicture() {
         rotatedVideo.quarterTurns = (rotatedVideo.quarterTurns + 1) % 4
@@ -3741,12 +3865,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             layoutBar(width: videoWidth, height: 40, hideDock: hideDock)
         } else {
             let insetX: CGFloat = 10
-            let dockW = max(160, videoWidth - insetX * 2)
+            let maxComfortableDockW: CGFloat = 1180
+            let dockW = min(maxComfortableDockW, max(160, videoWidth - insetX * 2))
+            let dockX = floor((videoWidth - dockW) / 2)
             let progressH: CGFloat = isLiveMode ? 0 : 14
             let primaryH: CGFloat = 40
             let dockH = progressH + primaryH + 4
             let gradientFrame = NSRect(x: 0, y: 0, width: videoWidth, height: dockH + 34)
-            let dockFrame = NSRect(x: insetX, y: 4, width: dockW, height: dockH)
+            let dockFrame = NSRect(x: dockX, y: 4, width: dockW, height: dockH)
             bottomGradientBackdrop.frame = gradientFrame
             toolbarContainer.frame = dockFrame
             progressBar.frame = NSRect(x: 2, y: primaryH + 2, width: dockW - 4, height: progressH)
@@ -3757,10 +3883,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             positionPreview(windowPoint: target.windowPoint, size: hoverPreviewPill.frame.size,
                             vf: targetViewFrame, dock: toolbarContainer.frame)
         }
-        let overlayHost = view.contentOverlayView ?? view
-        subtitleOverlay.frame = overlayHost.bounds
+        let viewportBounds = NSRect(origin: .zero, size: targetViewFrame.size)
+        subtitleOverlay.frame = viewportBounds
+        subtitleOverlay.syncViewportHeight(viewportBounds.height)
+        let compactVideo = SubtitleOverlay.isCompact(videoHeight: viewportBounds.height)
         subtitleOverlay.bottomInset = classic ? (chromeHidden ? 30 : 148)
-            : (systemControls ? 116 : (hideDock ? 30 : toolbarContainer.frame.height + 14))
+            : (systemControls ? 116 : (hideDock ? (compactVideo ? 14 : 30) : toolbarContainer.frame.height + 14))
         if isLiveMode {
             edgeToggle.isHidden = false
             edgeToggle.alphaValue = (chromeHidden && !drawerOpen) ? 0.55 : 1.0
@@ -4841,6 +4969,63 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         lastProgressSent = Date()
     }
 
+    func tickSmoothProgress() {
+        guard !finished, !playbackFailed, !selfTest,
+              descriptor?.liveDanmakuUrl == nil,
+              player.rate > 0,
+              !progressBar.isScrubbing,
+              (!chromeHidden || !miniProgressBar.isHidden),
+              let item = player.currentItem else { return }
+        let dur = item.duration.seconds
+        let cur = player.currentTime().seconds
+        guard dur.isFinite, dur > 0, cur.isFinite else { return }
+        let frac = max(0, min(1, cur / dur))
+        if !chromeHidden && !progressBar.isHidden { progressBar.progress = frac }
+        if !miniProgressBar.isHidden { miniProgressBar.progress = frac }
+    }
+
+    private func updateLiveBufferingWatchdog() {
+        guard descriptor?.liveDanmakuUrl != nil else {
+            liveBufferingPolicy.reset()
+            liveBufferingHintVisible = false
+            liveHealthySince = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let item = player.currentItem
+        let buffering = item != nil && player.timeControlStatus != .paused
+            && (player.timeControlStatus == .waitingToPlayAtSpecifiedRate || item?.isPlaybackBufferEmpty == true)
+        let eligible = hasFrame && !isLiveRefreshing && !finished && !playbackFailed && !selfTest
+        if !buffering && eligible && player.timeControlStatus == .playing && player.rate > 0 {
+            if let since = liveHealthySince {
+                if now - since >= 20.0 && liveTriedLineIndices.count > 1 {
+                    liveTriedLineIndices = [currentLiveLineIndex]
+                }
+            } else {
+                liveHealthySince = now
+            }
+        } else {
+            liveHealthySince = nil
+        }
+        let action = liveBufferingPolicy.tick(now: now, buffering: buffering, eligible: eligible)
+        switch action {
+        case .showBuffering:
+            liveBufferingHintVisible = true
+            setStatus("正在缓冲直播画面…")
+            skipToastUntil = Date().addingTimeInterval(30)
+        case .reconnect:
+            liveBufferingHintVisible = false
+            skipToastUntil = nil
+            autoReconnectLiveStream()
+        case .none:
+            if !buffering && liveBufferingHintVisible {
+                liveBufferingHintVisible = false
+                skipToastUntil = nil
+                if !playbackFailed { hideStatus() }
+            }
+        }
+    }
+
     func tick() {
         guard !finished && !playbackFailed else { return }
         if let error = player.currentItem?.error { fail(error.localizedDescription); return }
@@ -4848,6 +5033,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         let time = player.currentTime()
         let nowPlaying = player.timeControlStatus == .playing && player.rate > 0
         updatePlaybackControls()
+        updateLiveBufferingWatchdog()
         if (nowPlaying && Date().timeIntervalSince(lastProgressSent) >= 15) || (wasPlaying && !nowPlaying) { flushProgress() }
         wasPlaying = nowPlaying
         if let until = skipToastUntil, Date() > until { skipToastUntil = nil; if !playbackFailed { hideStatus() } }
@@ -4910,7 +5096,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             }
             if selfTest && progress >= testProgress && hasFrame && (!cacheStarted || cacheDone) && (!queueSelfTest || (loadedItems >= 2 && endEvents >= 1)) && (!selectionSelfTest || loadedItems >= 3) && (!fullListSelfTest || (loadedItems >= 2 && coverDecodeCount > 0)) && (!danmakuSelfTest || (progress >= 2 && danmakuLoaded && danmakuOverlay.drawnCount > 0)) {
                 finish(code: 0, result: ["ok": true, "videoTracks": trackCounts.video,
-                    "audioTracks": trackCounts.audio, "progressSeconds": progress, "positionSeconds": time.seconds, "decodedVideoFrame": true,
+                    "audioTracks": trackCounts.audio, "progressSeconds": progress, "positionSeconds": time.seconds, "decodedVideoFrame": !isAudioOnlyMode,
                     "backend": "AVFoundation", "audioOutputVerified": false,
                     "loadedItems": loadedItems, "endEvents": endEvents, "selectionButton": selectButton.isEnabled,
                     "selectionTestSteps": selectionTestSteps,
@@ -4936,13 +5122,21 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
 
     func fail(_ message: String) {
         let muxedHDR = descriptor?.progressiveUrl.flatMap { URL(string: $0) }?.lastPathComponent == "muxed.m3u8"
-        if !muxedHDR, !preloading, !VideoCache.hit, var retry = descriptor, let source = URL(string:retry.videoUrl), ["http","https"].contains(source.scheme ?? ""), source.pathExtension.lowercased() != "m3u8" {
+        if !muxedHDR, !preloading, !VideoCache.hit, var retry = descriptor, retry.liveDanmakuUrl == nil, let source = URL(string:retry.videoUrl), ["http","https"].contains(source.scheme ?? ""), source.pathExtension.lowercased() != "m3u8" {
             let position = player.currentTime().seconds; if position.isFinite && position >= 3 { retry.resumeSeconds = Int64(position) }
             FileHandle.standardError.write(Data("流式播放失败，回退完整预载：\(message)\n".utf8))
             load(retry,preload:true); return
         }
         if !selfTest, VideoCache.hit, var fresh = descriptor { VideoCache.invalidate(fresh); fresh.cacheDirectory = nil; load(fresh); return }
-        if !muxedHDR, !selfTest, var next = descriptor, (next.backupUrls?.isEmpty == false || next.audioBackupUrls?.isEmpty == false) {
+        if !selfTest, let cur = descriptor, cur.liveDanmakuUrl != nil {
+            recordLiveReconnect(for: cur.videoUrl)
+            liveTriedLineIndices.insert(currentLiveLineIndex)
+            if let nextIdx = nextUntriedLiveLineIndex() {
+                switchLiveLine(to: nextIdx, resetTried: false, toast: "当前线路不可用，已切换至备用线路 \(nextIdx + 1)/\(liveAllLines.count)")
+                return
+            }
+        }
+        if !muxedHDR, !selfTest, var next = descriptor, next.liveDanmakuUrl == nil, (next.backupUrls?.isEmpty == false || next.audioBackupUrls?.isEmpty == false) {
             if let replacement = next.backupUrls?.first {
                 next.backupUrls = Array((next.backupUrls ?? []).dropFirst().prefix(3))
                 next.videoUrl = replacement
@@ -4993,6 +5187,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         task?.cancel(); cacheTask?.cancel()
         for asset in streamingAssets { asset.cancelLoading() }; streamingAssets = []
         timer?.invalidate()
+        progressTimer?.invalidate(); progressTimer = nil
         chromeTimer?.invalidate()
         listenAnimTimer?.invalidate(); listenAnimTimer = nil
         sleepTimer?.invalidate(); sleepTimer = nil
@@ -5524,9 +5719,57 @@ MainActor.assumeIsolated {
         checkDock("Audio")
         checks["audioCombination"] = !delegate.listenOverlay.isHidden && delegate.qualityButton.isHidden
             && !delegate.listenButton.isHidden && delegate.listenButton.title == "看视频"
+            && !delegate.listenBackToVideoButton.isHidden
+        delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: nil, audioOnly: true)
+        delegate.updateListenOverlay()
+        checks["offlineAudioHidesExit"] = !delegate.listenOverlay.isHidden && delegate.listenBackToVideoButton.isHidden
         delegate.descriptor = nil
         delegate.isAudioOnlyMode = false
         delegate.updateListenOverlay()
+
+        var livePolicy = LiveBufferingPolicy()
+        let lp1 = livePolicy.tick(now: 100.0, buffering: true, eligible: true) == .none
+            && livePolicy.tick(now: 101.1, buffering: true, eligible: true) == .none
+            && livePolicy.tick(now: 101.25, buffering: true, eligible: true) == .showBuffering
+            && livePolicy.tick(now: 103.0, buffering: true, eligible: true) == .none
+            && livePolicy.tick(now: 110.1, buffering: true, eligible: true) == .reconnect
+            && !livePolicy.isBuffering
+        let lp2 = livePolicy.tick(now: 200.0, buffering: true, eligible: true) == .none
+            && livePolicy.tick(now: 201.5, buffering: false, eligible: true) == .none
+            && !livePolicy.isBuffering
+        checks["liveBufferingPolicy"] = lp1 && lp2
+
+        let prevMinSize = delegate.window.minSize
+        delegate.window.minSize = .zero
+        delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: "local", danmakuAvailable: true, qualityOptions: qualities)
+        delegate.window.setContentSize(NSSize(width: 320, height: 180))
+        delegate.chromeHidden = true
+        delegate.layoutPlayer()
+        delegate.window.contentView?.layoutSubtreeIfNeeded()
+        let compactHiddenInset = delegate.subtitleOverlay.bottomInset
+        let compactFont = delegate.subtitleOverlay.currentPrimaryFontSize
+        delegate.chromeHidden = false
+        delegate.layoutPlayer()
+        let compactShownInset = delegate.subtitleOverlay.bottomInset
+        delegate.window.setContentSize(NSSize(width: 1180, height: 720))
+        delegate.chromeHidden = true
+        delegate.layoutPlayer()
+        delegate.window.contentView?.layoutSubtreeIfNeeded()
+        let normalHiddenInset = delegate.subtitleOverlay.bottomInset
+        let normalFont = delegate.subtitleOverlay.currentPrimaryFontSize
+        delegate.chromeHidden = false
+        delegate.layoutPlayer()
+        delegate.window.minSize = prevMinSize
+        checks["compactSubtitleLayout"] = compactHiddenInset == 14 && compactShownInset >= 68
+            && compactFont == 11 && normalHiddenInset == 30 && normalFont >= 16
+
+        delegate.window.setContentSize(NSSize(width: 1920, height: 1080))
+        delegate.layoutPlayer()
+        checks["wideCenteredDock"] = delegate.toolbarContainer.frame.width <= 1180
+            && abs(delegate.toolbarContainer.frame.midX - delegate.view.frame.midX) <= 1
+        delegate.window.setContentSize(NSSize(width: 1180, height: 720))
+        delegate.descriptor = nil
+        delegate.layoutPlayer()
         delegate.setSleepTimer(minutes: 15)
         let sleepActive = delegate.sleepDeadline != nil && !delegate.sleepTimerButton.title.isEmpty
         delegate.cancelSleepTimer(showToast: false)

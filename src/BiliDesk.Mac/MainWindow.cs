@@ -114,6 +114,7 @@ public sealed class MainWindow : Window
     private string keyword = "";
     private int page = 1;
     private int generation;
+    private int listRevision;
     private bool loadingMore;
     private bool hasMorePages;
     private readonly HashSet<string> renderedKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -121,6 +122,12 @@ public sealed class MainWindow : Window
     private bool closed;
     private long? selectedFolderId;
     private string selectedFolderTitle = "";
+    private long? lastSelectedFavFolderId;
+    private string lastSelectedFavFolderTitle = "";
+    private (long ViewAt, long Max) liveHistoryCursor;
+    private sealed record SavedUserListSnapshot(List<VideoItem> Items, bool HasMore, int Page, double ScrollY, (long ViewAt, long Max) LiveCursor = default);
+    private readonly Dictionary<string, SavedUserListSnapshot> userListSnapshots = new(StringComparer.Ordinal);
+    private int activeSilentRefreshGen = -1;
     private readonly List<IDisposable> playbackBridges = new();
     private FeaturePages? featurePages;
     private readonly Dictionary<string, VideoDetailsWindow> detailWindows = new();
@@ -159,12 +166,21 @@ public sealed class MainWindow : Window
 
     private async Task NavigateFromChildAsync(string targetSection, long? folderId, string? folderTitle)
     {
+        SaveCurrentUserListSnapshot();
         CloseEmbedded();
         if (targetSection == "下载") { ShowDownloads(); return; }
         if (targetSection == "消息") featurePageCache.Remove("消息");
         section = targetSection;
-        selectedFolderId = folderId;
-        selectedFolderTitle = folderTitle ?? "";
+        if (targetSection == "收藏")
+        {
+            selectedFolderId = folderId ?? lastSelectedFavFolderId;
+            selectedFolderTitle = folderId.HasValue ? (folderTitle ?? "") : lastSelectedFavFolderTitle;
+        }
+        else
+        {
+            selectedFolderId = folderId;
+            selectedFolderTitle = folderTitle ?? "";
+        }
         page = 1;
         await LoadPageAsync(forceRefresh: false);
     }
@@ -199,9 +215,24 @@ public sealed class MainWindow : Window
 
     private void CloseEmbedded()
     {
+        bool wasVisible = embeddedHost.IsVisible;
         embeddedHost.IsVisible = false;
         embeddedBody.Content = null;
         RefreshSubscriptionsIfNeeded();
+        if (wasVisible) TriggerSilentReturnRefresh();
+    }
+
+    private void TriggerSilentReturnRefresh()
+    {
+        if (closed || embeddedHost.IsVisible || editMode) return;
+        if (section is "历史" or "收藏" or "稍后再看")
+        {
+            _ = RefreshActiveUserListSilentlyAsync(generation, pageCancellation.Token);
+        }
+        else if (section == "我的" && dynamicHost.Content is Control view && view.Tag is Func<Task> refreshMine)
+        {
+            _ = refreshMine();
+        }
     }
 
     private void RefreshSubscriptionsIfNeeded()
@@ -499,7 +530,11 @@ public sealed class MainWindow : Window
         scrollInner.Children.Add(mainSpinner);
         scrollInner.Children.Add(wallEndStatus);
         scroll = new ScrollViewer { Content = scrollInner, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
-        scroll.ScrollChanged += (_, _) => _ = MaybeLoadMoreAsync();
+        scroll.ScrollChanged += (_, _) =>
+        {
+            SaveCurrentUserListScrollOnly();
+            _ = MaybeLoadMoreAsync();
+        };
         Grid.SetRow(scroll, 1); main.Children.Add(scroll);
         Grid.SetRow(dynamicHost, 1); main.Children.Add(dynamicHost);
 
@@ -836,45 +871,112 @@ public sealed class MainWindow : Window
     {
         var selected = cards.Children.OfType<VideoCardControl>().Where(c => c.IsVisible && c.IsSelected).ToList();
         if (selected.Count == 0) return;
+
+        string originSection = section;
+        long? originFolderId = selectedFolderId;
+        long originMid = SessionManager.Instance.CurrentMid;
+        int originGen = generation;
+        string? originKey = CurrentUserListSnapshotKey();
+
         editDeleteBtn.IsEnabled = false;
         int okCount = 0;
+        bool abortedByAccountSwitch = false;
         try
         {
-            foreach (var card in selected)
+            if (originSection == "收藏" && originFolderId.HasValue)
             {
-                var item = card.Item;
-                bool ok = false;
-                if (section == "历史")
+                var targets = new List<(VideoCardControl Card, long Aid)>();
+                foreach (var card in selected)
                 {
-                    long id = item.IsLive ? item.RoomId : item.Aid;
-                    if (id <= 0 && !item.IsLive && !string.IsNullOrWhiteSpace(item.Bvid))
+                    if (SessionManager.Instance.CurrentMid != originMid) { abortedByAccountSwitch = true; break; }
+                    long aid = card.Item.Aid;
+                    if (aid <= 0 && !string.IsNullOrWhiteSpace(card.Item.Bvid))
                     {
-                        var d = await api.GetVideoAsync(item.Bvid);
-                        if (d.ok && d.data is not null) id = d.data.Aid;
+                        var d = await api.GetVideoAsync(card.Item.Bvid);
+                        if (d.ok && d.data is not null) aid = d.data.Aid;
                     }
-                    ok = id > 0 && (await api.DeleteHistoryAsync(id, item.IsLive ? ContentKind.Live : ContentKind.Video)).ok;
+                    if (aid > 0) targets.Add((card, aid));
                 }
-                else if (section == "稍后再看")
+                if (!abortedByAccountSwitch && targets.Count > 0 && SessionManager.Instance.CurrentMid == originMid)
                 {
-                    long aid = item.Aid;
-                    if (aid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid)) { var d = await api.GetVideoAsync(item.Bvid); if (d.ok && d.data is not null) aid = d.data.Aid; }
-                    ok = aid > 0 && (await api.RemoveWatchLaterAsync(aid)).ok;
-                }
-                else if (section == "收藏" && selectedFolderId.HasValue)
-                {
-                    long aid = item.Aid;
-                    if (aid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid)) { var d = await api.GetVideoAsync(item.Bvid); if (d.ok && d.data is not null) aid = d.data.Aid; }
-                    ok = aid > 0 && (await api.BatchDelFavResourcesAsync(selectedFolderId.Value, new[] { aid })).ok;
-                }
-                if (ok)
-                {
-                    cards.Children.Remove(card);
-                    visibleItems.Remove(item);
-                    okCount++;
+                    var res = await api.BatchDelFavResourcesAsync(originFolderId.Value, targets.Select(t => t.Aid).ToArray());
+                    if (res.ok)
+                    {
+                        okCount = targets.Count;
+                        bool stillOnOrigin = !closed && generation == originGen && section == originSection && selectedFolderId == originFolderId && SessionManager.Instance.CurrentMid == originMid;
+                        if (stillOnOrigin)
+                        {
+                            foreach (var (card, _) in targets)
+                            {
+                                cards.Children.Remove(card);
+                                visibleItems.Remove(card.Item);
+                                renderedKeys.Remove(ItemDedupKey(card.Item));
+                            }
+                        }
+                        else if (originKey is not null)
+                        {
+                            userListSnapshots.Remove(originKey);
+                        }
+                    }
                 }
             }
-            NotifyToast($"已移除 {okCount} / {selected.Count} 条记录");
-            UpdateEditSelectionCount();
+            else
+            {
+                foreach (var card in selected)
+                {
+                    if (SessionManager.Instance.CurrentMid != originMid) { abortedByAccountSwitch = true; break; }
+                    var item = card.Item;
+                    bool ok = false;
+                    if (originSection == "历史")
+                    {
+                        long id = item.IsLive ? item.RoomId : item.Aid;
+                        if (id <= 0 && !item.IsLive && !string.IsNullOrWhiteSpace(item.Bvid))
+                        {
+                            var d = await api.GetVideoAsync(item.Bvid);
+                            if (d.ok && d.data is not null) id = d.data.Aid;
+                        }
+                        if (SessionManager.Instance.CurrentMid != originMid) { abortedByAccountSwitch = true; break; }
+                        ok = id > 0 && (await api.DeleteHistoryAsync(id, item.IsLive ? ContentKind.Live : ContentKind.Video)).ok;
+                    }
+                    else if (originSection == "稍后再看")
+                    {
+                        long aid = item.Aid;
+                        if (aid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid))
+                        {
+                            var d = await api.GetVideoAsync(item.Bvid);
+                            if (d.ok && d.data is not null) aid = d.data.Aid;
+                        }
+                        if (SessionManager.Instance.CurrentMid != originMid) { abortedByAccountSwitch = true; break; }
+                        ok = aid > 0 && (await api.RemoveWatchLaterAsync(aid)).ok;
+                    }
+                    if (ok)
+                    {
+                        okCount++;
+                        bool stillOnOrigin = !closed && generation == originGen && section == originSection && selectedFolderId == originFolderId && SessionManager.Instance.CurrentMid == originMid;
+                        if (stillOnOrigin)
+                        {
+                            cards.Children.Remove(card);
+                            visibleItems.Remove(item);
+                            renderedKeys.Remove(ItemDedupKey(item));
+                        }
+                        else if (originKey is not null)
+                        {
+                            userListSnapshots.Remove(originKey);
+                        }
+                    }
+                }
+            }
+
+            if (abortedByAccountSwitch)
+                NotifyToast("账号已切换，已中止剩余批量删除");
+            else
+                NotifyToast($"已移除 {okCount} / {selected.Count} 条记录");
+
+            if (!closed && generation == originGen && section == originSection && selectedFolderId == originFolderId && SessionManager.Instance.CurrentMid == originMid)
+            {
+                UpdateEditSelectionCount();
+                SaveCurrentUserListSnapshot();
+            }
         }
         finally { editDeleteBtn.IsEnabled = true; }
     }
@@ -882,9 +984,10 @@ public sealed class MainWindow : Window
     private async Task ClearCurrentListAsync()
     {
         if (section is not ("历史" or "稍后再看")) return;
+        string originSection = section;
         var confirm = new Window { Title = "确认清空", Width = 420, Height = 190, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var body = new StackPanel { Margin = new Thickness(20), Spacing = 16 };
-        body.Children.Add(Text($"确定要清空所有「{section}」记录吗？此操作无法撤销。", 14, true));
+        body.Children.Add(Text($"确定要清空所有「{originSection}」记录吗？此操作无法撤销。", 14, true));
         var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Right };
         var cancel = new Button { Content = "取消" }; cancel.Click += (_, _) => confirm.Close(false);
         var yes = new Button { Content = "确认清空" }; yes.Classes.Add("danger-btn"); yes.Click += (_, _) => confirm.Close(true);
@@ -893,12 +996,22 @@ public sealed class MainWindow : Window
         confirm.Content = MacTheme.WrapDialog(confirm, body, "确认清空");
         if (!await confirm.ShowDialog<bool>(this)) return;
 
-        var res = section == "历史" ? await api.ClearHistoryAsync() : await api.ClearWatchLaterAsync();
+        var res = originSection == "历史" ? await api.ClearHistoryAsync() : await api.ClearWatchLaterAsync();
         if (res.ok)
         {
-            NotifyToast($"已清空{section}");
+            if (originSection == "历史")
+            {
+                userListSnapshots.Remove("历史:video");
+                userListSnapshots.Remove("历史:live");
+                liveHistoryCursor = default;
+            }
+            else
+            {
+                userListSnapshots.Remove("稍后再看");
+            }
+            NotifyToast($"已清空{originSection}");
             SetEditMode(false);
-            await LoadPageAsync(forceRefresh: true);
+            if (section == originSection) await LoadPageAsync(forceRefresh: true);
         }
         else NotifyToast(res.err ?? "清空失败");
     }
@@ -1595,13 +1708,27 @@ public sealed class MainWindow : Window
 
     private async Task SwitchSectionAsync(string key)
     {
+        SaveCurrentUserListSnapshot();
+        if (section == "收藏" && selectedFolderId.HasValue)
+        {
+            lastSelectedFavFolderId = selectedFolderId;
+            lastSelectedFavFolderTitle = selectedFolderTitle;
+        }
         CloseEmbedded();
         HidePartitionFlyout();
         CollapseAuthorSearch();
         SetEditMode(false);
         section = key;
         if (IsAuthorHomeSection(key)) lastHomeTab = key;
-        if (key != "收藏") selectedFolderId = null;
+        if (key == "收藏")
+        {
+            selectedFolderId ??= lastSelectedFavFolderId;
+            if (string.IsNullOrEmpty(selectedFolderTitle)) selectedFolderTitle = lastSelectedFavFolderTitle;
+        }
+        else
+        {
+            selectedFolderId = null;
+        }
         if (key != "分区") selectedPartition = null;
         page = 1;
         if (key == "直播") SetSearchKind(1);
@@ -1902,8 +2029,11 @@ public sealed class MainWindow : Window
             btn.Click += async (_, _) =>
             {
                 if (selectedFolderId == f.Id) return;
+                SaveCurrentUserListSnapshot();
                 selectedFolderId = f.Id;
                 selectedFolderTitle = f.Title;
+                lastSelectedFavFolderId = f.Id;
+                lastSelectedFavFolderTitle = f.Title;
                 page = 1;
                 await LoadPageAsync();
             };
@@ -2004,6 +2134,10 @@ public sealed class MainWindow : Window
                 cachedPage = EnsureFeaturePages().Create(section);
                 featurePageCache[section] = cachedPage;
             }
+            else if (section == "我的" && cachedPage.Tag is Func<Task> refreshMine)
+            {
+                _ = refreshMine();
+            }
             dynamicHost.Content = cachedPage;
             return;
         }
@@ -2011,6 +2145,79 @@ public sealed class MainWindow : Window
         dynamicHost.IsVisible = false;
         scroll.IsVisible = true;
         scroll.Content = scrollInner;
+
+        if ((section is "历史" or "收藏" or "稍后再看" || (section == "搜索" && searchKindIndex == 3)) && !SessionManager.Instance.HasLogin)
+        {
+            page = 1;
+            hasMorePages = false;
+            loadingMore = false;
+            liveHistoryCursor = default;
+            listRevision++;
+            cards.Children.Clear();
+            renderedKeys.Clear();
+            visibleItems.Clear();
+            mainSpinner.IsActive = false;
+            cards.IsVisible = true;
+            wallEndStatus.Text = "请先前往「我的」页面扫码登录，然后刷新此页面。";
+            return;
+        }
+
+        // 再次切回「历史 / 收藏 / 稍后再看」时：先立即恢复已有快照（不闪白屏、不闪转圈、不丢滚动位置），再后台静默拉最新数据对比刷新
+        if (!forceRefresh && section is "历史" or "收藏" or "稍后再看")
+        {
+            if (section == "收藏" && !selectedFolderId.HasValue && cachedFavFolders.Count > 0)
+            {
+                var pick = (lastSelectedFavFolderId.HasValue
+                    ? cachedFavFolders.FirstOrDefault(f => f.Id == lastSelectedFavFolderId.Value)
+                    : null) ?? cachedFavFolders[0];
+                selectedFolderId = pick.Id;
+                selectedFolderTitle = pick.Title;
+            }
+            if (CurrentUserListSnapshotKey() is { } snapKey &&
+                userListSnapshots.TryGetValue(snapKey, out var snap) &&
+                snap.Items.Count > 0)
+            {
+                historyKindBar.IsVisible = section == "历史";
+                if (historyKindBar.IsVisible)
+                {
+                    historyVideoTab.Classes.Set("accent-btn", !historyLiveMode);
+                    historyLiveTab.Classes.Set("accent-btn", historyLiveMode);
+                }
+                if (section == "收藏") RebuildFavFolderBar();
+                cards.MinCardWidth = 228;
+                cards.Children.Clear();
+                renderedKeys.Clear();
+                visibleItems.Clear();
+                foreach (var it in snap.Items)
+                    if (renderedKeys.Add(ItemDedupKey(it))) visibleItems.Add(it);
+                hasMorePages = snap.HasMore;
+                page = snap.Page;
+                liveHistoryCursor = snap.LiveCursor;
+                listRevision++;
+                loadingMore = false;
+                if (section == "稍后再看") RebuildWatchLaterBar();
+                editBar.IsVisible = (section == "历史" && !historyLiveMode) || section == "稍后再看" || (section == "收藏" && selectedFolderId.HasValue);
+                ShowCards(visibleItems, token);
+                mainSpinner.IsActive = false;
+                cards.IsVisible = true;
+                wallEndStatus.Text = $"已加载 {visibleItems.Count} 个视频 · {(hasMorePages ? "向下滑动自动加载更多" : "已经到底啦")}";
+                double targetY = snap.ScrollY;
+                int expectedRev = listRevision;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (request == generation && expectedRev == listRevision && !closed) scroll.Offset = new Vector(0, targetY);
+                }, DispatcherPriority.Loaded);
+                _ = RefreshActiveUserListSilentlyAsync(request, token);
+                return;
+            }
+        }
+
+        if (forceRefresh)
+        {
+            page = 1;
+            liveHistoryCursor = default;
+        }
+        listRevision++;
         cards.IsVisible = section != "收藏";
         cards.Children.Clear();
         scroll.Offset = default;
@@ -2019,13 +2226,6 @@ public sealed class MainWindow : Window
         loadingMore = false;
         hasMorePages = false;
         wallEndStatus.Text = "";
-
-        if ((section is "历史" or "收藏" or "稍后再看" || (section == "搜索" && searchKindIndex == 3)) && !SessionManager.Instance.HasLogin)
-        {
-            mainSpinner.IsActive = false;
-            wallEndStatus.Text = "请先前往「我的」页面扫码登录，然后刷新此页面。";
-            return;
-        }
 
         mainSpinner.IsActive = true;
         try
@@ -2096,9 +2296,11 @@ public sealed class MainWindow : Window
                 case "历史":
                     if (historyLiveMode)
                     {
-                        var lh = await api.GetLiveHistoryAsync(page);
+                        var lh = await api.GetLiveHistoryPageAsync(null, token);
+                        if (request != generation || closed) return;
                         (ok, error, items) = (lh.ok, lh.err, lh.items);
-                        more = (items?.Count ?? 0) >= 20;
+                        liveHistoryCursor = lh.nextCursor;
+                        more = (items?.Count ?? 0) >= 20 && liveHistoryCursor.ViewAt > 0;
                     }
                     else
                     {
@@ -2111,23 +2313,38 @@ public sealed class MainWindow : Window
                     (ok, error, items) = (later.ok, later.err, later.items);
                     break;
                 case "收藏":
-                    if (cachedFavFolders.Count == 0 || forceRefresh)
+                {
+                    var fl = await api.GetFavFoldersAsync();
+                    if (request != generation || closed) return;
+                    if (!fl.ok)
                     {
-                        var fl = await api.GetFavFoldersAsync();
-                        if (request != generation || closed) return;
-                        if (!fl.ok) { NotifyToast(fl.err ?? "读取收藏夹失败"); wallEndStatus.Text = fl.err ?? "读取收藏夹失败"; return; }
+                        if (cachedFavFolders.Count == 0)
+                        {
+                            NotifyToast(fl.err ?? "读取收藏夹失败");
+                            wallEndStatus.Text = fl.err ?? "读取收藏夹失败";
+                            return;
+                        }
+                    }
+                    else
+                    {
                         cachedFavFolders = fl.folders ?? new();
                     }
                     if (cachedFavFolders.Count == 0) { wallEndStatus.Text = "还没有收藏夹"; return; }
-                    if (!selectedFolderId.HasValue)
-                    {
-                        selectedFolderId = cachedFavFolders[0].Id;
-                        selectedFolderTitle = cachedFavFolders[0].Title;
-                    }
+                    var activeFolder = selectedFolderId.HasValue
+                        ? cachedFavFolders.FirstOrDefault(f => f.Id == selectedFolderId.Value)
+                        : null;
+                    activeFolder ??= (lastSelectedFavFolderId.HasValue
+                        ? cachedFavFolders.FirstOrDefault(f => f.Id == lastSelectedFavFolderId.Value)
+                        : null) ?? cachedFavFolders[0];
+                    selectedFolderId = activeFolder.Id;
+                    selectedFolderTitle = activeFolder.Title;
+                    lastSelectedFavFolderId = activeFolder.Id;
+                    lastSelectedFavFolderTitle = activeFolder.Title;
                     RebuildFavFolderBar();
                     var favorites = await api.GetFavResourcesAsync(selectedFolderId.Value, page);
                     (ok, error, items, more) = (favorites.ok, favorites.err, favorites.items, favorites.hasMore);
                     break;
+                }
                 default:
                 {
                     var p1 = await api.GetPopularAsync(page);
@@ -2166,6 +2383,7 @@ public sealed class MainWindow : Window
             wallEndStatus.Text = visibleItems.Count > 0
                 ? $"已加载 {visibleItems.Count} 个视频 · {(hasMorePages ? "向下滑动自动加载更多" : "已经到底啦")}"
                 : "这里暂时没有内容";
+            SaveCurrentUserListSnapshot();
         }
         catch (Exception ex)
         {
@@ -2191,9 +2409,10 @@ public sealed class MainWindow : Window
 
     private async Task LoadMoreAsync()
     {
-        if (closed || loadingMore || !hasMorePages) return;
+        if (closed || loadingMore || !hasMorePages || activeSilentRefreshGen == generation) return;
         loadingMore = true;
         int request = generation;
+        int rev = listRevision;
         var token = pageCancellation.Token;
         int nextPage = page + 1;
         wallEndStatus.Text = "正在加载更多…";
@@ -2203,7 +2422,7 @@ public sealed class MainWindow : Window
             if (section == "搜索" && searchKindIndex == 2)
             {
                 var br = await api.SearchAsync(keyword, nextPage, ContentKind.Bangumi, searchOrder);
-                if (request != generation || closed) return;
+                if (request != generation || rev != listRevision || closed) return;
                 if (!br.Ok || br.Blocked || br.BangumiItems.Count == 0) { hasMorePages = false; wallEndStatus.Text = $"共 {cards.Children.Count} 部番剧 · 已经到底啦"; return; }
                 page = nextPage;
                 foreach (var b in br.BangumiItems)
@@ -2229,7 +2448,7 @@ public sealed class MainWindow : Window
                     for (int batch = 0; batch < 2; batch++)
                     {
                         var r = await api.GetRecommendAsync(false);
-                        if (request != generation || closed) return;
+                        if (request != generation || rev != listRevision || closed) return;
                         if (!r.ok) break;
                         ok = true;
                         if (r.items is not null) merged.AddRange(r.items);
@@ -2237,7 +2456,15 @@ public sealed class MainWindow : Window
                     fetched = merged; more = merged.Count > 0; break;
                 }
                 case "历史":
-                    if (historyLiveMode) { var lh = await api.GetLiveHistoryAsync(nextPage); (ok, fetched) = (lh.ok, lh.items); more = (lh.items?.Count ?? 0) >= 20; }
+                    if (historyLiveMode)
+                    {
+                        if (liveHistoryCursor.ViewAt <= 0) { ok = true; fetched = new(); more = false; break; }
+                        var lh = await api.GetLiveHistoryPageAsync(liveHistoryCursor, token);
+                        if (request != generation || rev != listRevision || closed) return;
+                        (ok, fetched) = (lh.ok, lh.items);
+                        if (lh.ok) liveHistoryCursor = lh.nextCursor;
+                        more = (lh.items?.Count ?? 0) >= 20 && liveHistoryCursor.ViewAt > 0;
+                    }
                     else { var h = await api.GetCloudHistoryAsync(nextPage); (ok, fetched) = (h.ok, h.items); more = (h.items?.Count ?? 0) >= 20; }
                     break;
                 case "收藏" when selectedFolderId.HasValue:
@@ -2253,7 +2480,7 @@ public sealed class MainWindow : Window
                 default:
                     hasMorePages = false; return;
             }
-            if (request != generation || closed) return;
+            if (request != generation || rev != listRevision || closed) return;
             if (!ok || fetched is null || fetched.Count == 0)
             {
                 hasMorePages = false;
@@ -2266,6 +2493,7 @@ public sealed class MainWindow : Window
             if (added.Count > 0) { visibleItems.AddRange(added); ShowCards(added, token); }
             hasMorePages = more && (added.Count > 0 || section == "推荐");
             wallEndStatus.Text = $"已加载 {visibleItems.Count} 个视频 · {(hasMorePages ? "向下滑动自动加载更多" : "已经到底啦")}";
+            SaveCurrentUserListSnapshot();
         }
         catch { if (request == generation && !closed) wallEndStatus.Text = $"已加载 {visibleItems.Count} 个视频 · 向下滑动重试"; }
         finally { if (request == generation) loadingMore = false; }
@@ -2297,6 +2525,8 @@ public sealed class MainWindow : Window
     private VideoCardActions MakeMainCardActions()
     {
         (string Label, Func<VideoItem, Task> Handler)? extra = null;
+        int originGen = generation;
+        string? originKey = CurrentUserListSnapshotKey();
         if (section == "收藏" && selectedFolderId.HasValue)
         {
             long fid = selectedFolderId.Value;
@@ -2305,7 +2535,7 @@ public sealed class MainWindow : Window
                 long aid = item.Aid;
                 if (aid <= 0 && !string.IsNullOrWhiteSpace(item.Bvid)) { var d = await api.GetVideoAsync(item.Bvid); if (d.ok && d.data is not null) aid = d.data.Aid; }
                 var r = await api.BatchDelFavResourcesAsync(fid, new[] { aid });
-                if (r.ok) { RemoveCardForItem(item); NotifyToast("已移出收藏夹"); }
+                if (r.ok) { RemoveCardForItem(item, originGen, originKey); NotifyToast("已移出收藏夹"); }
                 else NotifyToast(r.err ?? "移出失败");
             });
         }
@@ -2314,7 +2544,7 @@ public sealed class MainWindow : Window
             extra = ("移出稍后再看", async item =>
             {
                 var r = await api.RemoveWatchLaterAsync(item.Aid);
-                if (r.ok) { RemoveCardForItem(item); NotifyToast("已移出稍后再看"); }
+                if (r.ok) { RemoveCardForItem(item, originGen, originKey); NotifyToast("已移出稍后再看"); }
                 else NotifyToast(r.err ?? "移出失败");
             });
         }
@@ -2325,7 +2555,7 @@ public sealed class MainWindow : Window
                 long id = item.IsLive ? item.RoomId : item.Aid;
                 if (id <= 0 && !item.IsLive && !string.IsNullOrWhiteSpace(item.Bvid)) { var d = await api.GetVideoAsync(item.Bvid); if (d.ok && d.data is not null) id = d.data.Aid; }
                 var r = await api.DeleteHistoryAsync(id, item.IsLive ? ContentKind.Live : ContentKind.Video);
-                if (r.ok) { RemoveCardForItem(item); NotifyToast("已删除观看记录"); }
+                if (r.ok) { RemoveCardForItem(item, originGen, originKey); NotifyToast("已删除观看记录"); }
                 else NotifyToast(r.err ?? "删除失败");
             });
         }
@@ -2362,12 +2592,251 @@ public sealed class MainWindow : Window
             ExtraMenu: extra);
     }
 
-    private void RemoveCardForItem(VideoItem item)
+    private void RemoveCardForItem(VideoItem item, int expectedGen, string? originKey)
     {
+        if (closed || generation != expectedGen)
+        {
+            if (originKey is not null) userListSnapshots.Remove(originKey);
+            return;
+        }
         var card = cards.Children.OfType<VideoCardControl>().FirstOrDefault(c => ReferenceEquals(c.Item, item));
         if (card is not null) cards.Children.Remove(card);
         visibleItems.Remove(item);
+        renderedKeys.Remove(ItemDedupKey(item));
         UpdateEditSelectionCount();
+        SaveCurrentUserListSnapshot();
+    }
+
+    private string? CurrentUserListSnapshotKey() => section switch
+    {
+        "历史" => historyLiveMode ? "历史:live" : "历史:video",
+        "稍后再看" => "稍后再看",
+        "收藏" when selectedFolderId.HasValue => $"收藏:{selectedFolderId.Value}",
+        _ => null
+    };
+
+    private void SaveCurrentUserListSnapshot()
+    {
+        if (CurrentUserListSnapshotKey() is not { } key) return;
+        if (visibleItems.Count == 0) { userListSnapshots.Remove(key); return; }
+        userListSnapshots[key] = new SavedUserListSnapshot(
+            new List<VideoItem>(visibleItems),
+            hasMorePages,
+            page,
+            scroll.Offset.Y,
+            key == "历史:live" ? liveHistoryCursor : default);
+    }
+
+    private void SaveCurrentUserListScrollOnly()
+    {
+        if (CurrentUserListSnapshotKey() is not { } key) return;
+        if (userListSnapshots.TryGetValue(key, out var existing) && existing.Items.Count > 0)
+            userListSnapshots[key] = existing with { ScrollY = scroll.Offset.Y };
+    }
+
+    private static List<VideoItem> DeduplicateItems(IEnumerable<VideoItem>? raw)
+    {
+        var list = new List<VideoItem>();
+        if (raw == null) return list;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var it in raw)
+            if (seen.Add(ItemDedupKey(it))) list.Add(it);
+        return list;
+    }
+
+    private static bool SameItemMeta(VideoItem a, VideoItem b) =>
+        string.Equals(ItemDedupKey(a), ItemDedupKey(b), StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.Title, b.Title, StringComparison.Ordinal) &&
+        string.Equals(a.Duration, b.Duration, StringComparison.Ordinal) &&
+        string.Equals(a.ViewTimeText, b.ViewTimeText, StringComparison.Ordinal) &&
+        string.Equals(a.Cover, b.Cover, StringComparison.Ordinal) &&
+        a.ProgressSec == b.ProgressSec;
+
+    private static bool SameItemSequence(IReadOnlyList<VideoItem> oldList, IReadOnlyList<VideoItem> freshList)
+    {
+        if (oldList.Count != freshList.Count) return false;
+        for (int i = 0; i < oldList.Count; i++)
+            if (!SameItemMeta(oldList[i], freshList[i]))
+                return false;
+        return true;
+    }
+
+    private static bool SameItemPrefix(IReadOnlyList<VideoItem> oldList, IReadOnlyList<VideoItem> freshFirstPage, bool freshHasMore)
+    {
+        if (!freshHasMore) return SameItemSequence(oldList, freshFirstPage);
+        if (freshFirstPage.Count == 0) return oldList.Count == 0;
+        if (oldList.Count < freshFirstPage.Count) return false;
+        for (int i = 0; i < freshFirstPage.Count; i++)
+            if (!SameItemMeta(oldList[i], freshFirstPage[i]))
+                return false;
+        return true;
+    }
+
+    private static bool SameFavFolders(IReadOnlyList<FavFolder> a, IReadOnlyList<FavFolder> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (a[i].Id != b[i].Id ||
+                a[i].MediaCount != b[i].MediaCount ||
+                a[i].IsDefault != b[i].IsDefault ||
+                a[i].Privacy != b[i].Privacy ||
+                !string.Equals(a[i].Title, b[i].Title, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private async Task RefreshActiveUserListSilentlyAsync(int expectedGen, CancellationToken token)
+    {
+        if (closed || editMode || loadingMore || activeSilentRefreshGen == expectedGen || !SessionManager.Instance.HasLogin) return;
+        if (section is not ("历史" or "稍后再看" or "收藏")) return;
+
+        activeSilentRefreshGen = expectedGen;
+        try
+        {
+            if (section == "收藏")
+            {
+                long? targetFolderId = selectedFolderId;
+                var fl = await api.GetFavFoldersAsync();
+                if (!fl.ok || fl.folders is null || closed || expectedGen != generation || section != "收藏" || editMode) return;
+
+                if (fl.folders.Count == 0)
+                {
+                    cachedFavFolders.Clear();
+                    foreach (var favKey in userListSnapshots.Keys.Where(k => k.StartsWith("收藏:", StringComparison.Ordinal)).ToList())
+                        userListSnapshots.Remove(favKey);
+                    favFolderBar.IsVisible = false;
+                    editBar.IsVisible = false;
+                    cards.Children.Clear();
+                    renderedKeys.Clear();
+                    visibleItems.Clear();
+                    listRevision++;
+                    wallEndStatus.Text = "还没有收藏夹";
+                    return;
+                }
+
+                bool foldersChanged = !SameFavFolders(cachedFavFolders, fl.folders);
+                cachedFavFolders = fl.folders;
+                var target = (targetFolderId.HasValue ? cachedFavFolders.FirstOrDefault(f => f.Id == targetFolderId.Value) : null)
+                             ?? cachedFavFolders[0];
+                if (target.Id != selectedFolderId)
+                {
+                    selectedFolderId = target.Id;
+                    selectedFolderTitle = target.Title;
+                    lastSelectedFavFolderId = target.Id;
+                    lastSelectedFavFolderTitle = target.Title;
+                    await LoadPageAsync(forceRefresh: true);
+                    return;
+                }
+                selectedFolderTitle = target.Title;
+                if (foldersChanged) RebuildFavFolderBar();
+
+                var favRes = await api.GetFavResourcesAsync(target.Id, 1);
+                if (!favRes.ok || favRes.items is null || closed || expectedGen != generation || section != "收藏" || selectedFolderId != target.Id || editMode)
+                    return;
+
+                var fresh = DeduplicateItems(favRes.items);
+                bool unchanged = page == 1
+                    ? SameItemSequence(visibleItems, fresh) && hasMorePages == favRes.hasMore
+                    : SameItemPrefix(visibleItems, fresh, favRes.hasMore);
+                if (unchanged)
+                {
+                    SaveCurrentUserListSnapshot();
+                    return;
+                }
+                ApplySilentListReplacement(fresh, favRes.hasMore, token);
+                return;
+            }
+
+            if (section == "稍后再看")
+            {
+                var later = await api.GetWatchLaterAsync();
+                if (!later.ok || later.items is null || closed || expectedGen != generation || section != "稍后再看" || editMode)
+                    return;
+                var fresh = DeduplicateItems(later.items);
+                if (SameItemSequence(visibleItems, fresh))
+                {
+                    SaveCurrentUserListSnapshot();
+                    return;
+                }
+                ApplySilentListReplacement(fresh, hasMore: false, token);
+                RebuildWatchLaterBar();
+                return;
+            }
+
+            if (section == "历史")
+            {
+                bool liveKind = historyLiveMode;
+                if (liveKind)
+                {
+                    var lh = await api.GetLiveHistoryPageAsync(null, token);
+                    if (!lh.ok || lh.items is null || closed || expectedGen != generation || section != "历史" || !historyLiveMode || editMode)
+                        return;
+                    var fresh = DeduplicateItems(lh.items);
+                    bool freshHasMore = lh.items.Count >= 20 && lh.nextCursor.ViewAt > 0;
+                    if (SameItemPrefix(visibleItems, fresh, freshHasMore))
+                    {
+                        if (page == 1)
+                        {
+                            liveHistoryCursor = lh.nextCursor;
+                            hasMorePages = freshHasMore;
+                        }
+                        SaveCurrentUserListSnapshot();
+                        return;
+                    }
+                    liveHistoryCursor = lh.nextCursor;
+                    ApplySilentListReplacement(fresh, hasMore: freshHasMore, token);
+                }
+                else
+                {
+                    var res = await api.GetCloudHistoryAsync(1);
+                    if (!res.ok || res.items is null || closed || expectedGen != generation || section != "历史" || historyLiveMode || editMode)
+                        return;
+                    var fresh = DeduplicateItems(res.items);
+                    bool freshHasMore = res.items.Count >= 20;
+                    if (SameItemPrefix(visibleItems, fresh, freshHasMore))
+                    {
+                        if (page == 1) hasMorePages = freshHasMore;
+                        SaveCurrentUserListSnapshot();
+                        return;
+                    }
+                    ApplySilentListReplacement(fresh, hasMore: freshHasMore, token);
+                }
+            }
+        }
+        catch { /* 静默刷新失败保留已有列表与滚动位置，不替换为错误页 */ }
+        finally
+        {
+            if (activeSilentRefreshGen == expectedGen)
+                activeSilentRefreshGen = -1;
+        }
+    }
+
+    private void ApplySilentListReplacement(List<VideoItem> fresh, bool hasMore, CancellationToken token)
+    {
+        double prevY = scroll.Offset.Y;
+        int expectedGen = generation;
+        int expectedRev = ++listRevision;
+        page = 1;
+        hasMorePages = hasMore;
+        cards.MinCardWidth = 228;
+        cards.Children.Clear();
+        renderedKeys.Clear();
+        visibleItems.Clear();
+        foreach (var it in fresh)
+            if (renderedKeys.Add(ItemDedupKey(it))) visibleItems.Add(it);
+        editBar.IsVisible = (section == "历史" && !historyLiveMode) || section == "稍后再看" || (section == "收藏" && selectedFolderId.HasValue);
+        ShowCards(visibleItems, token);
+        wallEndStatus.Text = visibleItems.Count > 0
+            ? $"已加载 {visibleItems.Count} 个视频 · {(hasMorePages ? "向下滑动自动加载更多" : "已经到底啦")}"
+            : "这里暂时没有内容";
+        SaveCurrentUserListSnapshot();
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!closed && generation == expectedGen && listRevision == expectedRev)
+                scroll.Offset = new Vector(0, prevY);
+        }, DispatcherPriority.Loaded);
     }
 
     private void ShowCards(List<VideoItem> items, CancellationToken token)
@@ -2456,7 +2925,7 @@ public sealed class MainWindow : Window
             bridge = new PlaybackBridge(
                 session,
                 video => { Dispatcher.UIThread.Post(() => OpenDetails(video)); return Task.CompletedTask; },
-                () => DanmakuService.LoadAsync(api, session),
+                () => DanmakuService.LoadAsync(api, session, bridge!.StoppingToken),
                 (videoBvid, videoCid, ct) => SubtitleService.GetTracksAsync(api, videoBvid, videoCid, ct),
                 (url, ct) => SubtitleService.GetCuesByUrlAsync(api, url, ct),
                 api,
@@ -2528,7 +2997,14 @@ public sealed class MainWindow : Window
             File.Delete(path);
         }
         catch { }
-        finally { if (pid > 0) PlayerProcessManager.Untrack(pid); bridge?.Dispose(); if (bridge is not null) playbackBridges.Remove(bridge); process.Dispose(); }
+        finally
+        {
+            if (pid > 0) PlayerProcessManager.Untrack(pid);
+            bridge?.Dispose();
+            if (bridge is not null) playbackBridges.Remove(bridge);
+            process.Dispose();
+            if (!closed) Dispatcher.UIThread.Post(TriggerSilentReturnRefresh);
+        }
     }
 
     internal async Task ShowAccountsAsync()
@@ -2615,6 +3091,9 @@ public sealed class MainWindow : Window
             cachedUserAvatar = null;
             cachedFavFolders.Clear();
             selectedFolderId = null;
+            lastSelectedFavFolderId = null;
+            lastSelectedFavFolderTitle = "";
+            userListSnapshots.Clear();
             featurePages = null;
             featurePageCache.Clear();
             if (refresh)
@@ -2628,6 +3107,7 @@ public sealed class MainWindow : Window
             cachedUser = null;
             cachedUserAvatar = null;
             cachedFavFolders.Clear();
+            userListSnapshots.Clear();
             featurePageCache.Clear();
             if (section is "我的" or "动态" or "关注" or "消息" or "历史" or "收藏" or "稍后再看") _ = LoadPageAsync(forceRefresh: true);
             return;
@@ -2985,10 +3465,12 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 主窗口几何与最大化状态记忆（#196）：自动记住主窗口位置、常规尺寸与最大化状态；从最大化还原时准确回到原常规尺寸，不再污染记忆数据。\n\n" +
-            "• 全屏控制栏自动收起优化（#198）：全屏模式下鼠标停留在控制栏区域不再阻止自动收起，暂停或播放后画面更纯净（拖动进度/音量或输入弹幕时仍保持常显）。\n\n" +
-            "• 登录弹窗高缩放防裁切（#199）：扫码登录窗口支持自由调整大小，并按当前界面缩放倍率自动放大初始尺寸（适配屏幕工作区），高缩放下二维码与操作按钮完整可见。\n\n" +
-            "• 选集封面尺寸对齐：播放器右侧「选集 / 合集」列表封面由 120×68 调整为 128×72（圆角 8pt），与「相关推荐」卡片尺寸保持统一。";
+            "• 仅音频 (.m4a) 与仅封面下载（#202）：下载管理新增「仅音频 (.m4a)」与「仅封面图片」模式，并支持随包「保存封面」；纯音频采用纯 C# 封装 iTunes MP4 标签（标题/UP 主/专辑/年份/链接/分P序号/600px 封面图），支持内置离线收听。\n\n" +
+            "• CDN 边缘优先排序 & 直播默认原画与缓冲看门狗：标准 CDN 优先于托管边缘节点与对等 mcdn/pcdn 节点；直播默认请求 10000 原画并启用 5–6 秒前向缓冲与 10 秒超时自动切线/刷新。\n\n" +
+            "• 网络并发单飞与起播提速：WBI 密钥刷新与视频详情 15 秒短缓存支持真单飞（按登录态与深拷贝隔离），-412 限流改为短抖动快速退避，已知 cid 时并发预取播放地址。\n\n" +
+            "• 收藏 / 历史 / 稍后再看 / 我的页无感返回刷新：切回个人列表页即时恢复快照与滚动位置并在后台静默对比刷新，彻底消除闪白屏与转圈。\n\n" +
+            "• HSV 可视化调色盘 & 首次引导重做：设置页新增交互式 SV 色彩面板 + 色相条（支持读取系统强调色与自定义 HEX）；首次引导升级为 8 步分段进度条，新增 SponsorBlock 选择页与极简收尾页。\n\n" +
+            "• 播放器细节打磨：小窗字幕字号与底部留白适配、进度条 30fps 丝滑推进、宽屏/全屏底栏 1180pt 居中上限。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {

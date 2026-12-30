@@ -958,9 +958,16 @@ public sealed partial class FeaturePages
         root.Children.Add(spinner);
         root.Children.Add(favWall);
 
-        async Task LoadAll()
+        string lastFoldersSignature = "";
+        bool initialMineLoaded = false;
+        bool mineLoading = false;
+
+        async Task LoadAll(bool silent = false)
         {
-            spinner.IsActive = true;
+            if (mineLoading) return;
+            mineLoading = true;
+            var localScope = scope;
+            if (!silent) spinner.IsActive = true;
             try
             {
                 var uTask = api.GetUserStateAsync();
@@ -968,7 +975,7 @@ public sealed partial class FeaturePages
                 var favTask = api.GetFavFoldersAsync();
                 var coversTask = api.GetFavFoldersFullAsync();
                 await Task.WhenAll(uTask, stTask, favTask, coversTask);
-                if (!scope.Active) return;
+                if (!localScope.Active) return;
 
                 if (uTask.Result.ok && uTask.Result.data is { } u)
                 {
@@ -981,19 +988,38 @@ public sealed partial class FeaturePages
                     xpText.Text = u.ExperienceNext > 0 ? $"{u.ExperienceCurrent} / {u.ExperienceNext}" : "满级";
                     _ = LoadCoverAsync(u.Face, avImg, scope, 140);
                 }
-                var st = stTask.Result;
-                statDyn.Text = FormatCount(st.dynamicCount);
-                statFol.Text = FormatCount(st.following);
-                statFan.Text = FormatCount(st.follower);
+                if (stTask.Result.ok)
+                {
+                    var st = stTask.Result;
+                    statDyn.Text = FormatCount(st.dynamicCount);
+                    statFol.Text = FormatCount(st.following);
+                    statFan.Text = FormatCount(st.follower);
+                }
 
-                favWall.Children.Clear();
                 var covers = coversTask.Result.folders ?? new();
                 var folders = (favTask.Result.folders ?? covers).Where(f => f.Id > 0).ToList();
-                if (!favTask.Result.ok && !coversTask.Result.ok) favWall.Children.Add(CardBorder(Text(favTask.Result.err ?? "收藏夹加载失败")));
+                if (!favTask.Result.ok && !coversTask.Result.ok)
+                {
+                    if (!silent || favWall.Children.Count == 0)
+                    {
+                        favWall.Children.Clear();
+                        favWall.Children.Add(CardBorder(Text(favTask.Result.err ?? "收藏夹加载失败")));
+                    }
+                }
                 else
                 {
                     favHeader.Text = $"我的收藏 ({folders.Count})";
-                    if (folders.Count == 0) root.Children.Add(CardBorder(Text("还没有收藏夹。打开喜欢的视频，点击「收藏」创建你的第一个收藏夹。")));
+                    string sig = string.Join("||", folders.Select(f =>
+                    {
+                        var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
+                        return $"{f.Id}:{f.Title}:{f.MediaCount}:{f.PrivacyText}:{coverUrl}";
+                    }));
+                    if (silent && sig == lastFoldersSignature && (folders.Count > 0) == (favWall.Children.Count > 0))
+                        return;
+                    lastFoldersSignature = sig;
+
+                    favWall.Children.Clear();
+                    if (folders.Count == 0) favWall.Children.Add(CardBorder(Text("还没有收藏夹。打开喜欢的视频，点击「收藏」创建你的第一个收藏夹。")));
                     foreach (var folder in folders)
                     {
                         var f = folder;
@@ -1036,13 +1062,24 @@ public sealed partial class FeaturePages
                         favWall.Children.Add(cardBtn);
                     }
                 }
+                initialMineLoaded = true;
             }
-            catch (Exception ex) { if (scope.Active) nameLbl.Text = ex.Message; }
-            finally { spinner.IsActive = false; }
+            catch (Exception ex) { if (!silent && localScope.Active) nameLbl.Text = ex.Message; }
+            finally { if (!silent) spinner.IsActive = false; mineLoading = false; }
         }
 
-        _ = LoadAll();
+        _ = LoadAll(silent: false);
         var scroller = new ScrollViewer { Content = root, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        scroller.Tag = (Func<Task>)(() =>
+        {
+            if (!scope.Active) scope = new PageScope();
+            return LoadAll(silent: initialMineLoaded);
+        });
+        scroller.AttachedToVisualTree += (_, _) =>
+        {
+            if (!scope.Active) scope = new PageScope();
+            _ = LoadAll(silent: initialMineLoaded);
+        };
         scroller.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
         return scroller;
     }

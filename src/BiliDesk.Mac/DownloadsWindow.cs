@@ -17,20 +17,26 @@ public sealed class DownloadsWindow : Window
     private readonly StackPanel rows = new() { Spacing = 12 };
     private readonly TextBlock status = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly TextBox input = new() { Watermark = "输入 BV 号或番剧 ss 号", MinWidth = 210 };
-    private record Part(string Bvid,long Cid,string Name,string Cover)
+    private record Part(string Bvid, long Cid, string Name, string Cover, string Owner = "", long Pubdate = 0, int EpisodeIndex = 0, string AlbumTitle = "")
     {
         public override string ToString() => Name;
     }
+    private static readonly string[] FormatLabels = ["合并 MP4", "音视频分轨", "仅音频 (.m4a)", "仅封面图片"];
+    private static readonly string[] FormatCodes = ["mp4", "split", "audio", "cover"];
     private readonly ListBox parts = new() { Width = 380, MaxHeight = 108, SelectionMode = SelectionMode.Multiple | SelectionMode.Toggle };
     private readonly StackPanel qualities = new() { Spacing = 4 };
     private readonly ComboBox audio = new() { MinWidth = 120 };
-    private readonly ComboBox format = new() { ItemsSource = new[] { "合并 MP4","音视频分轨" } };
+    private readonly ComboBox format = new() { ItemsSource = FormatLabels };
     private readonly CheckBox dm = new() { Content = "保存弹幕" };
     private readonly CheckBox subs = new() { Content = "保存字幕" };
     private readonly CheckBox cover = new() { Content = "保存封面", IsChecked = true };
     private ComboBox? selectedCodec;
     private int selectedQuality;
     private int[] audioIds = [];
+    private string[] audioLabels = [];
+    private bool optionsLoaded;
+    private bool optionsIsPreview;
+    private bool hasVideoTracks;
     private readonly Button download = new() { Content = "下载所选分P / 剧集", IsEnabled = false };
     private readonly Button load = new() { Content = "读取分P" };
     private readonly Button cancelAllBtn = new() { Content = "中断全部进行中任务", IsVisible = false, Margin = new Thickness(0, 0, 8, 8) };
@@ -45,7 +51,15 @@ public sealed class DownloadsWindow : Window
         var settings = SettingsStore.Instance;
         dm.IsChecked = settings.DownloadSaveDanmaku;
         subs.IsChecked = settings.DownloadSaveSubtitles;
-        format.SelectedIndex = settings.DownloadSaveFormat == "split" ? 1 : 0;
+        cover.IsChecked = settings.DownloadSaveCover;
+        int fmtIdx = Array.IndexOf(FormatCodes, settings.DownloadSaveFormat);
+        format.SelectedIndex = fmtIdx >= 0 ? fmtIdx : 0;
+        format.SelectionChanged += (_, _) =>
+        {
+            UpdateFormatModeUi();
+            if (CurrentFormatCode() != "cover" && !optionsLoaded && parts.SelectedItem is Part)
+                _ = LoadQualities();
+        };
         var source = new WrapPanel { ItemSpacing = 8, LineSpacing = 6 };
         source.Children.Add(input); source.Children.Add(load); source.Children.Add(parts);
         source.Children.Add(Action("全选",() => { parts.SelectAll(); return Task.CompletedTask; }));
@@ -87,7 +101,61 @@ public sealed class DownloadsWindow : Window
         qualities.Children.Clear();
         selectedCodec = null;
         audio.ItemsSource = null;
-        download.IsEnabled = false;
+        audioIds = [];
+        audioLabels = [];
+        optionsLoaded = false;
+        optionsIsPreview = false;
+        hasVideoTracks = false;
+        UpdateFormatModeUi();
+    }
+
+    private string CurrentFormatCode() =>
+        format.SelectedIndex >= 0 && format.SelectedIndex < FormatCodes.Length ? FormatCodes[format.SelectedIndex] : "mp4";
+
+    private void UpdateFormatModeUi()
+    {
+        string fmt = CurrentFormatCode();
+        bool isAudioOnly = fmt == "audio";
+        bool isCoverOnly = fmt == "cover";
+        bool videoDisabled = isAudioOnly || isCoverOnly;
+
+        qualities.IsEnabled = !videoDisabled;
+        dm.IsEnabled = !videoDisabled;
+        subs.IsEnabled = !videoDisabled;
+        cover.IsEnabled = !isCoverOnly;
+        audio.IsEnabled = !isCoverOnly && audioIds.Length > 0;
+
+        bool hasSelection = (parts.SelectedItems?.Count ?? 0) > 0;
+        if (isCoverOnly)
+        {
+            download.IsEnabled = hasSelection;
+            if (hasSelection)
+                status.Text = "只保存视频封面原图，不下载音视频；同一稿件多选分 P 也只保存一张。";
+        }
+        else if (isAudioOnly)
+        {
+            download.IsEnabled = hasSelection && optionsLoaded && !optionsIsPreview && audioIds.Length > 0;
+            if (optionsLoaded)
+            {
+                status.Text = optionsIsPreview
+                    ? "仅有试看片段，无法下载完整音频；可切换为「仅封面图片」保存封面。"
+                    : audioIds.Length == 0
+                        ? "当前没有独立 DASH 音轨，无法仅下载音频；可改用合并 MP4 或仅封面图片。"
+                        : "只下载所选音质并封装为 .m4a，自动写入标题、UP 主、封面等音频标签；不保存弹幕和字幕。";
+            }
+        }
+        else
+        {
+            download.IsEnabled = hasSelection && optionsLoaded && !optionsIsPreview && hasVideoTracks && selectedCodec?.SelectedItem is string;
+            if (optionsLoaded)
+            {
+                status.Text = optionsIsPreview
+                    ? "仅有试看片段，无法下载完整版；可切换为「仅封面图片」保存封面。"
+                    : !hasVideoTracks
+                        ? "没有可下载的画质。"
+                        : $"已选 {parts.SelectedItems?.Count} 项 · 按首项显示档位，逐项校验，不自动降级。";
+            }
+        }
     }
 
     private async Task Load()
@@ -104,7 +172,8 @@ public sealed class DownloadsWindow : Window
                 var season = await api.GetBangumiDetailAsync(seasonId);
                 if (!alive || request != videoRequest) return;
                 var episodes = season.data?.Episodes.Where(e => e.Cid > 0 && e.Bvid.Length > 0)
-                    .Select(e => new Part(e.Bvid,e.Cid,$"{e.Title} · {e.LongTitle}",e.Cover)).ToList();
+                    .Select((e, idx) => new Part(e.Bvid, e.Cid, $"{e.Title} · {e.LongTitle}", e.Cover,
+                        Owner: "", Pubdate: 0, EpisodeIndex: idx + 1, AlbumTitle: season.data?.Title ?? e.Title)).ToList();
                 if (episodes == null || episodes.Count == 0) { status.Text = "没有可选剧集。"; return; }
                 parts.ItemsSource = episodes;
                 parts.SelectedIndex = 0;
@@ -114,8 +183,20 @@ public sealed class DownloadsWindow : Window
             if (!alive || request != videoRequest) return;
             if (!r.ok || r.data is null) { status.Text = "读取视频失败，请检查 BV 号或稍后重试。"; return; }
             var detail = r.data;
-            var list = detail.Pages.Select(p => new Part(detail.Bvid,p.Cid,$"P{p.Page} · {detail.Title} · {p.Part}",detail.Pic)).ToList();
-            if (list.Count == 0) list.Add(new(detail.Bvid,detail.Cid,detail.Title,detail.Pic));
+            var list = detail.Pages.Select(p => new Part(
+                detail.Bvid,
+                p.Cid,
+                detail.Pages.Count > 1 && !string.IsNullOrWhiteSpace(p.Part)
+                    ? $"P{p.Page} · {detail.Title} · {p.Part}"
+                    : detail.Title,
+                detail.Pic,
+                Owner: detail.Owner,
+                Pubdate: detail.Pubdate,
+                EpisodeIndex: p.Page,
+                AlbumTitle: detail.Title)).ToList();
+            if (list.Count == 0)
+                list.Add(new(detail.Bvid, detail.Cid, detail.Title, detail.Pic,
+                    Owner: detail.Owner, Pubdate: detail.Pubdate, EpisodeIndex: 1, AlbumTitle: detail.Title));
             var collection = detail.Season;
             if (collection != null && collection.EpCount > collection.Episodes.Count)
             {
@@ -124,7 +205,9 @@ public sealed class DownloadsWindow : Window
             }
             if (collection != null)
                 list.AddRange(collection.Episodes.Where(e => e.Cid > 0 && e.Bvid.Length > 0)
-                    .Select(e => new Part(e.Bvid,e.Cid,e.Title,e.Cover)));
+                    .Select((e, idx) => new Part(e.Bvid, e.Cid, e.Title,
+                        string.IsNullOrWhiteSpace(e.Cover) ? detail.Pic : e.Cover,
+                        Owner: detail.Owner, Pubdate: 0, EpisodeIndex: idx + 1, AlbumTitle: collection.Title)));
             parts.ItemsSource = list.DistinctBy(x => (x.Bvid,x.Cid)).ToList();
             parts.SelectedIndex = 0;
         } catch (Exception ex) {
@@ -137,6 +220,11 @@ public sealed class DownloadsWindow : Window
     {
         ResetQualities();
         if (parts.SelectedItem is not Part page) return;
+        if (CurrentFormatCode() == "cover")
+        {
+            UpdateFormatModeUi();
+            return;
+        }
         long request = qualityRequest;
         status.Text = "正在读取当前分P可下载的画质…";
         try {
@@ -151,37 +239,93 @@ public sealed class DownloadsWindow : Window
                 var button = new RadioButton { Content = ApiClient.QnToLabel(group.Key), GroupName = "downloadQuality", MinWidth = 165 };
                 var codec = new ComboBox { ItemsSource = group.Select(v => v.Label).ToArray(), SelectedIndex = 0, MinWidth = 120 };
                 button.IsCheckedChanged += (_,_) => {
-                    if (button.IsChecked == true) { selectedQuality = group.Key; selectedCodec = codec; }
+                    if (button.IsChecked == true) { selectedQuality = group.Key; selectedCodec = codec; UpdateFormatModeUi(); }
                 };
                 codec.SelectionChanged += (_,_) => button.IsChecked = true;
                 row.Children.Add(button); row.Children.Add(codec); qualities.Children.Add(row);
                 if (group == initial) button.IsChecked = true;
             }
             audioIds = options.Audios.Select(a => a.Id).ToArray();
+            audioLabels = options.Audios.Select(a => a.Label).ToArray();
             string preview = options.IsPreview ? "（试看片段）" : "";
             audio.ItemsSource = audioIds.Length == 0 ? new[] { "随视频"+preview } : options.Audios.Select(a => a.Label+preview).ToArray();
             audio.SelectedIndex = 0;
-            download.IsEnabled = initial != null && !options.IsPreview;
-            status.Text = options.IsPreview ? "仅有试看片段，无法下载完整版。" : initial == null ? "没有可下载的画质。" :
-                $"已选 {parts.SelectedItems?.Count} 项 · 按首项显示档位，逐项校验，不自动降级。";
+            optionsLoaded = true;
+            optionsIsPreview = options.IsPreview;
+            hasVideoTracks = initial != null;
+            UpdateFormatModeUi();
         } catch (Exception ex) {
-            if (alive && request == qualityRequest) status.Text = ex is InvalidOperationException ? ex.Message : "读取画质失败，请重试。";
+            if (alive && request == qualityRequest)
+            {
+                UpdateFormatModeUi();
+                if (CurrentFormatCode() != "cover")
+                    status.Text = ex is InvalidOperationException ? ex.Message : "读取画质失败，请重试（或切换为「仅封面图片」）。";
+            }
+        }
+    }
+
+    private void PersistChoices(string fmt)
+    {
+        var s = SettingsStore.Instance;
+        bool saveDm = dm.IsChecked == true;
+        bool saveSubs = subs.IsChecked == true;
+        bool saveCov = cover.IsChecked == true;
+        if (s.DownloadSaveFormat != fmt || s.DownloadSaveDanmaku != saveDm ||
+            s.DownloadSaveSubtitles != saveSubs || s.DownloadSaveCover != saveCov)
+        {
+            s.DownloadSaveFormat = fmt;
+            s.DownloadSaveDanmaku = saveDm;
+            s.DownloadSaveSubtitles = saveSubs;
+            s.DownloadSaveCover = saveCov;
+            s.Save();
         }
     }
 
     private void Enqueue()
     {
-        if (selectedCodec?.SelectedItem is not string codec || parts.SelectedItems == null) return;
+        if (parts.SelectedItems == null || parts.SelectedItems.Count == 0) return;
+        string fmt = CurrentFormatCode();
+        bool isAudioOnly = fmt == "audio";
+        bool isCoverOnly = fmt == "cover";
+        string? codec = null;
+        if (!isAudioOnly && !isCoverOnly)
+        {
+            if (selectedCodec?.SelectedItem is not string c) return;
+            codec = c;
+        }
+        PersistChoices(fmt);
         int count = 0;
         try {
-            foreach (var page in parts.SelectedItems.OfType<Part>())
+            var targets = parts.SelectedItems.OfType<Part>().ToList();
+            if (isCoverOnly)
             {
-                manager.Add(page.Bvid,page.Cid,page.Name,selectedQuality,true,page.Cover,codec,
-                    audioIds.ElementAtOrDefault(audio.SelectedIndex),format.SelectedIndex == 1 ? "split" : "mp4",
-                    dm.IsChecked == true,subs.IsChecked == true,cover.IsChecked == true);
+                // 同一稿件(相同 BV 号)多选分 P 也只保存一张封面
+                targets = targets.DistinctBy(p => p.Bvid, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            int chosenAudioId = audioIds.ElementAtOrDefault(audio.SelectedIndex);
+            string? chosenAudioLabel = audioLabels.ElementAtOrDefault(audio.SelectedIndex);
+            foreach (var page in targets)
+            {
+                string itemTitle = isCoverOnly && !string.IsNullOrWhiteSpace(page.AlbumTitle) ? page.AlbumTitle : page.Name;
+                manager.Add(page.Bvid, page.Cid, itemTitle, isAudioOnly || isCoverOnly ? 0 : selectedQuality,
+                    exactQuality: !isAudioOnly && !isCoverOnly,
+                    coverUrl: page.Cover,
+                    codec: codec,
+                    audioId: chosenAudioId,
+                    format: fmt,
+                    saveDanmaku: dm.IsChecked == true,
+                    saveSubtitles: subs.IsChecked == true,
+                    saveCover: cover.IsChecked == true,
+                    ownerName: page.Owner,
+                    pubdate: page.Pubdate,
+                    episodeIndex: page.EpisodeIndex,
+                    albumTitle: page.AlbumTitle,
+                    audioLabel: chosenAudioLabel);
                 count++;
             }
-            status.Text = $"已加入 {count} 项下载";
+            status.Text = isCoverOnly ? $"已加入 {count} 张封面保存任务"
+                        : isAudioOnly ? $"已加入 {count} 项音频 (.m4a) 下载"
+                        : $"已加入 {count} 项下载";
         } catch (Exception ex) { status.Text = $"已加入 {count} 项：{ex.Message}"; }
     }
     private void Changed() => Dispatcher.UIThread.Post(() => { if (alive) Render(); });
@@ -193,15 +337,27 @@ public sealed class DownloadsWindow : Window
         rows.Children.Add(new TextBlock { Text = group.Key ? "已完成 · 离线缓存" : "未完成", FontSize = 18 });
         foreach (var item in group) {
             var body = new StackPanel { Spacing = 8 }; body.Children.Add(new TextBlock { Text = item.Title, FontSize = 15.5, FontWeight = Avalonia.Media.FontWeight.Medium, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
-            string count = item.Total > 0 ? $"{item.Received * 100 / item.Total}% · {item.Received / 1048576.0:0.0}/{item.Total / 1048576.0:0.0} MB" : $"{item.Received / 1048576.0:0.0} MB";
             int qn = item.ActualQuality > 0 ? item.ActualQuality : item.ExactQuality ? item.Quality : 0;
-            string quality = qn > 0 ? ApiClient.QnToLabel(qn) + " · " : "";
-            body.Children.Add(new TextBlock { Text = $"{quality}{item.State} · {count}", FontSize = 12.5 });
+            string badge = item.Format switch
+            {
+                "audio" => string.IsNullOrWhiteSpace(item.AudioLabel) ? "仅音频 (.m4a) · " : $"仅音频 {item.AudioLabel} (.m4a) · ",
+                "cover" => "仅封面图片 · ",
+                _ => qn > 0 ? ApiClient.QnToLabel(qn) + " · " : ""
+            };
+            string count = item.Total > 0
+                ? (item.Format == "cover" && item.Total < 1048576
+                    ? $"{item.Received * 100 / item.Total}% · {item.Total / 1024.0:0.0} KB"
+                    : $"{item.Received * 100 / item.Total}% · {item.Received / 1048576.0:0.0}/{item.Total / 1048576.0:0.0} MB")
+                : $"{item.Received / 1048576.0:0.0} MB";
+            body.Children.Add(new TextBlock { Text = $"{badge}{item.State} · {count}", FontSize = 12.5 });
             if (!string.IsNullOrWhiteSpace(item.Error)) body.Children.Add(new TextBlock { Text = item.Error, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
             bool isRunning = manager.IsRunning(item.Id);
             if (item.State.StartsWith("下载") || item.State == "合流导出") body.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = item.Total > 0 ? item.Received * 100.0 / item.Total : 0, IsIndeterminate = item.Total == 0 || item.State == "合流导出", Height = 5 });
             var actions = new WrapPanel(); if (item.State == "已完成") {
-                actions.Children.Add(Action("内置播放",() => Play(item)));
+                if (item.Format != "cover")
+                    actions.Children.Add(Action(item.Format == "audio" ? "内置收听" : "内置播放", () => Play(item)));
+                else if (!string.IsNullOrWhiteSpace(item.ExportPath) && File.Exists(item.ExportPath))
+                    actions.Children.Add(Action("打开封面", () => { Reveal(item.ExportPath); return Task.CompletedTask; }));
                 if (!string.IsNullOrWhiteSpace(item.ExportPath) && File.Exists(item.ExportPath))
                     actions.Children.Add(Action("定位导出文件",() => { Process.Start(new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false, ArgumentList = { "-R", item.ExportPath } })?.Dispose(); return Task.CompletedTask; }));
             }

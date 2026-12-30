@@ -3,9 +3,9 @@
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 > 每三天对齐一次上游仓库，同时修复一些我自己测试出来的bug和优化体验
 
-**v1.2.7 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.2.8 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.7-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.8-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -16,6 +16,27 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.2.8 更新内容
+
+同步上游 `ABING1111/BiliDesk`（至 `34dfc4d6`）全部适用 macOS 的核心能力与优化，并经两轮 Codex 深度代码审查与回归加固：
+
+- **仅音频（`.m4a`）与仅封面下载（#202）**：
+  - 下载管理与设置页新增「仅音频 (.m4a)」与「仅封面图片」格式，以及「保存封面」独立开关；多选同一稿件分 P 导出封面时自动按 `Bvid` 去重。
+  - 纯 C# 封装 `moov/udta/meta/ilst` iTunes 音频标签（标题、UP 主、专辑、年份、原视频链接、分 P 序号与经 macOS `sips` 转码的 600px JPEG 封面），支持 4 GiB+ `co64` 偏移并在播放器中直接「内置收听」。
+- **CDN 边缘优先排序与下载流选优**：
+  - `CdnService` 与播放/下载流候选排序按「标准 CDN > 托管 PCDN 边缘节点 > `mcdn.`/`pcdn.` 对等节点」分级，自动测速模式同步优先非对等节点，减少直连对等节点导致的永久缓冲。
+- **直播默认原画与缓冲看门狗**：
+  - 直播默认请求 `10000` 原画画质；原生 Swift 播放器启用 5 秒前向缓冲（同主机重连 ≥ 2 次提升至 6 秒），卡顿 1.2 秒显示缓冲提示、10 秒自动轮换备用线路或刷新直播流。
+- **网络并发单飞与起播提速**：
+  - WBI 密钥刷新与 `GetVideoAsync`（15 秒短缓存、按登录态 `Mid` 隔离并深拷贝返回）改为严格并发单飞；`-412` 限流改为短抖动快速退避；已知 `cid` 时并发预取播放地址。
+- **收藏 / 历史 / 稍后再看 / 我的页无感返回刷新**：
+  - 切回个人列表页即时恢复快照与滚动位置，后台静默拉取最新数据对比更新；直播历史采用显式游标分页，避免静默刷新污染翻页进度；批量删除锁定目标页与登录态，收藏夹合并为单次批量接口。
+- **HSV 可视化调色盘 & 首次引导重做**：
+  - 设置页「主题强调色」新增交互式 HSV 色彩面板与色相条（同步预设、真实 macOS 系统强调色与自定义 HEX）。
+  - 首次引导升级为 8 步分段进度条，新增 SponsorBlock 广告跳过选择页与居中纯文本收尾页。
+- **播放器交互与布局细节**：
+  - 小窗/迷你窗（`< 320pt`）字幕自动切换紧凑字号与 14pt 底部留白；进度条 30fps 丝滑刷新；宽屏/全屏 Web 风格底栏限制最大居中宽度 `1180pt`。
 
 ## v1.2.7 更新内容
 

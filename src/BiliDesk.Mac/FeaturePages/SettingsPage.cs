@@ -191,8 +191,8 @@ public sealed class SettingsView : Grid
         playerThemeCombo.AttachedToVisualTree += (_, _) => s.PlayerChromeChanged += OnPlayerChromeChanged;
         playerThemeCombo.DetachedFromVisualTree += (_, _) => s.PlayerChromeChanged -= OnPlayerChromeChanged;
 
-        // Accent presets + system follow + custom HEX
-        var accentRow = new StackPanel { Spacing = 8 };
+        // Accent presets + system follow + HSV visual color palette + custom HEX
+        var accentRow = new StackPanel { Spacing = 10 };
         var swatchWrap = new WrapPanel { Orientation = Orientation.Horizontal, ItemSpacing = 8, LineSpacing = 8 };
         var hexBox = new TextBox { Text = s.AccentColor, Watermark = "#FB7299 或 system", Width = 170 };
         var previewDot = new Border
@@ -204,13 +204,48 @@ public sealed class SettingsView : Grid
         previewDot[!Border.BackgroundProperty] = new DynamicResourceExtension("AccentBrush");
         previewDot[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
 
-        void ApplyAccent(string val)
+        Action<Color>? syncHsvFromColor = null;
+        bool updatingFromHsv = false;
+
+        static string ResolveSystemAccentHex()
+        {
+            try
+            {
+                var c = Application.Current?.PlatformSettings?.GetColorValues().AccentColor1;
+                if (c is { A: > 0 } accent)
+                    return $"#{accent.R:X2}{accent.G:X2}{accent.B:X2}";
+            }
+            catch { }
+            return "#007AFF";
+        }
+
+        string ResolveDisplayAccentHex(string val) =>
+            string.IsNullOrWhiteSpace(val) ? "#FB7299"
+            : val.Equals("system", StringComparison.OrdinalIgnoreCase) ? ResolveSystemAccentHex()
+            : val;
+
+        void ApplyAccent(string val, bool debouncedSave = false)
         {
             s.AccentColor = val;
             hexBox.Text = val;
-            s.Save();
+            if (debouncedSave) s.SaveDebounced();
+            else s.Save();
             MacTheme.UpdatePalette();
+            if (!updatingFromHsv && syncHsvFromColor is not null)
+            {
+                if (Color.TryParse(ResolveDisplayAccentHex(val), out var parsed)) syncHsvFromColor(parsed);
+            }
         }
+
+        var hsvPalette = BuildHsvPaletteControl(
+            initialHex: ResolveDisplayAccentHex(s.AccentColor),
+            onColorPicked: (hex, finalCommit) =>
+            {
+                updatingFromHsv = true;
+                try { ApplyAccent(hex, debouncedSave: !finalCommit); }
+                finally { updatingFromHsv = false; }
+            },
+            registerSync: fn => syncHsvFromColor = fn);
 
         var presets = new (string Name, string Val, string Preview)[]
         {
@@ -250,6 +285,7 @@ public sealed class SettingsView : Grid
         hexRow.Children.Add(hexBox);
         hexRow.Children.Add(applyHex);
         accentRow.Children.Add(swatchWrap);
+        accentRow.Children.Add(hsvPalette);
         accentRow.Children.Add(hexRow);
 
         // UI scale
@@ -793,14 +829,29 @@ public sealed class SettingsView : Grid
         var dirBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
         dirBtns.Children.Add(pickDir); dirBtns.Children.Add(resetDir); dirBtns.Children.Add(openDir);
 
+        var formatCodes = new[] { "mp4", "split", "audio", "cover" };
+        int initFmtIdx = Array.IndexOf(formatCodes, s.DownloadSaveFormat);
         var saveDm = new CheckBox { Content = "默认保存弹幕", IsChecked = s.DownloadSaveDanmaku };
         var saveSubs = new CheckBox { Content = "默认保存字幕", IsChecked = s.DownloadSaveSubtitles };
-        var saveFormat = new ComboBox { ItemsSource = new[] { "合并 MP4", "音视频分轨" }, SelectedIndex = s.DownloadSaveFormat == "split" ? 1 : 0 };
+        var saveCover = new CheckBox { Content = "默认保存封面图片（仅下载音频时封面始终自动内嵌进 .m4a 标签）", IsChecked = s.DownloadSaveCover };
+        var saveFormat = new ComboBox
+        {
+            ItemsSource = new[] { "合并 MP4", "音视频分轨", "仅音频 (.m4a)", "仅封面图片" },
+            SelectedIndex = initFmtIdx >= 0 ? initFmtIdx : 0,
+            MinWidth = 170
+        };
         saveDm.IsCheckedChanged += (_,_) => { s.DownloadSaveDanmaku = saveDm.IsChecked == true; s.Save(); };
         saveSubs.IsCheckedChanged += (_,_) => { s.DownloadSaveSubtitles = saveSubs.IsChecked == true; s.Save(); };
-        saveFormat.SelectionChanged += (_,_) => { s.DownloadSaveFormat = saveFormat.SelectedIndex == 1 ? "split" : "mp4"; s.Save(); };
+        saveCover.IsCheckedChanged += (_,_) => { s.DownloadSaveCover = saveCover.IsChecked == true; s.Save(); };
+        saveFormat.SelectionChanged += (_,_) =>
+        {
+            int idx = saveFormat.SelectedIndex;
+            s.DownloadSaveFormat = idx >= 0 && idx < formatCodes.Length ? formatCodes[idx] : "mp4";
+            s.Save();
+        };
         root.Children.Add(SectionCard("下载目录与默认保存格式",
-            saveFormat, saveDm, saveSubs,
+            SettingRow("下载保存格式", "合并 MP4 可直接播放；音视频分轨保留原始轨道；也可只下载音频 (.m4a) 或只存封面图", saveFormat),
+            saveDm, saveSubs, saveCover,
             pathBox,
             dirBtns));
 
@@ -982,6 +1033,271 @@ public sealed class SettingsView : Grid
         w.Content = MacTheme.WrapDialog(w, layout, "实时诊断日志");
         if (OwnerWindow is not null) w.Show(OwnerWindow);
         else w.Show();
+    }
+
+    private static Control BuildHsvPaletteControl(
+        string initialHex,
+        Action<string, bool> onColorPicked,
+        Action<Action<Color>> registerSync)
+    {
+        const double svW = 224, svH = 124;
+        const double hueHostW = 36, hueBarW = 26, hueH = 124;
+
+        double h = 343, sat = 0.54, val = 0.98;
+        if (Color.TryParse(initialHex, out var initColor))
+            (h, sat, val) = RgbToHsv(initColor, h);
+
+        var hueBaseBrush = new SolidColorBrush(HsvToRgb(h, 1, 1));
+        var pickedFillBrush = new SolidColorBrush(HsvToRgb(h, sat, val));
+
+        var svLayers = new Grid();
+        svLayers.Children.Add(new Border { Background = hueBaseBrush });
+        svLayers.Children.Add(new Border
+        {
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0, 0.5, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(1, 0.5, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Colors.White, 0),
+                    new GradientStop(Color.FromArgb(0, 255, 255, 255), 1)
+                }
+            }
+        });
+        svLayers.Children.Add(new Border
+        {
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0.5, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(0.5, 1, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Color.FromArgb(0, 0, 0, 0), 0),
+                    new GradientStop(Colors.Black, 1)
+                }
+            }
+        });
+
+        var svSurface = new Border
+        {
+            Width = svW,
+            Height = svH,
+            CornerRadius = new CornerRadius(12),
+            ClipToBounds = true,
+            BorderThickness = new Thickness(1),
+            Child = svLayers
+        };
+        svSurface[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+
+        var svThumb = new Border
+        {
+            Width = 16,
+            Height = 16,
+            CornerRadius = new CornerRadius(8),
+            Background = pickedFillBrush,
+            BorderBrush = Brushes.White,
+            BorderThickness = new Thickness(2.5),
+            IsHitTestVisible = false,
+            BoxShadow = new BoxShadows(new BoxShadow { Blur = 5, OffsetY = 1, Color = Color.Parse("#88000000") })
+        };
+
+        var svHost = new Canvas
+        {
+            Width = svW,
+            Height = svH,
+            ClipToBounds = false,
+            Background = Brushes.Transparent,
+            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Cross)
+        };
+        svHost.Children.Add(svSurface);
+        svHost.Children.Add(svThumb);
+
+        var hueSurface = new Border
+        {
+            Width = hueBarW,
+            Height = hueH,
+            CornerRadius = new CornerRadius(13),
+            ClipToBounds = true,
+            BorderThickness = new Thickness(1),
+            Background = new LinearGradientBrush
+            {
+                StartPoint = new RelativePoint(0.5, 0, RelativeUnit.Relative),
+                EndPoint = new RelativePoint(0.5, 1, RelativeUnit.Relative),
+                GradientStops =
+                {
+                    new GradientStop(Color.Parse("#FF0000"), 0.0),
+                    new GradientStop(Color.Parse("#FFFF00"), 1.0 / 6.0),
+                    new GradientStop(Color.Parse("#00FF00"), 2.0 / 6.0),
+                    new GradientStop(Color.Parse("#00FFFF"), 3.0 / 6.0),
+                    new GradientStop(Color.Parse("#0000FF"), 4.0 / 6.0),
+                    new GradientStop(Color.Parse("#FF00FF"), 5.0 / 6.0),
+                    new GradientStop(Color.Parse("#FF0000"), 1.0),
+                }
+            }
+        };
+        hueSurface[!Border.BorderBrushProperty] = new DynamicResourceExtension("BorderBrush");
+        Canvas.SetLeft(hueSurface, (hueHostW - hueBarW) / 2.0);
+
+        var hueThumb = new Border
+        {
+            Width = hueHostW - 2,
+            Height = 10,
+            CornerRadius = new CornerRadius(5),
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.White,
+            BorderThickness = new Thickness(2.5),
+            IsHitTestVisible = false,
+            BoxShadow = new BoxShadows(new BoxShadow { Blur = 5, OffsetY = 1, Color = Color.Parse("#88000000") })
+        };
+        Canvas.SetLeft(hueThumb, 1);
+
+        var hueHost = new Canvas
+        {
+            Width = hueHostW,
+            Height = hueH,
+            ClipToBounds = false,
+            Background = Brushes.Transparent,
+            Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
+        };
+        hueHost.Children.Add(hueSurface);
+        hueHost.Children.Add(hueThumb);
+
+        void SyncVisuals()
+        {
+            hueBaseBrush.Color = HsvToRgb(h, 1, 1);
+            pickedFillBrush.Color = HsvToRgb(h, sat, val);
+            Canvas.SetLeft(svThumb, sat * svW - 8);
+            Canvas.SetTop(svThumb, (1.0 - val) * svH - 8);
+            Canvas.SetTop(hueThumb, (h / 360.0) * hueH - 5);
+        }
+
+        void Emit(bool finalCommit)
+        {
+            var c = HsvToRgb(h, sat, val);
+            SyncVisuals();
+            onColorPicked($"#{c.R:X2}{c.G:X2}{c.B:X2}", finalCommit);
+        }
+
+        Avalonia.Input.IPointer? svPointer = null, huePointer = null;
+        void ApplySvPoint(Point pt, bool finalCommit)
+        {
+            sat = Math.Clamp(pt.X / svW, 0, 1);
+            val = 1.0 - Math.Clamp(pt.Y / svH, 0, 1);
+            Emit(finalCommit);
+        }
+        void ApplyHuePoint(Point pt, bool finalCommit)
+        {
+            h = Math.Clamp(pt.Y / hueH, 0, 1) * 359.9;
+            Emit(finalCommit);
+        }
+
+        svHost.PointerPressed += (_, e) =>
+        {
+            if (!e.GetCurrentPoint(svHost).Properties.IsLeftButtonPressed) return;
+            svPointer = e.Pointer;
+            e.Pointer.Capture(svHost);
+            ApplySvPoint(e.GetPosition(svHost), finalCommit: false);
+            e.Handled = true;
+        };
+        svHost.PointerMoved += (_, e) =>
+        {
+            if (!ReferenceEquals(e.Pointer, svPointer)) return;
+            ApplySvPoint(e.GetPosition(svHost), finalCommit: false);
+            e.Handled = true;
+        };
+        svHost.PointerReleased += (_, e) =>
+        {
+            if (!ReferenceEquals(e.Pointer, svPointer)) return;
+            svPointer = null;
+            ApplySvPoint(e.GetPosition(svHost), finalCommit: true);
+            e.Pointer.Capture(null);
+            e.Handled = true;
+        };
+        svHost.PointerCaptureLost += (_, e) =>
+        {
+            if (ReferenceEquals(e.Pointer, svPointer)) svPointer = null;
+        };
+
+        hueHost.PointerPressed += (_, e) =>
+        {
+            if (!e.GetCurrentPoint(hueHost).Properties.IsLeftButtonPressed) return;
+            huePointer = e.Pointer;
+            e.Pointer.Capture(hueHost);
+            ApplyHuePoint(e.GetPosition(hueHost), finalCommit: false);
+            e.Handled = true;
+        };
+        hueHost.PointerMoved += (_, e) =>
+        {
+            if (!ReferenceEquals(e.Pointer, huePointer)) return;
+            ApplyHuePoint(e.GetPosition(hueHost), finalCommit: false);
+            e.Handled = true;
+        };
+        hueHost.PointerReleased += (_, e) =>
+        {
+            if (!ReferenceEquals(e.Pointer, huePointer)) return;
+            huePointer = null;
+            ApplyHuePoint(e.GetPosition(hueHost), finalCommit: true);
+            e.Pointer.Capture(null);
+            e.Handled = true;
+        };
+        hueHost.PointerCaptureLost += (_, e) =>
+        {
+            if (ReferenceEquals(e.Pointer, huePointer)) huePointer = null;
+        };
+
+        registerSync(c =>
+        {
+            (h, sat, val) = RgbToHsv(c, h);
+            SyncVisuals();
+        });
+
+        SyncVisuals();
+
+        var panel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 12,
+            Margin = new Thickness(4, 6, 4, 6)
+        };
+        panel.Children.Add(svHost);
+        panel.Children.Add(hueHost);
+        return panel;
+    }
+
+    private static (double H, double S, double V) RgbToHsv(Color c, double fallbackHue)
+    {
+        double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+        double max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));
+        double d = max - min;
+        double s = max <= 0 ? 0 : d / max;
+        double v = max;
+        if (d <= 1e-6) return (fallbackHue, s, v);
+        double h = max == r ? ((g - b) / d + (g < b ? 6 : 0))
+                 : max == g ? ((b - r) / d + 2)
+                 : ((r - g) / d + 4);
+        return (Math.Clamp(h * 60.0, 0, 359.9), s, v);
+    }
+
+    private static Color HsvToRgb(double h, double s, double v)
+    {
+        h = ((h % 360.0) + 360.0) % 360.0;
+        double c = v * s;
+        double x = c * (1.0 - Math.Abs((h / 60.0) % 2.0 - 1.0));
+        double m = v - c;
+        (double r1, double g1, double b1) = (int)(h / 60.0) switch
+        {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x)
+        };
+        return Color.FromRgb(
+            (byte)Math.Clamp(Math.Round((r1 + m) * 255.0), 0, 255),
+            (byte)Math.Clamp(Math.Round((g1 + m) * 255.0), 0, 255),
+            (byte)Math.Clamp(Math.Round((b1 + m) * 255.0), 0, 255));
     }
 
     private static readonly EnumerationOptions EnumOpts = new() { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };

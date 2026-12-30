@@ -30,11 +30,32 @@ struct SubtitleCuePayload: Decodable {
 /// Works across HLS, preloaded DASH, single-stream MP4, and cached/offline playback.
 @MainActor
 final class SubtitleOverlay: NSView {
+    static let compactHeightThreshold: CGFloat = 320
+    static let normalMinBasePx: CGFloat = 16
+    static let compactMinBasePx: CGFloat = 11
+    static let maxBasePx: CGFloat = 40
+
+    static func isCompact(videoHeight: CGFloat) -> Bool {
+        videoHeight > 0 && videoHeight < compactHeightThreshold
+    }
+
+    static func computeBasePrimaryPx(videoHeight: CGFloat) -> CGFloat {
+        guard videoHeight.isFinite, videoHeight > 0 else { return 21 }
+        let minPx = isCompact(videoHeight: videoHeight) ? compactMinBasePx : normalMinBasePx
+        return min(maxBasePx, max(minPx, round(videoHeight * 0.032)))
+    }
+
     private let pill = NSView()
     private let stack = NSStackView()
     private let primaryLabel = NSTextField(wrappingLabelWithString: "")
     private let secondaryLabel = NSTextField(wrappingLabelWithString: "")
     private var bottomConstraint: NSLayoutConstraint!
+    private var stackLeadingConstraint: NSLayoutConstraint!
+    private var stackTrailingConstraint: NSLayoutConstraint!
+    private var stackTopConstraint: NSLayoutConstraint!
+    private var stackBottomConstraint: NSLayoutConstraint!
+    private var lastAppliedHeight: CGFloat = -1
+    var currentPrimaryFontSize: CGFloat { primaryLabel.font?.pointSize ?? 0 }
 
     // A prefix maximum lets the backward scan stop only when all earlier cues have ended.
     private struct Timeline {
@@ -130,14 +151,18 @@ final class SubtitleOverlay: NSView {
         addSubview(pill)
 
         bottomConstraint = pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomInset)
+        stackLeadingConstraint = stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 16)
+        stackTrailingConstraint = stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -16)
+        stackTopConstraint = stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 8)
+        stackBottomConstraint = stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -8)
         NSLayoutConstraint.activate([
             pill.centerXAnchor.constraint(equalTo: centerXAnchor),
             bottomConstraint,
             pill.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.84),
-            stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -8)
+            stackLeadingConstraint,
+            stackTrailingConstraint,
+            stackTopConstraint,
+            stackBottomConstraint
         ])
 
         applyTypography()
@@ -146,8 +171,30 @@ final class SubtitleOverlay: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    func syncViewportHeight(_ height: CGFloat) {
+        guard height.isFinite, height > 0, abs(height - lastAppliedHeight) > 0.5 else { return }
+        lastAppliedHeight = height
+        let compact = Self.isCompact(videoHeight: height)
+        let hPad: CGFloat = compact ? 10 : 16
+        let vPad: CGFloat = compact ? 4 : 8
+        stackLeadingConstraint.constant = hPad
+        stackTrailingConstraint.constant = -hPad
+        stackTopConstraint.constant = vPad
+        stackBottomConstraint.constant = -vPad
+        stack.spacing = compact ? 2 : 4
+        pill.layer?.cornerRadius = compact ? 8 : 10
+        applyTypography(forHeight: height)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncViewportHeight(newSize.height)
+    }
+
     override func layout() {
-        let width = max(120, bounds.width * 0.84 - 32)
+        syncViewportHeight(bounds.height)
+        let hPadTotal: CGFloat = Self.isCompact(videoHeight: bounds.height) ? 20 : 32
+        let width = max(100, bounds.width * 0.84 - hPadTotal)
         for label in [primaryLabel, secondaryLabel] where label.preferredMaxLayoutWidth != width {
             label.preferredMaxLayoutWidth = width
             label.invalidateIntrinsicContentSize()
@@ -155,9 +202,14 @@ final class SubtitleOverlay: NSView {
         super.layout()
     }
 
-    private func applyTypography() {
-        let basePrimary = max(14, round(21 * fontScale))
-        let baseSecondary = max(12, round(16.5 * fontScale))
+    private func applyTypography(forHeight explicitHeight: CGFloat? = nil) {
+        let h = explicitHeight ?? (lastAppliedHeight > 0 ? lastAppliedHeight : bounds.height)
+        let compact = Self.isCompact(videoHeight: h)
+        let baseUnscaled = Self.computeBasePrimaryPx(videoHeight: h)
+        let minPrimary: CGFloat = compact ? 10 : 14
+        let minSecondary: CGFloat = compact ? 9 : 12
+        let basePrimary = max(minPrimary, round(baseUnscaled * fontScale))
+        let baseSecondary = max(minSecondary, round(basePrimary * 0.785))
         let primaryFont = NSFont(name: "PingFangSC-Medium", size: basePrimary)
             ?? NSFont.systemFont(ofSize: basePrimary, weight: .medium)
         let secondaryFont = NSFont(name: "PingFangSC-Regular", size: baseSecondary)

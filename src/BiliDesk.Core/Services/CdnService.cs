@@ -59,10 +59,12 @@ public sealed class CdnService
     private readonly HttpClient _http;
     private readonly object _gate = new();
 
-    // 缓存: 上一次测速的赢家 + 当时的候选池指纹
+    // 缓存: 上一次测速的赢家 + 对应最佳 host + 缓存代次(防止失效前的在途测速回写旧结果)
     private string? _cachedBestUrl;
+    private string? _cachedBestHost;
     private string? _cachedPoolKey;
     private DateTime _cachedAt = DateTime.MinValue;
+    private long _cacheEpoch;
     private string? _lastReport;
 
     private CdnService()
@@ -92,9 +94,9 @@ public sealed class CdnService
         {
             lock (_gate)
             {
-                if (_cachedBestUrl == null) return null;
+                if (_cachedBestHost == null && _cachedBestUrl == null) return null;
                 if (DateTime.UtcNow - _cachedAt > CacheTtl) return null;
-                var host = SafeHost(_cachedBestUrl);
+                var host = _cachedBestHost ?? SafeHost(_cachedBestUrl!);
                 return CdnOption.All.FirstOrDefault(o =>
                     string.Equals(o.Host, host, StringComparison.OrdinalIgnoreCase));
             }
@@ -106,7 +108,9 @@ public sealed class CdnService
     {
         lock (_gate)
         {
+            _cacheEpoch++;
             _cachedBestUrl = null;
+            _cachedBestHost = null;
             _cachedPoolKey = null;
             _cachedAt = DateTime.MinValue;
         }
@@ -122,14 +126,8 @@ public sealed class CdnService
     public async Task<string> SelectUrlAsync(string url, IReadOnlyList<string> allCandidates)
     {
         var settings = SettingsStore.Instance;
-
-        // 屏蔽 PCDN: 对三种模式都生效("用哪家 CDN"和"要不要 PCDN"是两件独立的事)
-        var pool = settings.BlockPcdn
-            ? allCandidates.Where(u => !IsPcdn(u)).ToList()
-            : new List<string>(allCandidates);
-        // 过滤后一条不剩: 宁可不过滤, 也不能让视频播不了
-        if (pool.Count == 0) pool = new List<string>(allCandidates);
-        if (pool.Count == 0) pool = new List<string> { url };
+        var pool = BuildPool(url, allCandidates);
+        if (pool.Count == 0) return url;
 
         if (settings.CdnMode == CdnSelectMode.ServerDefault)
             return pool[0];
@@ -164,11 +162,7 @@ public sealed class CdnService
     public string SelectSecondaryUrl(string url, IReadOnlyList<string> allCandidates)
     {
         var settings = SettingsStore.Instance;
-
-        var pool = settings.BlockPcdn
-            ? allCandidates.Where(u => !IsPcdn(u)).ToList()
-            : new List<string>(allCandidates);
-        if (pool.Count == 0) pool = new List<string>(allCandidates);
+        var pool = BuildPool(url, allCandidates);
         if (pool.Count == 0) return url;
 
         if (settings.CdnMode == CdnSelectMode.ServerDefault) return pool[0];
@@ -191,17 +185,62 @@ public sealed class CdnService
     }
 
     /// <summary>
-    /// 自动: 有缓存且候选池没变就直接用, 否则真测一轮。
+    /// 构建按优先级稳定排序的候选线路池：
+    /// 普通 CDN (0) &gt; PCDN 托管边缘节点 (1, 如 *.edge.mountaintoys.cn) &gt; mcdn./pcdn. 对等节点 (2)。
+    /// 全为 PCDN 候选时避免直接落到直连易超时的对等节点导致永久缓冲。
+    /// </summary>
+    private static List<string> BuildPool(string url, IReadOnlyList<string> allCandidates)
+    {
+        var all = new List<string>(allCandidates);
+        if (all.Count == 0 && !string.IsNullOrEmpty(url)) all.Add(url);
+
+        var pool = SettingsStore.Instance.BlockPcdn
+            ? all.Where(u => !IsPcdn(u)).ToList()
+            : new List<string>(all);
+        if (pool.Count == 0) pool = new List<string>(all);
+        if (pool.Count == 0 && !string.IsNullOrEmpty(url)) pool.Add(url);
+
+        return pool.OrderBy(CandidateRank).ToList();
+    }
+
+    public static int CandidateRank(string url)
+    {
+        if (!IsPcdn(url)) return 0;
+        return IsPeerPcdnHost(url) ? 2 : 1;
+    }
+
+    public static bool IsPeerPcdnHost(string url)
+    {
+        var host = SafeHost(url);
+        return host.Contains("mcdn.", StringComparison.OrdinalIgnoreCase) ||
+               host.Contains("pcdn.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 自动: 有缓存且候选池没变就直接用；若是不同视频但已有有效最佳 CDN host，直接换 host 复用（避免每个视频都重复测速），否则真测一轮。
     /// </summary>
     private async Task<string> AutoPickAsync(List<string> pool)
     {
         var key = PoolKey(pool);
+        string? cachedHost = null;
         lock (_gate)
         {
-            if (_cachedBestUrl != null &&
-                _cachedPoolKey == key &&
-                DateTime.UtcNow - _cachedAt <= CacheTtl)
-                return _cachedBestUrl;
+            if (DateTime.UtcNow - _cachedAt <= CacheTtl)
+            {
+                if (_cachedBestUrl != null && _cachedPoolKey == key)
+                    return _cachedBestUrl;
+                cachedHost = _cachedBestHost;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(cachedHost))
+        {
+            var swapped = TryBuildSwapped(pool, cachedHost);
+            if (swapped != null)
+            {
+                var (ok, _, _) = await ProbeAsync(swapped).ConfigureAwait(false);
+                if (ok) return swapped;
+            }
         }
 
         // RankAsync 会顺带写好测速报告与缓存(见其说明)
@@ -212,7 +251,7 @@ public sealed class CdnService
     }
 
     /// <summary>
-    /// 对候选池做限时测速, 返回按吞吐从高到低排序且**已验证可用**的线路。
+    /// 对候选池做限时测速, 返回按线路优先级（普通 CDN &gt; 托管边缘 &gt; peer PCDN）与吞吐从高到低排序且**已验证可用**的线路。
     ///
     /// ★ 它同时负责更新测速报告与缓存 —— 因为设置页的「开始测速」按钮直接调这个方法,
     ///   如果报告只在 AutoPickAsync 里写, 用户点按钮后看到的会是**上一次的旧结果**
@@ -222,6 +261,9 @@ public sealed class CdnService
     /// </summary>
     public async Task<List<(string Url, long BytesPerSecond, long ElapsedMs)>> RankAsync(List<string> pool)
     {
+        long epoch;
+        lock (_gate) epoch = _cacheEpoch;
+
         var candidates = BuildCandidateSet(pool);
 
         var tasks = candidates.Select(async u =>
@@ -237,28 +279,43 @@ public sealed class CdnService
             if (ok && bytes > 0)
                 ranked.Add((u, bytes * 1000 / Math.Max(1, ms), ms));
 
-        // 同速时**优先服务端原样线路**(它没有换 host 的 403 风险)
+        SortRankedCandidates(ranked, pool);
+
+        // 写报告 + 缓存(与 AutoPickAsync 共用同一份写入逻辑, 免得两处写法漂移)
+        Publish(ranked, PoolKey(pool), epoch);
+        return ranked;
+    }
+
+    /// <summary>
+    /// 排序规则：优先非 peer PCDN（CandidateRank 升序），同级别按实测吞吐降序，同速优先服务端原样线路。
+    /// </summary>
+    public static void SortRankedCandidates(List<(string Url, long BytesPerSecond, long ElapsedMs)> ranked, IReadOnlyList<string> pool)
+    {
         var poolSet = new HashSet<string>(pool, StringComparer.Ordinal);
         ranked.Sort((a, b) =>
         {
+            var byRank = CandidateRank(a.Url).CompareTo(CandidateRank(b.Url));
+            if (byRank != 0) return byRank;
             var bySpeed = b.BytesPerSecond.CompareTo(a.BytesPerSecond);
             if (bySpeed != 0) return bySpeed;
             return (poolSet.Contains(b.Url) ? 1 : 0) - (poolSet.Contains(a.Url) ? 1 : 0);
         });
-
-        // 写报告 + 缓存(与 AutoPickAsync 共用同一份写入逻辑, 免得两处写法漂移)
-        Publish(ranked, PoolKey(pool));
-        return ranked;
     }
 
     /// <summary>把一轮测速的结果写成报告与缓存。ranked 为空表示全部不可达。</summary>
-    private void Publish(List<(string Url, long BytesPerSecond, long ElapsedMs)> ranked, string poolKey)
+    private void Publish(List<(string Url, long BytesPerSecond, long ElapsedMs)> ranked, string poolKey, long epoch)
     {
         lock (_gate)
         {
+            if (epoch != _cacheEpoch) return;
+
             if (ranked.Count > 0)
             {
                 _cachedBestUrl = ranked[0].Url;
+                var bestHost = SafeHost(ranked[0].Url);
+                _cachedBestHost = CdnOption.All.Any(o => string.Equals(o.Host, bestHost, StringComparison.OrdinalIgnoreCase))
+                    ? bestHost
+                    : null;
                 _cachedPoolKey = poolKey;
                 _cachedAt = DateTime.UtcNow;
 
@@ -273,6 +330,7 @@ public sealed class CdnService
             else
             {
                 _cachedBestUrl = null;
+                _cachedBestHost = null;
                 _cachedPoolKey = null;
                 _lastReport = $"{DateTime.Now:HH:mm:ss} 测速失败: 候选线路都不可达, 已回退服务端线路";
             }
@@ -334,8 +392,7 @@ public sealed class CdnService
     private static bool IsSwappableTemplate(string url)
     {
         var host = SafeHost(url);
-        return host.Length > 0 &&
-               !host.Contains("mcdn.", StringComparison.OrdinalIgnoreCase);
+        return host.Length > 0 && !IsPeerPcdnHost(url);
     }
 
     private static string PoolKey(List<string> pool) => string.Join("|", pool);

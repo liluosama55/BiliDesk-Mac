@@ -62,7 +62,7 @@ public sealed class SettingsStore : AppSettings
     public void Sanitize()
     {
         if (!Enum.IsDefined(ImageViewerTheme)) ImageViewerTheme = ImageViewerThemeMode.FollowTheme;
-        if (DownloadSaveFormat != "split") DownloadSaveFormat = "mp4";
+        if (DownloadSaveFormat is not ("split" or "audio" or "cover")) DownloadSaveFormat = "mp4";
         if (SkeletonAnimationMode is not ("always" or "never")) SkeletonAnimationMode = "follow";
         ImagePreviewWidth = Math.Clamp(ImagePreviewWidth, 480, 16384);
         ImagePreviewHeight = Math.Clamp(ImagePreviewHeight, 360, 16384);

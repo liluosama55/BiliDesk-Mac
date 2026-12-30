@@ -43,7 +43,8 @@ public class ApiClient : IDisposable
     private readonly HttpClient _http;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(long oid, int type, int mode, int page), string> _commentOffsets = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(long aid, long cid), VideoShotInfo> _videoShotCache = new();
-    private (string img, string sub)? _wbiKeys;
+    private sealed record WbiKeyPair(string Img, string Sub);
+    private volatile WbiKeyPair? _wbiKeys;
     private string? _buvid3;
     private string? _buvid4;
     private string? _lastNonJsonBody;
@@ -86,9 +87,18 @@ public class ApiClient : IDisposable
         int riskRetries = RiskRetryMax, CancellationToken ct = default)
     {
         ps ??= new Dictionary<string, string>();
+        WbiKeyPair? usedWbiKeys = null;
         if (sign)
         {
-            var mixin = await GetMixinKeyAsync();
+            string? mixin;
+            try
+            {
+                (usedWbiKeys, mixin) = await GetMixinKeyAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return (-3, "请求已取消", null);
+            }
             if (mixin == null) return (-400, "WBI 密钥获取失败", null);
             SignParams(ps, mixin);
         }
@@ -138,38 +148,28 @@ public class ApiClient : IDisposable
             // WBI 签名过期(-403)时刷新密钥重试一次
             if (sign && allowRetry && code == -403)
             {
-                _wbiKeys = null;
+                InvalidateWbiKeys(usedWbiKeys);
                 // ★ fingerprint 必须原样透传(以前漏了, 会退回默认 true):
                 //   故意不带指纹的调用方只有一个 —— 未登录评论(GetCommentsAsync, 匿名读评论
                 //   不该留下设备痕迹)。它一旦撞上 -403, 重试就会突然**带上**指纹, 把"匿名访问"
                 //   变成"带设备指纹访问", 正好与该调用点的用意相反。参数原样传下去才不会走样。
                 return await GetJsonAsync(url, ps, sign: true, allowRetry: false,
-                    referer: referer, fingerprint: fingerprint, payloadKey: payloadKey);
+                    referer: referer, fingerprint: fingerprint, payloadKey: payloadKey,
+                    riskRetries: riskRetries, ct: ct).ConfigureAwait(false);
             }
 
-            // ★★★ -412「request was banned」= **IP 级限流**, 等一下重试即可(2026-10-17 修)
-            //
-            //   实测结论(探针 bd-probe-412 / cookie / cookie2 / conn, 四轮对照互相印证):
-            //   ① 同一个 URL, 上一秒 code=0、这一秒 -412, **完全不带 cookie 也一样**;
-            //   ② 换一组全新 buvid 仍被拦, 而同一时刻另一组又能过;
-            //   ③ 完全相同的请求连打 12 次, **code=0 与 -412 交替出现**;
-            //   ④ 等 45~180 秒后完全恢复(10 次连打全 code=0)。
-            //   ⇒ 它既不是"免登录 1080P"那组参数的问题(playurl 根本还没走到,
-            //     未登录取**详情**就已经被拦), 也不是本地指纹被标记 —— **是 IP 被限流**。
-            //   ⇒ 唯一有效的处理是**退避后重试**; 换指纹只会白白多打一次请求。
-            //
-            //   重试策略: **退避重试两次**(1.5s → 3s)。实测(探针 bd-probe-conn)这个限流是
-            //   "隔一阵就随机过、隔一阵又随机不过": 同一 IP、同一个 URL、完全不带 cookie,
-            //   连打 12 次里出现过 code=0 与 -412 **交替**。⇒ 一次退避不一定够,
-            //   而多试几次也不会把请求堆上去(总共只多 2 次, 且都带等待)。
+            // -412「request was banned」= IP 级限流。
+            // 改为短抖动快速重试两次（约 200ms → 700ms），总尝试次数不变，取消 token 立即生效。
             if (riskRetries > 0 && code == RiskRateLimitedCode)
             {
+                var attempt = RiskRetryMax - riskRetries;
+                var delayMs = RiskBackoffMs + attempt * 450 + Random.Shared.Next(0, 120);
                 System.Diagnostics.Debug.WriteLine(
-                    $"[Api] {url} 命中 -412(IP 限流), 退避 {RiskBackoffMs * riskRetries}ms 后重试");
-                await Task.Delay(RiskBackoffMs * riskRetries);
+                    $"[Api] {url} 命中 -412(IP 限流), 短退避 {delayMs}ms 后重试");
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
                 return await GetJsonAsync(url, ps, sign: sign, allowRetry: allowRetry,
                     referer: referer, fingerprint: fingerprint, payloadKey: payloadKey,
-                    riskRetries: riskRetries - 1);
+                    riskRetries: riskRetries - 1, ct: ct).ConfigureAwait(false);
             }
 
             // 退避重试之后**仍然是** -412: 说明限流窗口比我们退避的那一下更长。
@@ -180,14 +180,22 @@ public class ApiClient : IDisposable
 
             return (code, msg, data);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (-3, "请求已取消", null);
+        }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            if (allowRetry)
+            if (allowRetry && !ct.IsCancellationRequested)
             {
-                await Task.Delay(350);
+                try { await Task.Delay(350, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return (-3, "请求已取消", null);
+                }
                 return await GetJsonAsync(url, ps, sign: sign, allowRetry: false,
                     referer: referer, fingerprint: fingerprint, payloadKey: payloadKey,
-                    riskRetries: riskRetries);
+                    riskRetries: riskRetries, ct: ct).ConfigureAwait(false);
             }
             return (-1, ex is TaskCanceledException ? "网络请求超时，请稍后重试" : "网络请求失败: " + ex.Message, null);
         }
@@ -208,24 +216,66 @@ public class ApiClient : IDisposable
 
     // ---------------------------------------------------------------- WBI 签名
 
-    private async Task<string?> GetMixinKeyAsync()
-    {
-        if (_wbiKeys == null) await RefreshWbiKeysAsync();
-        if (_wbiKeys == null) return null;
+    private readonly object _wbiGate = new();
+    private Task? _wbiRefreshTask;
+    private long _wbiEpoch;
 
-        var (img, sub) = _wbiKeys!.Value;
-        var mixin = new StringBuilder(32);
-        foreach (var i in MixinKeyEncTab.Take(32)) mixin.Append((img + sub)[i]);
-        return mixin.ToString();
+    private void InvalidateWbiKeys(WbiKeyPair? expected = null)
+    {
+        lock (_wbiGate)
+        {
+            if (expected != null && !ReferenceEquals(_wbiKeys, expected)) return;
+            _wbiEpoch++;
+            _wbiKeys = null;
+            _wbiRefreshTask = null;
+        }
     }
 
-    private async Task RefreshWbiKeysAsync()
+    private async Task<(WbiKeyPair? keys, string? mixin)> GetMixinKeyAsync(CancellationToken ct = default)
+    {
+        var keys = _wbiKeys;
+        if (keys == null)
+        {
+            Task refresh;
+            lock (_wbiGate)
+            {
+                if (_wbiKeys == null && _wbiRefreshTask == null)
+                {
+                    long epoch = _wbiEpoch;
+                    Task? started = null;
+                    started = Task.Run(async () =>
+                    {
+                        try { await RefreshWbiKeysAsync(epoch).ConfigureAwait(false); }
+                        finally
+                        {
+                            lock (_wbiGate)
+                            {
+                                if (ReferenceEquals(_wbiRefreshTask, started))
+                                    _wbiRefreshTask = null;
+                            }
+                        }
+                    });
+                    _wbiRefreshTask = started;
+                }
+                refresh = _wbiRefreshTask ?? Task.CompletedTask;
+            }
+            await refresh.WaitAsync(ct).ConfigureAwait(false);
+            keys = _wbiKeys;
+            if (keys == null) return (null, null);
+        }
+
+        var mixin = new StringBuilder(32);
+        foreach (var i in MixinKeyEncTab.Take(32)) mixin.Append((keys.Img + keys.Sub)[i]);
+        return (keys, mixin.ToString());
+    }
+
+    private async Task RefreshWbiKeysAsync(long expectedEpoch)
     {
         try
         {
             // 注意: nav 接口未登录时返回 -101, 但 data 里仍带有 wbi 密钥, 不能判 code==0
             var (_, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/web-interface/nav", null);
+                "https://api.bilibili.com/x/web-interface/nav", null).ConfigureAwait(false);
             if (data == null) return;
 
             if (data.Value.TryGetProperty("wbi_img", out var wi) &&
@@ -236,7 +286,14 @@ public class ApiClient : IDisposable
             {
                 var img = NameOnly(iu.GetString()!);
                 var sub = NameOnly(su.GetString()!);
-                if (img.Length > 0 && sub.Length > 0) _wbiKeys = (img, sub);
+                if (img.Length > 0 && sub.Length > 0)
+                {
+                    lock (_wbiGate)
+                    {
+                        if (_wbiEpoch == expectedEpoch)
+                            _wbiKeys = new WbiKeyPair(img, sub);
+                    }
+                }
             }
         }
         catch
@@ -381,8 +438,8 @@ public class ApiClient : IDisposable
     /// </summary>
     private const int RiskRateLimitedCode = -412;
 
-    /// <summary>命中 -412 后的退避基数(毫秒)。第 n 次重试等待 n × 该值, 形成 1.5s / 3s。</summary>
-    private const int RiskBackoffMs = 1500;
+    /// <summary>-412 命中后的短抖动基数(毫秒)；配合跳档约 200ms → 700ms，不再白等 4.5s。</summary>
+    private const int RiskBackoffMs = 200;
 
     /// <summary>-412 最多重试几次(见 GetJsonAsync 里那处的实测依据)</summary>
     private const int RiskRetryMax = 2;
@@ -402,7 +459,12 @@ public class ApiClient : IDisposable
         _buvid3 = null;
         _buvid4 = null;
         _writeReady = false;
-        _wbiKeys = null;
+        InvalidateWbiKeys();
+        lock (_detailCacheGate)
+        {
+            _detailCacheEpoch++;
+            _detailCache.Clear();
+        }
         _imgStrCache = _coverImgStrCache = null;
     }
 
@@ -648,6 +710,7 @@ public class ApiClient : IDisposable
         try
         {
             await EnsureBuvidAsync();
+            var wbiBefore = _wbiKeys;
             var (ok, err, items) = await GetWebRecommendCoreAsync();
             if (!ok || items == null || items.Count == 0)
             {
@@ -655,7 +718,7 @@ public class ApiClient : IDisposable
                 // ★ 这里**故意不**清 _buvid3/_buvid4: 设备指纹是推荐系统认人的凭据,
                 //   清掉它们等于"失败一次就换一台新设备重来", 会让推荐模型重新冷启动
                 //   —— 与"让推荐更准"正相反。真正需要刷新的是 WBI 密钥(会过期)。
-                _wbiKeys = null;
+                InvalidateWbiKeys(wbiBefore);
                 await EnsureBuvidAsync();
                 (ok, err, items) = await GetWebRecommendCoreAsync();
             }
@@ -949,24 +1012,199 @@ public class ApiClient : IDisposable
         return data is { } obj ? GetStr(obj, "bvid") : "";
     }
 
+    private const long DetailCacheTtlMs = 15_000;
+    private const int DetailCacheMaxEntries = 64;
+    private sealed record DetailCacheKey(long Mid, string Bvid);
+    private sealed record DetailCacheEntry(Task<(bool ok, string? err, VideoDetail? data)> Task, long CompletedAt, bool? Ok);
+    private readonly object _detailCacheGate = new();
+    private readonly Dictionary<DetailCacheKey, DetailCacheEntry> _detailCache = new();
+    private long _detailCacheEpoch;
+
     /// <summary>
-    /// 视频详情。
-    ///
-    /// ★ 2026-10-01 由裸 <c>Task&lt;VideoDetail?&gt;</c> 改为 (ok, err, data):
-    ///   原来只有"拿到"和"没拿到"两种结果, 调用方分不清"接口报错"与"这个 BV 不存在",
-    ///   失败时只能默默给一个通用提示。现在把原因带出来。
+    /// 视频详情。15 秒短缓存 + 严格并发单飞（按登录态 mid + 会话代次隔离 + 深拷贝隔离）：
+    /// 悬停预览刚拉过的详情，点击打开播放器或下载窗时直接复用；失败与取消结果绝不入缓存。
     /// </summary>
-    public async Task<(bool ok, string? err, VideoDetail? data)> GetVideoAsync(string bvid)
+    public async Task<(bool ok, string? err, VideoDetail? data)> GetVideoAsync(string bvid, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(bvid))
+            return (false, "缺少 bvid", null);
+
+        var mid = SessionManager.Instance.HasLogin ? SessionManager.Instance.CurrentMid : 0L;
+        var key = new DetailCacheKey(mid, bvid);
+        var now = Environment.TickCount64;
+        long requestEpoch;
+        Task<(bool ok, string? err, VideoDetail? data)> sharedTask;
+        TaskCompletionSource<(bool ok, string? err, VideoDetail? data)>? ownerTcs = null;
+
+        lock (_detailCacheGate)
+        {
+            requestEpoch = _detailCacheEpoch;
+            PruneDetailCacheLocked(now);
+            if (_detailCache.TryGetValue(key, out var cached))
+            {
+                var task = cached.Task;
+                var fresh = !task.IsCompleted || (cached.CompletedAt > 0 && now - cached.CompletedAt < DetailCacheTtlMs);
+                if (fresh && (cached.Ok ?? true))
+                {
+                    sharedTask = task;
+                }
+                else
+                {
+                    if (task.IsCompleted) _detailCache.Remove(key);
+                    ownerTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    sharedTask = ownerTcs.Task;
+                    _detailCache[key] = new DetailCacheEntry(sharedTask, 0, null);
+                }
+            }
+            else
+            {
+                ownerTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                sharedTask = ownerTcs.Task;
+                _detailCache[key] = new DetailCacheEntry(sharedTask, 0, null);
+            }
+        }
+
+        if (ownerTcs != null)
+        {
+            // 不把单个调用方的 ct 传进共享后台任务，避免一个取消方把同飞的其它等待方一起取消。
+            _ = Task.Run(async () =>
+            {
+                (bool ok, string? err, VideoDetail? data) res;
+                try
+                {
+                    res = await GetVideoCoreAsync(bvid, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    res = (false, ex.Message, null);
+                }
+                var midAfter = SessionManager.Instance.HasLogin ? SessionManager.Instance.CurrentMid : 0L;
+                lock (_detailCacheGate)
+                {
+                    if (_detailCache.TryGetValue(key, out var cur) && ReferenceEquals(cur.Task, sharedTask))
+                    {
+                        if (res.ok && res.data != null && _detailCacheEpoch == requestEpoch && midAfter == key.Mid)
+                            _detailCache[key] = new DetailCacheEntry(sharedTask, Environment.TickCount64, true);
+                        else
+                            _detailCache.Remove(key);
+                    }
+                }
+                ownerTcs.TrySetResult(res);
+            });
+        }
+
+        var result = ct.CanBeCanceled
+            ? await sharedTask.WaitAsync(ct).ConfigureAwait(false)
+            : await sharedTask.ConfigureAwait(false);
+        return result.ok && result.data != null
+            ? (true, result.err, CloneVideoDetail(result.data))
+            : result;
+    }
+
+    private void PruneDetailCacheLocked(long now)
+    {
+        if (_detailCache.Count == 0) return;
+        List<DetailCacheKey>? expired = null;
+        foreach (var kv in _detailCache)
+        {
+            if (kv.Value.Task.IsCompleted && (kv.Value.Ok != true || kv.Value.CompletedAt <= 0 || now - kv.Value.CompletedAt >= DetailCacheTtlMs))
+                (expired ??= new()).Add(kv.Key);
+        }
+        if (expired != null)
+            foreach (var k in expired) _detailCache.Remove(k);
+        if (_detailCache.Count > DetailCacheMaxEntries)
+        {
+            var oldest = _detailCache
+                .Where(kv => kv.Value.Task.IsCompleted)
+                .OrderBy(kv => kv.Value.CompletedAt)
+                .Take(_detailCache.Count - DetailCacheMaxEntries)
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var k in oldest) _detailCache.Remove(k);
+        }
+    }
+
+    private static VideoDetail CloneVideoDetail(VideoDetail src)
+    {
+        var copy = new VideoDetail
+        {
+            Bvid = src.Bvid,
+            Title = src.Title,
+            Pic = src.Pic,
+            Owner = src.Owner,
+            OwnerMid = src.OwnerMid,
+            OwnerFace = src.OwnerFace,
+            Desc = src.Desc,
+            ViewCount = src.ViewCount,
+            LikeCount = src.LikeCount,
+            DanmakuCount = src.DanmakuCount,
+            CoinCount = src.CoinCount,
+            FavoriteCount = src.FavoriteCount,
+            ShareCount = src.ShareCount,
+            Pubdate = src.Pubdate,
+            Aid = src.Aid,
+            Cid = src.Cid,
+            DurationSec = src.DurationSec,
+            DescSegments = src.DescSegments.Select(s => new VideoDescSegment
+            {
+                Text = s.Text,
+                Type = s.Type,
+                BizId = s.BizId
+            }).ToList(),
+            Pages = src.Pages.Select(p => new VideoPage
+            {
+                Page = p.Page,
+                Cid = p.Cid,
+                Part = p.Part,
+                DurationSec = p.DurationSec
+            }).ToList()
+        };
+        if (src.Season != null)
+        {
+            static SeasonEpisode CloneEp(SeasonEpisode e) => new()
+            {
+                Aid = e.Aid,
+                Bvid = e.Bvid,
+                Cid = e.Cid,
+                Title = e.Title,
+                Cover = e.Cover,
+                DurationSec = e.DurationSec,
+                ViewCount = e.ViewCount,
+                Pubdate = e.Pubdate,
+                SectionId = e.SectionId,
+                Index = e.Index,
+                IsSectionStart = e.IsSectionStart,
+                SectionTitle = e.SectionTitle,
+                ShowSectionHeader = e.ShowSectionHeader
+            };
+            copy.Season = new SeasonInfo
+            {
+                SeasonId = src.Season.SeasonId,
+                Title = src.Season.Title,
+                Cover = src.Season.Cover,
+                Mid = src.Season.Mid,
+                Intro = src.Season.Intro,
+                EpCount = src.Season.EpCount,
+                Sections = src.Season.Sections.Select(sec => new SeasonSection
+                {
+                    Id = sec.Id,
+                    Title = sec.Title,
+                    Episodes = sec.Episodes.Select(CloneEp).ToList()
+                }).ToList(),
+                Episodes = src.Season.Episodes.Select(CloneEp).ToList()
+            };
+        }
+        return copy;
+    }
+
+    private async Task<(bool ok, string? err, VideoDetail? data)> GetVideoCoreAsync(string bvid, CancellationToken ct)
     {
         try
         {
-            // 和其它业务接口一样先拿到设备指纹: 实测这个接口在**完全没有 cookie** 时会被
-            // 风控拦下(返回非 0 码), 表现是"详情拿不到 → 播放器空转"。
-            // 已登录时 cookie 里本来就有 buvid3, 这一步也是无副作用的空操作。
-            await EnsureBuvidAsync();
+            await EnsureBuvidAsync().ConfigureAwait(false);
             var (code, msg, data) = await GetJsonAsync(
                 "https://api.bilibili.com/x/web-interface/view",
-                new Dictionary<string, string> { ["bvid"] = bvid });
+                new Dictionary<string, string> { ["bvid"] = bvid }, ct: ct).ConfigureAwait(false);
             if (code != 0 || data == null)
                 return (false, msg ?? $"获取视频信息失败 (code {code})", null);
 
@@ -2126,14 +2364,19 @@ public class ApiClient : IDisposable
     ///   而真正的理由(网络失败 / 大会员专属 / 该清晰度无 DASH 也无 durl)在这一层就被丢掉了。
     ///   现在与本类其它方法统一为 `(bool ok, string? err, ...)` 开头, 失败原因能直接透给用户。
     /// </summary>
-    public async Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
+    public Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
         List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux)>
-        GetPlayUrlAsync(string bvid, long cid, int qn = 80, bool forDownload = false, Action<JsonElement>? inspectDownload = null)
+        GetPlayUrlAsync(string bvid, long cid, int qn = 80, bool forDownload = false, Action<JsonElement>? inspectDownload = null, CancellationToken ct = default)
+        => Task.Run(() => GetPlayUrlCoreAsync(bvid, cid, qn, forDownload, inspectDownload, ct));
+
+    private async Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
+        List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux)>
+        GetPlayUrlCoreAsync(string bvid, long cid, int qn, bool forDownload, Action<JsonElement>? inspectDownload, CancellationToken ct)
     {
         var qualities = new List<(int qn, string label)>();
         try
         {
-            await EnsureBuvidAsync();
+            await EnsureBuvidAsync().ConfigureAwait(false);
 
             // ★★★ 2026-10-17 播放器手术第 1 步: durl 合流单流**按需**优先(仅 ≤720P)。
             //
@@ -2158,7 +2401,7 @@ public class ApiClient : IDisposable
             var isAuto = qn == QualityPreference.AutoQn;
             if (!forDownload && !isAuto && qn <= 64)
             {
-                var (mUrl, mBackups, mQn, mQualities, durMux) = await FetchMuxedAsync(bvid, cid, qn);
+                var (mUrl, mBackups, mQn, mQualities, durMux) = await FetchMuxedAsync(bvid, cid, qn, ct: ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(mUrl))
                 {
                     if (mQualities.Count > 0) qualities = mQualities;
@@ -2179,7 +2422,9 @@ public class ApiClient : IDisposable
             };
             ApplyTryLook(ps);
             var (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true);
+                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true, ct: ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested)
+                return (false, "请求已取消", null, new List<string>(), 0, qualities, 0, null, null);
 
             // PGC / 番剧 / 纪录片（特别是大会员专享如《生命奇观》）在 UGC playurl 会失败、无 dash 或仅返回试看片段；
             // 自动走官方 PGC 播放接口 /pgc/player/web/playurl（载荷位于 result 下）获取完整大会员流。
@@ -2202,7 +2447,8 @@ public class ApiClient : IDisposable
                     pgcPs,
                     sign: false,
                     referer: "https://www.bilibili.com/bangumi/play/",
-                    payloadKey: "result");
+                    payloadKey: "result",
+                    ct: ct).ConfigureAwait(false);
                 if (pgcCode == 0 && pgcData != null &&
                     pgcData.Value.TryGetProperty("dash", out var pgcDash) && pgcDash.ValueKind == JsonValueKind.Object)
                 {
@@ -2291,10 +2537,10 @@ public class ApiClient : IDisposable
                         }
                         if (cands.Count > 0)
                         {
-                            var picked = await CdnService.Instance.SelectUrlAsync(cands[0], cands);
+                            var picked = await CdnService.Instance.SelectUrlAsync(cands[0], cands).ConfigureAwait(false);
                             videoUrl = picked;
-                            // 备用线路 = 其余候选(去重、且不包含已选中的那条)
-                            foreach (var c in cands)
+                            // 备用线路 = 其余候选(去重、不包含已选中的那条, 且按边缘节点优于 mcdn 对等节点稳定排序)
+                            foreach (var c in cands.OrderBy(CdnService.CandidateRank))
                                 if (!string.Equals(c, picked, StringComparison.Ordinal) && !backups.Contains(c))
                                     backups.Add(c);
                             chosenQn = bestId;
@@ -2329,7 +2575,9 @@ public class ApiClient : IDisposable
                         bestBw = bw;
                         // 音轨复用视频那次测速的结果, 不单独测速(见 SelectSecondaryUrl 的说明)
                         audioUrl = CdnService.Instance.SelectSecondaryUrl(acands[0], acands);
-                        audioBackups = acands.Where(c => !string.Equals(c, audioUrl, StringComparison.Ordinal)).Distinct(StringComparer.Ordinal).ToList();
+                        audioBackups = acands.OrderBy(CdnService.CandidateRank)
+                            .Where(c => !string.Equals(c, audioUrl, StringComparison.Ordinal))
+                            .Distinct(StringComparer.Ordinal).ToList();
                         chosenAudio = a;
                     }
                 }
@@ -2364,7 +2612,7 @@ public class ApiClient : IDisposable
             // ---- 2. 回退 durl 单流 ----
             // 手术前 durl 只在这条"兜底"路径上被用到; 现在它同时也是 ≤720P 的**主路**。
             // 这里仍然保留兜底: DASH 取不到(付费/大会员/该档无源)时, 单流往往还能救回来。
-            var (mUrl2, mBackups2, mQn2, mQualities2, dur2) = await FetchMuxedAsync(bvid, cid, qn, forDownload);
+            var (mUrl2, mBackups2, mQn2, mQualities2, dur2) = await FetchMuxedAsync(bvid, cid, qn, forDownload, ct).ConfigureAwait(false);
             if (mUrl2 == null)
                 return (false, "DASH 与 durl 都没能取到可播放的地址(可能是大会员/付费专属, 或该清晰度无源)",
                     null, new List<string>(), 0, qualities, 0, null, null);
@@ -2379,10 +2627,10 @@ public class ApiClient : IDisposable
         }
     }
 
-    public async Task<DownloadOptions> GetDownloadOptionsAsync(string bvid, long cid, int qn = QualityPreference.HighestQn)
+    public async Task<DownloadOptions> GetDownloadOptionsAsync(string bvid, long cid, int qn = QualityPreference.HighestQn, CancellationToken ct = default)
     {
         DownloadOptions options = new([], [], false);
-        var r = await GetPlayUrlAsync(bvid, cid, QualityPreference.RequestQn(qn), true, data => options = ParseDownloadOptions(data));
+        var r = await GetPlayUrlAsync(bvid, cid, QualityPreference.RequestQn(qn), true, data => options = ParseDownloadOptions(data), ct);
         if (options.Videos.Count == 0 && !options.IsPreview && r.ok && r.url != null && r.audioUrl == null)
             return new([new(r.actualQn, "内封音频", r.url, 0)], [], false);
         return options;
@@ -2396,12 +2644,20 @@ public class ApiClient : IDisposable
         {
             if (track.ValueKind != JsonValueKind.Object) return;
             int id = GetInt(track,"id");
-            var url = GetStr(track,"baseUrl");
-            if (url.Length == 0) url = GetStr(track,"base_url");
+            var candidates = new List<string>();
+            void PushUrl(string u) { if (!string.IsNullOrEmpty(u) && !candidates.Contains(u, StringComparer.Ordinal)) candidates.Add(u); }
+            PushUrl(GetStr(track,"baseUrl"));
+            PushUrl(GetStr(track,"base_url"));
             foreach (var key in new[] { "backupUrl", "backup_url" })
-                if (url.Length == 0 && track.TryGetProperty(key, out var urls) && urls.ValueKind == JsonValueKind.Array)
-                    url = urls.EnumerateArray().Select(x => x.GetString()).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
-            if (id <= 0 || url.Length == 0) return;
+                if (track.TryGetProperty(key, out var urls) && urls.ValueKind == JsonValueKind.Array)
+                    foreach (var x in urls.EnumerateArray())
+                        PushUrl(x.GetString() ?? "");
+            if (id <= 0 || candidates.Count == 0) return;
+            var filtered = SettingsStore.Instance.BlockPcdn
+                ? candidates.Where(u => !CdnService.IsPcdn(u)).ToList()
+                : candidates;
+            if (filtered.Count == 0) filtered = candidates;
+            var url = filtered.OrderBy(CdnService.CandidateRank).First();
             long bw = GetLong(track,"bandwidth");
             var codec = GetStr(track,"codecs").ToLowerInvariant();
             var label = video ? codec switch {
@@ -2446,7 +2702,7 @@ public class ApiClient : IDisposable
     /// </summary>
     private async Task<(string? url, List<string> backups, int qn,
         List<(int qn, string label)> qualities, long durationMs)>
-        FetchMuxedAsync(string bvid, long cid, int qn, bool forDownload = false)
+        FetchMuxedAsync(string bvid, long cid, int qn, bool forDownload = false, CancellationToken ct = default)
     {
         var qualities = new List<(int qn, string label)>();
         var backups = new List<string>();
@@ -2462,7 +2718,8 @@ public class ApiClient : IDisposable
                 ["fourk"] = "1"
             };
             var (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true);
+                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true, ct: ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return (null, backups, 0, qualities, 0);
             if (code != 0 || data == null || (forDownload && IsPreview(data.Value))) return (null, backups, 0, qualities, 0);
 
             long dur = data.Value.TryGetProperty("timelength", out var tl) && tl.ValueKind == JsonValueKind.Number
@@ -2893,13 +3150,13 @@ public class ApiClient : IDisposable
     /// <param name="max">条数上限</param>
     /// <returns>按时间排序的弹幕(时间秒 / 文本 / 模式 / 颜色)</returns>
     public async Task<List<RawDanmaku>>
-        GetDanmakuAsync(long cid, int durationSec = 0, int max = 6000)
+        GetDanmakuAsync(long cid, int durationSec = 0, int max = 6000, CancellationToken ct = default)
     {
         var result = new List<RawDanmaku>();
 
-        // 启动硬超时: 单 SocketsHttpHandler 实例共用连接池, 超时设 15s 就够,
-        // 但外层再兜一个, 防止某个段卡住时整页干等。
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        // 启动硬超时 + 外部取消联动(换片/关闭播放器立刻停掉全部在途段请求)。
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
 
         try
         {
@@ -4512,6 +4769,8 @@ public class ApiClient : IDisposable
             if (roomId <= 0) return (false, "缺少直播间号", null);
             await EnsureBuvidAsync();
 
+            // qn=0(自动)显式请求原画 10000: 登录态下服务端对 qn=0 默认只给 400(蓝光)。
+            var requestQn = Helpers.LiveQualityPreference.RequestQn(qn);
             var (code, msg, data) = await GetJsonAsync(
                 "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo",
                 new Dictionary<string, string>
@@ -4519,7 +4778,7 @@ public class ApiClient : IDisposable
                     ["room_id"] = roomId.ToString(),
                     ["no_playurl"] = "0",
                     ["mask"] = "1",
-                    ["qn"] = Math.Max(0, qn).ToString(),
+                    ["qn"] = requestQn.ToString(),
                     ["platform"] = "web",
                     ["protocol"] = "0,1",
                     ["format"] = "0,1,2",
@@ -5494,28 +5753,46 @@ public class ApiClient : IDisposable
     /// </summary>
     public async Task<(bool ok, string? err, List<VideoItem>? items)> GetLiveHistoryAsync(int pn = 1)
     {
+        (long ViewAt, long Max)? cursor = pn > 1 && _liveCursorViewAt > 0
+            ? (_liveCursorViewAt, _liveCursorMax)
+            : null;
+        var (ok, err, items, nextCursor) = await GetLiveHistoryPageAsync(cursor).ConfigureAwait(false);
+        if (ok)
+        {
+            _liveCursorViewAt = nextCursor.ViewAt;
+            _liveCursorMax = nextCursor.Max;
+        }
+        return (ok, err, items);
+    }
+
+    /// <summary>
+    /// 显式游标版的直播历史拉取：不修改共享的 _liveCursorViewAt/_liveCursorMax，
+    /// 避免后台静默探针刷新第 1 页时把已翻页浏览的游标倒退回第 2 页。
+    /// </summary>
+    public async Task<(bool ok, string? err, List<VideoItem>? items, (long ViewAt, long Max) nextCursor)>
+        GetLiveHistoryPageAsync((long ViewAt, long Max)? cursor, CancellationToken ct = default)
+    {
         try
         {
-            if (!SessionManager.Instance.HasLogin) return (false, "直播历史需要登录", null);
-            await EnsureBuvidAsync();
+            if (!SessionManager.Instance.HasLogin) return (false, "直播历史需要登录", null, (0, 0));
+            await EnsureBuvidAsync().ConfigureAwait(false);
 
             var ps = new Dictionary<string, string>
             {
                 ["type"] = "live",
                 ["ps"] = "20"
             };
-            // 第 1 页不带游标; 之后用上一次拿到的游标(见 _liveCursor)
-            if (pn > 1 && _liveCursorViewAt > 0)
+            if (cursor is { ViewAt: > 0 } c)
             {
-                ps["view_at"] = _liveCursorViewAt.ToString();
-                ps["max"] = _liveCursorMax.ToString();
+                ps["view_at"] = c.ViewAt.ToString();
+                ps["max"] = c.Max.ToString();
             }
 
             var (code, msg, data) = await GetJsonAsync(
                 "https://api.bilibili.com/x/web-interface/history/cursor", ps,
-                referer: "https://www.bilibili.com/account/history");
+                referer: "https://www.bilibili.com/account/history", ct: ct).ConfigureAwait(false);
             if (code != 0 || data == null)
-                return (false, msg ?? $"请求失败 (code {code})", null);
+                return (false, msg ?? $"请求失败 (code {code})", null, (0, 0));
 
             var items = new List<VideoItem>();
             if (data.Value.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
@@ -5563,23 +5840,15 @@ public class ApiClient : IDisposable
                 }
             }
 
-            // 记下游标供下一页用。到底时 cursor 会归零(max/view_at 都是 0), 下次自然空手而归。
+            (long ViewAt, long Max) nextCursor = (0, 0);
             if (data.Value.TryGetProperty("cursor", out var cur))
-            {
-                _liveCursorViewAt = GetLong(cur, "view_at");
-                _liveCursorMax = GetLong(cur, "max");
-            }
-            else
-            {
-                _liveCursorViewAt = 0;
-                _liveCursorMax = 0;
-            }
+                nextCursor = (GetLong(cur, "view_at"), GetLong(cur, "max"));
 
-            return (true, null, items);
+            return (true, null, items, nextCursor);
         }
         catch (Exception ex)
         {
-            return (false, ex.Message, null);
+            return (false, ex.Message, null, (0, 0));
         }
     }
 
