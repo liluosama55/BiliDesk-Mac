@@ -68,7 +68,7 @@ public static class OfflineFiles
             }
         }
         return new(title, new Uri(video).AbsoluteUri, audio == null ? null : new Uri(audio).AbsoluteUri, "", "",
-            volume: s.PlayerVolume, danmakuAvailable: dm != null, danmakuEnabled: s.DanmakuEnabled,
+            volume: s.PlayerVolume, fastForwardRate: s.FastForwardRate, danmakuAvailable: dm != null, danmakuEnabled: s.DanmakuEnabled,
             cover: cover ?? "", audioOnly: audioOnly ?? isAudioFile, chromeTheme: PlaybackSession.ResolveChromeTheme(),
             author: author ?? "", localDanmaku: dm, localSubtitles: tracks);
     }

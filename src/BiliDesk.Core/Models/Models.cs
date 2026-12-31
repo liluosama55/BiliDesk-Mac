@@ -1207,6 +1207,8 @@ public static class PlayerBarDefaults
 /// <summary>应用设置</summary>
 public class AppSettings
 {
+    public float FastForwardRate { get; set; } = Helpers.FastForwardSpeedPolicy.Default;
+    public string MineDefaultPage { get; set; } = Helpers.MineSectionPreference.Default;
     public bool IncognitoPermanent { get; set; }
     public bool RecordComments { get; set; } = true;
     public ImageViewerThemeMode ImageViewerTheme { get; set; } = ImageViewerThemeMode.FollowTheme;

@@ -32,6 +32,7 @@ struct Descriptor: Decodable {
     var autoAdvance: Bool?
     var navigationLabel: String?
     var volume: Int?
+    var fastForwardRate: Float?
     var danmakuAvailable: Bool?
     var danmakuEnabled: Bool?
     var bvid: String?
@@ -763,9 +764,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var timer: Timer?
     var monitor: Any?
     var keyUpMonitor: Any?
-    var rightArrowHoldTimer: Timer?
-    var rightArrowDown = false
-    var rightArrowBoostActive = false
+    var holdTimer: Timer?
+    enum HoldSource { case arrow, mouse }
+    var holdSource: HoldSource?
+    private var mouseHoldOrigin = NSPoint.zero
+    private var suppressVideoClick = false
+    var boostActive = false
     var rateBeforeBoost: Float = 1.0
     var tempDirectory: URL?
     var task: Task<Void, Never>?
@@ -812,11 +816,12 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     var danmakuPopover: NSPopover?
     var isAudioOnlyMode = false
     let listenOverlay = NSView()
+    private let listenVolumeLabel = NSTextField(labelWithString: "音量")
     private let listenAuthor = NSTextField(labelWithString: "")
     private let listenTime = NSTextField(labelWithString: "")
-    private let listenProgress = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    fileprivate let listenProgress = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let listenVolume = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
-    private let listenPlay = NSButton(title: "播放", target: nil, action: nil)
+    fileprivate let listenPlay = NSButton(title: "播放", target: nil, action: nil)
     private let listenSleep = NSButton(title: "睡眠定时", target: nil, action: nil)
     let listenBackToVideoButton = NSButton(title: "切回视频画面", target: nil, action: nil)
     let listenCoverView = NSImageView()
@@ -1620,9 +1625,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         toolbarContainer.addTrackingArea(NSTrackingArea(rect: .zero,
             options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self, userInfo: nil))
         window.acceptsMouseMovedEvents = true
-        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel, .leftMouseDown, .leftMouseUp, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
             if event.type != .mouseMoved { self.iconHoverPill.isHidden = true }
+            self.trackVideoHold(event)
             // Cancel on the second press, even if the user holds it past the click deadline.
             if event.type == .leftMouseDown && event.clickCount == 2 { self.cancelSingleClick() }
             if event.type == .mouseMoved || event.type == .scrollWheel {
@@ -1714,22 +1720,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                 if self.descriptor?.liveDanmakuUrl == nil { self.seek(by: -5) }
             case 124:
                 if self.descriptor?.liveDanmakuUrl != nil { break }
-                if event.isARepeat || self.rightArrowDown { return nil }
-                self.rightArrowDown = true
-                self.rightArrowBoostActive = false
-                self.rightArrowHoldTimer?.invalidate()
-                self.rightArrowHoldTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, self.rightArrowDown else { return }
-                        self.rightArrowBoostActive = true
-                        self.rateBeforeBoost = self.player.rate
-                        let boost: Float = self.playbackRate < 2.0 ? 2.0 : 3.0
-                        self.player.rate = boost
-                        let label = boost == 2.0 ? "2×" : "3×"
-                        self.setStatus("▶▶ 正在 \(label) 倍速播放（松开恢复）")
-                        self.skipToastUntil = Date().addingTimeInterval(600)
-                    }
-                }
+                if !event.isARepeat { self.beginHold(.arrow) }
             case 126: self.adjustVolume(by: 0.05)
             case 125: self.adjustVolume(by: -0.05)
             case 46: self.toggleMute() // M -> 静音
@@ -1757,23 +1748,76 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
             return nil
         }
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
-            guard let self, event.window === self.window, event.keyCode == 124 else { return event }
-            self.finishRightArrowPress(commitShortSeek: true)
+            guard let self, event.window === self.window, event.keyCode == 124, self.holdSource == .arrow else { return event }
+            self.finishHold(commitShortSeek: true)
             return nil
         }
     }
 
-    func finishRightArrowPress(commitShortSeek: Bool) {
-        rightArrowHoldTimer?.invalidate()
-        rightArrowHoldTimer = nil
-        guard rightArrowDown else { return }
-        rightArrowDown = false
-        if rightArrowBoostActive {
-            rightArrowBoostActive = false
+    static func boostRate(configured: Float?, current: Float) -> Float {
+        let presets: [Float] = [1.5, 2, 3]
+        let target = configured.flatMap { presets.contains($0) ? $0 : nil } ?? 2
+        return presets.first { $0 >= target && $0 > current } ?? 3
+    }
+
+    static func boostLabel(_ rate: Float) -> String {
+        rate == 1.5 ? "1.5×" : "\(Int(rate))×"
+    }
+
+    private func beginHold(_ source: HoldSource) {
+        guard holdSource == nil, descriptor?.liveDanmakuUrl == nil else { return }
+        holdSource = source
+        holdTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.holdSource == source else { return }
+                self.boostActive = true
+                if source == .mouse {
+                    self.cancelSingleClick()
+                    self.suppressVideoClick = true
+                }
+                self.rateBeforeBoost = self.player.rate
+                let rate = Self.boostRate(configured: self.descriptor?.fastForwardRate, current: self.playbackRate)
+                self.player.rate = rate
+                self.setStatus("▶▶ 正在 \(Self.boostLabel(rate)) 倍速播放（松开恢复）")
+                self.skipToastUntil = Date().addingTimeInterval(600)
+            }
+        }
+    }
+
+    private func trackVideoHold(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            suppressVideoClick = false
+            guard event.clickCount == 1, !systemControls, listenOverlay.isHidden,
+                  let content = window.contentView else { return }
+            let point = content.convert(event.locationInWindow, from: nil)
+            guard view.frame.contains(point), toolbarContainer.isHidden || !toolbarContainer.frame.contains(point),
+                  let hit = content.hitTest(point), hit === view || hit.isDescendant(of: view),
+                  !(hit is NSControl), !hit.isDescendant(of: danmakuOverlay), hit !== danmakuOverlay else { return }
+            mouseHoldOrigin = point
+            beginHold(.mouse)
+        case .leftMouseDragged where holdSource == .mouse:
+            guard let point = window.contentView?.convert(event.locationInWindow, from: nil) else { return }
+            if hypot(point.x - mouseHoldOrigin.x, point.y - mouseHoldOrigin.y) > 6 {
+                finishHold(commitShortSeek: false)
+            }
+        case .leftMouseUp where holdSource == .mouse:
+            finishHold(commitShortSeek: false)
+        default: break
+        }
+    }
+
+    func finishHold(commitShortSeek: Bool) {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        guard let source = holdSource else { return }
+        holdSource = nil
+        if boostActive {
+            boostActive = false
             player.rate = rateBeforeBoost > 0 ? playbackRate : 0
             skipToastUntil = nil
             hideStatus()
-        } else if commitShortSeek {
+        } else if source == .arrow && commitShortSeek {
             seek(by: 5)
         }
     }
@@ -1790,13 +1834,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         listenCoverView.layer?.masksToBounds = true
         listenCoverView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
         listenCoverView.imageScaling = .scaleProportionallyUpOrDown
-        listenCoverView.translatesAutoresizingMaskIntoConstraints = false
 
         listenTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
         listenTitleLabel.textColor = .white
         listenTitleLabel.alignment = .center
         listenTitleLabel.maximumNumberOfLines = 2
-        listenTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         listenAuthor.textColor = .secondaryLabelColor
         listenAuthor.lineBreakMode = .byTruncatingTail
@@ -1817,7 +1859,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         listenBarsStack.orientation = .horizontal
         listenBarsStack.alignment = .bottom
         listenBarsStack.spacing = 6
-        listenBarsStack.translatesAutoresizingMaskIntoConstraints = false
         listenBarViews = (0..<7).map { _ in
             let bar = NSView()
             bar.wantsLayer = true
@@ -1835,30 +1876,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         listenBackToVideoButton.target = self
         listenBackToVideoButton.action = #selector(toggleAudioOnlyMode)
         listenBackToVideoButton.bezelStyle = .rounded
-        let transport = NSStackView(views: [listenPlay, listenSleep, listenBackToVideoButton])
-        let volume = NSStackView(views: [NSTextField(labelWithString: "音量"), listenVolume])
-        let controls = NSStackView(views: [listenBarsStack, listenTitleLabel, listenAuthor,
-                                           listenProgress, listenTime, transport, volume])
-        controls.orientation = .vertical
-        controls.alignment = .centerX
-        controls.spacing = 7
-        let centerStack = NSStackView(views: [listenCoverView, controls])
-        centerStack.orientation = .horizontal
-        centerStack.alignment = .centerY
-        centerStack.spacing = 24
-        centerStack.translatesAutoresizingMaskIntoConstraints = false
-        listenOverlay.addSubview(centerStack)
-        NSLayoutConstraint.activate([
-            listenCoverView.widthAnchor.constraint(equalTo: listenOverlay.widthAnchor, multiplier: 0.38),
-            listenCoverView.heightAnchor.constraint(equalTo: listenCoverView.widthAnchor, multiplier: 9.0 / 16),
-            listenBarsStack.heightAnchor.constraint(equalToConstant: 36),
-            listenTitleLabel.widthAnchor.constraint(equalToConstant: 302),
-            listenAuthor.widthAnchor.constraint(lessThanOrEqualToConstant: 302),
-            listenProgress.widthAnchor.constraint(equalToConstant: 302),
-            listenVolume.widthAnchor.constraint(equalToConstant: 180),
-            centerStack.centerXAnchor.constraint(equalTo: listenOverlay.centerXAnchor),
-            centerStack.centerYAnchor.constraint(equalTo: listenOverlay.centerYAnchor, constant: 10)
-        ])
+        listenAuthor.alignment = .center
+        listenTime.alignment = .center
+        listenTitleLabel.lineBreakMode = .byTruncatingTail
+        for item: NSView in [listenCoverView, listenBarsStack, listenTitleLabel, listenAuthor,
+                             listenProgress, listenTime, listenPlay, listenSleep, listenBackToVideoButton,
+                             listenVolumeLabel, listenVolume] {
+            listenOverlay.addSubview(item)
+        }
         overlayHost.addSubview(listenOverlay, positioned: .below, relativeTo: subtitleOverlay)
 
         // 2. Center Volume OSD
@@ -2099,7 +2124,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
 
     @objc func handleVideoSingleClick(_ sender: NSClickGestureRecognizer) {
-        guard !isClassicUi, !systemControls, listenOverlay.isHidden else { return }
+        guard !suppressVideoClick, !isClassicUi, !systemControls, listenOverlay.isHidden else { return }
         if let parent = danmakuOverlay.superview,
            danmakuOverlay.hitTest(sender.location(in: parent)) != nil {
             return
@@ -2282,6 +2307,10 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
                     "bvid": bvid, "cid": cid, "audioOnly": targetAudioOnly, "position": pos
                 ])
                 let next = try JSONDecoder().decode(Descriptor.self, from: data)
+                if targetAudioOnly && next.audioOnly != true {
+                    self.showBriefToast("没有可用的独立音轨，继续播放视频")
+                    return
+                }
                 self.load(next)
                 self.showBriefToast(targetAudioOnly ? "已切换为听视频模式" : "已切回视频画面")
             } catch {
@@ -2321,14 +2350,18 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         else { setSleepTimer(minutes: sender.tag) }
     }
 
-    private func refreshListenControls() {
-        let duration = player.currentItem?.duration.seconds ?? 0
-        let now = player.currentTime().seconds
+    fileprivate func updateListenProgress(now: Double, duration: Double) {
         listenProgress.isEnabled = duration.isFinite && duration > 0
         if listenProgress.cell?.isHighlighted != true {
             listenProgress.doubleValue = listenProgress.isEnabled && now.isFinite ? now / duration : 0
         }
         listenTime.stringValue = formatDuration(now) + " / " + formatDuration(duration)
+    }
+
+    private func refreshListenControls() {
+        let duration = player.currentItem?.duration.seconds ?? 0
+        let now = player.currentTime().seconds
+        updateListenProgress(now: now, duration: duration)
         listenPlay.title = player.rate > 0 ? "暂停" : "播放"
         if listenVolume.cell?.isHighlighted != true {
             listenVolume.floatValue = player.isMuted ? 0 : player.volume
@@ -2340,6 +2373,70 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         } else {
             listenSleep.title = "睡眠定时"
         }
+    }
+
+    private func layoutListenOverlay(in size: NSSize) {
+        listenOverlay.frame = NSRect(origin: .zero, size: size)
+        let compact = size.width <= 560 || size.height <= 360
+        // Reserve space for the floating controls even while hidden; waking them must not cover the slider.
+        let bottom: CGFloat = 68
+        let height = max(58, size.height - bottom - 38)
+        let coverWidth = compact ? 0 : min(size.width * 0.38, height * 16 / 9)
+        let gap: CGFloat = compact ? 0 : 24
+        let width = min(340, max(0, size.width - coverWidth - gap - 64))
+        let left = floor((size.width - coverWidth - gap - width) / 2)
+        let x = left + coverWidth + gap
+        let mid = bottom + height / 2
+        listenCoverView.isHidden = compact
+        listenCoverView.frame = NSRect(x: left, y: mid - coverWidth * 9/32, width: coverWidth, height: coverWidth * 9/16)
+
+        let showVolume = height >= 166
+        let showAuthor = height >= 144
+        let showTitle = height >= 106
+        let showTime = height >= 82
+        let showBars = !compact && height >= 230
+        listenTitleLabel.maximumNumberOfLines = compact ? 1 : 2
+        let titleHeight: CGFloat = compact ? 24 : 44
+        var total: CGFloat = 58
+        if showVolume { total += 28 }
+        if showTime { total += 20 }
+        if showTitle { total += titleHeight }
+        if showAuthor { total += 22 }
+        if showBars { total += 42 }
+        var y = floor(mid - total / 2)
+        func row(_ control: NSView, _ h: CGFloat, _ visible: Bool = true) {
+            control.isHidden = !visible
+            if visible {
+                control.frame = NSRect(x: x, y: y, width: width, height: h)
+                y += h
+            }
+        }
+        listenVolume.isHidden = !showVolume
+        listenVolumeLabel.isHidden = !showVolume
+        if showVolume {
+            let w = min(width, 220)
+            listenVolumeLabel.frame = NSRect(x: x + (width - w)/2, y: y, width: 40, height: 21)
+            listenVolume.frame = NSRect(x: x + (width - w)/2 + 40, y: y, width: max(0, w - 40), height: 23)
+            y += 28
+        }
+        let exit = descriptor?.bridgeUrl != nil
+        listenBackToVideoButton.isHidden = !exit
+        let narrow = width < 310
+        listenBackToVideoButton.title = narrow ? "看视频" : "切回视频画面"
+        let playWidth: CGFloat = narrow ? 60 : 74
+        let exitWidth: CGFloat = exit ? (narrow ? 74 : 120) : 0
+        let sleepWidth = min(140, max(0, width - playWidth - exitWidth))
+        let start = x + (width - playWidth - exitWidth - sleepWidth)/2
+        listenPlay.frame = NSRect(x: start, y: y, width: playWidth, height: 32)
+        listenSleep.frame = NSRect(x: start + playWidth, y: y, width: sleepWidth, height: 32)
+        listenBackToVideoButton.frame = NSRect(x: start + playWidth + sleepWidth, y: y, width: exitWidth, height: 32)
+        y += 32
+        row(listenTime, 20, showTime)
+        row(listenProgress, 26)
+        row(listenAuthor, 22, showAuthor)
+        row(listenTitleLabel, titleHeight, showTitle)
+        listenBarsStack.isHidden = !showBars
+        if showBars { listenBarsStack.frame = NSRect(x: x + (width - 71)/2, y: y + 6, width: 71, height: 36) }
     }
 
     fileprivate func updateListenOverlay() {
@@ -2515,6 +2612,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
     }
 
     private func cancelInteractions() {
+        finishHold(commitShortSeek: false)
         iconHoverPill.isHidden = true
         cancelSingleClick()
         scrubGeneration = nil
@@ -2522,9 +2620,20 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         volumeSlider.cancelDrag()
     }
 
+    // Refresh when returning from Settings, without polling while the player is idle.
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard !selfTest, descriptor?.bridgeUrl != nil, descriptor?.liveDanmakuUrl == nil else { return }
+        let version = generation
+        Task { [weak self] in
+            guard let self, let (data, _) = try? await self.bridgeRequest(path: "fast-forward-rate"),
+                  self.generation == version, self.window.isKeyWindow,
+                  let rate = try? JSONDecoder().decode(Float.self, from: data) else { return }
+            self.descriptor?.fastForwardRate = rate
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         cancelInteractions()
-        finishRightArrowPress(commitShortSeek: false)
     }
 
     func updateQualityMenu() {
@@ -3854,11 +3963,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         playerThemeButton.isHidden = !showThemeBtn
         playerThemeButton.frame = NSRect(x: max(12, videoWidth - 40), y: max(12, bounds.height - 40), width: 28, height: 28)
 
-        listenOverlay.frame = view.bounds
-        let compactListen = view.bounds.height < 340
-        listenCoverView.isHidden = view.bounds.width < 600 || view.bounds.height < view.bounds.width * 0.22 + 60
-        listenBarsStack.isHidden = compactListen
-        listenTitleLabel.maximumNumberOfLines = compactListen ? 1 : 2
+        layoutListenOverlay(in: targetViewFrame.size)
         volumeOsd.frame = NSRect(x: floor((videoWidth - 136) / 2), y: floor((bounds.height - 46) / 2), width: 136, height: 46)
 
         if classic {
@@ -5198,7 +5303,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @preco
         VideoCache.release()
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let keyUpMonitor { NSEvent.removeMonitor(keyUpMonitor); self.keyUpMonitor = nil }
-        rightArrowHoldTimer?.invalidate(); rightArrowHoldTimer = nil
+        holdTimer?.invalidate(); holdTimer = nil
         if let tempDirectory { try? FileManager.default.removeItem(at: tempDirectory) }
     }
     func playerViewWillStartPicture(inPicture playerView: AVPlayerView) {
@@ -5302,10 +5407,17 @@ MainActor.assumeIsolated {
         delegate.selfTest = true
         delegate.setupWindow()
         var checks: [String: Bool] = [:]
+        checks["boostPresets"] = PlayerApp.boostRate(configured: 1.5, current: 1) == 1.5
+            && PlayerApp.boostRate(configured: nil, current: 1) == 2
+            && PlayerApp.boostRate(configured: 3, current: 1) == 3
+            && PlayerApp.boostRate(configured: 1.5, current: 1.5) == 2
+            && PlayerApp.boostRate(configured: 1.5, current: 2) == 3
+            && PlayerApp.boostRate(configured: 2, current: 2) == 3
+            && [Float(1.5), 2, 3].map(PlayerApp.boostLabel) == ["1.5×", "2×", "3×"]
         delegate.setStatus("3x")
-        delegate.rightArrowDown = true
-        delegate.rightArrowBoostActive = true
-        delegate.finishRightArrowPress(commitShortSeek: true)
+        delegate.holdSource = .arrow
+        delegate.boostActive = true
+        delegate.finishHold(commitShortSeek: true)
         checks["boostReleaseHidesPill"] = delegate.statusPill.isHidden && delegate.status.isHidden
         delegate.setStatus("2x")
         delegate.setStatus(" \n ")
@@ -5720,6 +5832,33 @@ MainActor.assumeIsolated {
         checks["audioCombination"] = !delegate.listenOverlay.isHidden && delegate.qualityButton.isHidden
             && !delegate.listenButton.isHidden && delegate.listenButton.title == "看视频"
             && !delegate.listenBackToVideoButton.isHidden
+        let listenMin = delegate.window.minSize
+        let listenSize = delegate.window.contentView!.bounds.size
+        delegate.window.minSize = .zero
+        for (w,h) in [(320,180), (420,260), (560,360), (420,640), (760,320), (960,540)] {
+            delegate.window.setContentSize(NSSize(width: w, height: h))
+            delegate.layoutPlayer()
+            delegate.window.contentView?.layoutSubtreeIfNeeded()
+            let overlay = delegate.listenOverlay
+            delegate.updateListenProgress(now: 30, duration: 120)
+            let slider = delegate.listenProgress
+            let play = delegate.listenPlay
+            func reachable(_ c: NSControl) -> Bool {
+                let r = c.convert(c.bounds, to: overlay)
+                let point = overlay.convert(NSPoint(x: r.midX, y: r.midY), to: overlay.superview)
+                // AppKit may hit a private hosted child of NSSlider instead of the slider itself.
+                guard let hit = overlay.hitTest(point) else { return false }
+                return c.isEnabled && !c.isHiddenOrHasHiddenAncestor && c.target === delegate && c.action != nil
+                    && overlay.bounds.contains(r) && r.minY > delegate.toolbarContainer.frame.maxY
+                    && (hit === c || hit.isDescendant(of: c))
+            }
+            checks["listenOverlay\(w)x\(h)"] = reachable(slider) && reachable(play)
+                && slider.frame.width >= 200 && slider.doubleValue == 0.25 && !slider.frame.intersects(play.frame)
+                && delegate.listenCoverView.isHidden == (w <= 560 || h <= 360)
+        }
+        delegate.window.setContentSize(listenSize)
+        delegate.window.minSize = listenMin
+        delegate.layoutPlayer()
         delegate.descriptor = Descriptor(videoUrl: "", bridgeUrl: nil, audioOnly: true)
         delegate.updateListenOverlay()
         checks["offlineAudioHidesExit"] = !delegate.listenOverlay.isHidden && delegate.listenBackToVideoButton.isHidden

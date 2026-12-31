@@ -2369,6 +2369,97 @@ public class ApiClient : IDisposable
         GetPlayUrlAsync(string bvid, long cid, int qn = 80, bool forDownload = false, Action<JsonElement>? inspectDownload = null, CancellationToken ct = default)
         => Task.Run(() => GetPlayUrlCoreAsync(bvid, cid, qn, forDownload, inspectDownload, ct));
 
+    public async Task<(string? audioUrl, List<string> audioBackupUrls)> GetAudioOnlyUrlAsync(
+        string bvid, long cid, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await EnsureBuvidAsync().ConfigureAwait(false);
+        var (code, data) = await FetchDashAsync(bvid, cid, 80, ct).ConfigureAwait(false);
+        if (code != 0 || data is null || !data.Value.TryGetProperty("dash", out var dash)
+            || dash.ValueKind != JsonValueKind.Object) return (null, new());
+        var (url, backups, _) = SelectDashAudio(dash);
+        return (url, backups);
+    }
+
+    private async Task<(int code, JsonElement? data)> FetchDashAsync(string bvid, long cid, int qn, CancellationToken ct)
+    {
+        // ---- DASH(fnval=4048): 请求完整 DASH + HDR(64) + 4K(128) + 杜比(256/512) + 8K(1024) ----
+        var ps = new Dictionary<string, string>
+        {
+            ["bvid"] = bvid,
+            ["cid"] = cid.ToString(),
+            ["qn"] = qn.ToString(),
+            ["fnval"] = "4048",
+            ["fnver"] = "0",
+            ["fourk"] = "1"
+        };
+        ApplyTryLook(ps);
+        var (code, _, data) = await GetJsonAsync(
+            "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true, ct: ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        // PGC / 番剧 / 纪录片（特别是大会员专享如《生命奇观》）在 UGC playurl 会失败、无 dash 或仅返回试看片段；
+        // 自动走官方 PGC 播放接口 /pgc/player/web/playurl（载荷位于 result 下）获取完整大会员流。
+        bool needPgc = code != 0 || data == null
+            || !data.Value.TryGetProperty("dash", out var dashCheck) || dashCheck.ValueKind != JsonValueKind.Object
+            || IsPreview(data.Value);
+        if (needPgc)
+        {
+            var pgcPs = new Dictionary<string, string>
+            {
+                ["bvid"] = bvid,
+                ["cid"] = cid.ToString(),
+                ["qn"] = qn.ToString(),
+                ["fnval"] = "4048",
+                ["fnver"] = "0",
+                ["fourk"] = "1"
+            };
+            var (pgcCode, _, pgcData) = await GetJsonAsync(
+                "https://api.bilibili.com/pgc/player/web/playurl",
+                pgcPs,
+                sign: false,
+                referer: "https://www.bilibili.com/bangumi/play/",
+                payloadKey: "result",
+                ct: ct).ConfigureAwait(false);
+            if (pgcCode == 0 && pgcData != null &&
+                pgcData.Value.TryGetProperty("dash", out var pgcDash) && pgcDash.ValueKind == JsonValueKind.Object)
+            {
+                code = pgcCode;
+                data = pgcData;
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        return (code, data);
+    }
+
+    private static (string? url, List<string> backups, JsonElement? track) SelectDashAudio(JsonElement dash)
+    {
+        if (!dash.TryGetProperty("audio", out var audio) || audio.ValueKind != JsonValueKind.Array)
+            return (null, new(), null);
+
+        // 选择有地址的最高码率音轨，复用视频测速结果，不单独测速。
+        foreach (var track in audio.EnumerateArray().Where(a => a.ValueKind == JsonValueKind.Object)
+                     .OrderByDescending(a => GetLong(a, "bandwidth")))
+        {
+            var candidates = new List<string>();
+            void Add(string? url)
+            {
+                if (!string.IsNullOrWhiteSpace(url) && !candidates.Contains(url, StringComparer.Ordinal))
+                    candidates.Add(url);
+            }
+            Add(GetStr(track, "baseUrl"));
+            Add(GetStr(track, "base_url"));
+            foreach (var key in new[] { "backupUrl", "backup_url" })
+                if (track.TryGetProperty(key, out var urls) && urls.ValueKind == JsonValueKind.Array)
+                    foreach (var url in urls.EnumerateArray())
+                        if (url.ValueKind == JsonValueKind.String) Add(url.GetString());
+            if (candidates.Count == 0) continue;
+            var primary = CdnService.Instance.SelectSecondaryUrl(candidates[0], candidates);
+            return (primary, candidates.Where(u => u != primary).OrderBy(CdnService.CandidateRank).ToList(), track);
+        }
+        return (null, new(), null);
+    }
+
     private async Task<(bool ok, string? err, string? url, List<string> backups, long durationMs,
         List<(int qn, string label)> qualities, int actualQn, string? audioUrl, DashStreams? remux)>
         GetPlayUrlCoreAsync(string bvid, long cid, int qn, bool forDownload, Action<JsonElement>? inspectDownload, CancellationToken ct)
@@ -2410,52 +2501,7 @@ public class ApiClient : IDisposable
                 // durl 取不到(多段切片/大会员/该档无源) → 落到下面的 DASH, 行为与手术前一致
             }
 
-            // ---- DASH(fnval=4048): 请求完整 DASH + HDR(64) + 4K(128) + 杜比(256/512) + 8K(1024) ----
-            var ps = new Dictionary<string, string>
-            {
-                ["bvid"] = bvid,
-                ["cid"] = cid.ToString(),
-                ["qn"] = qn.ToString(),
-                ["fnval"] = "4048",
-                ["fnver"] = "0",
-                ["fourk"] = "1"
-            };
-            ApplyTryLook(ps);
-            var (code, _, data) = await GetJsonAsync(
-                "https://api.bilibili.com/x/player/wbi/playurl", ps, sign: true, ct: ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested)
-                return (false, "请求已取消", null, new List<string>(), 0, qualities, 0, null, null);
-
-            // PGC / 番剧 / 纪录片（特别是大会员专享如《生命奇观》）在 UGC playurl 会失败、无 dash 或仅返回试看片段；
-            // 自动走官方 PGC 播放接口 /pgc/player/web/playurl（载荷位于 result 下）获取完整大会员流。
-            bool needPgc = code != 0 || data == null
-                || !data.Value.TryGetProperty("dash", out var dashCheck) || dashCheck.ValueKind != JsonValueKind.Object
-                || IsPreview(data.Value);
-            if (needPgc)
-            {
-                var pgcPs = new Dictionary<string, string>
-                {
-                    ["bvid"] = bvid,
-                    ["cid"] = cid.ToString(),
-                    ["qn"] = qn.ToString(),
-                    ["fnval"] = "4048",
-                    ["fnver"] = "0",
-                    ["fourk"] = "1"
-                };
-                var (pgcCode, _, pgcData) = await GetJsonAsync(
-                    "https://api.bilibili.com/pgc/player/web/playurl",
-                    pgcPs,
-                    sign: false,
-                    referer: "https://www.bilibili.com/bangumi/play/",
-                    payloadKey: "result",
-                    ct: ct).ConfigureAwait(false);
-                if (pgcCode == 0 && pgcData != null &&
-                    pgcData.Value.TryGetProperty("dash", out var pgcDash) && pgcDash.ValueKind == JsonValueKind.Object)
-                {
-                    code = pgcCode;
-                    data = pgcData;
-                }
-            }
+            var (code, data) = await FetchDashAsync(bvid, cid, qn, ct).ConfigureAwait(false);
             if (forDownload && code == 0 && data.HasValue) inspectDownload?.Invoke(data.Value);
             if (forDownload && data is { } downloadData && IsPreview(downloadData))
                 return (false, "当前仅有试看片段，没有可下载的完整视频。", null, new(), 0, qualities, 0, null, null);
@@ -2465,12 +2511,11 @@ public class ApiClient : IDisposable
                 long dur = data.Value.TryGetProperty("timelength", out var tl) && tl.ValueKind == JsonValueKind.Number
                     ? tl.GetInt64() : 0;
 
-                string? videoUrl = null, audioUrl = null;
+                string? videoUrl = null;
                 var backups = new List<string>();
                 int chosenQn = 0;
                 // 短视频做本地合流要用到这几项(码率用于估算体积, 其余写进容器)
                 JsonElement? chosen = null;
-                JsonElement? chosenAudio = null;
 
                 if (dash.TryGetProperty("video", out var videos) && videos.ValueKind == JsonValueKind.Array)
                 {
@@ -2549,38 +2594,7 @@ public class ApiClient : IDisposable
                     }
                 }
 
-                List<string> audioBackups = new();
-                if (dash.TryGetProperty("audio", out var audios) && audios.ValueKind == JsonValueKind.Array)
-                {
-                    // 选码率最高的音轨(码率高的那条通常带更好的编码参数), 线路同样避开 mcdn。
-                    // 音轨虽然只有 0.1~0.2Mbps, 但 DASH 是靠 input-slave 挂进来的: 它拉不动
-                    // 会连累整个 input 的起播与跳转(见 DashRemuxer 里"音轨 EOF 拖垮 input"那条)。
-                    long bestBw = -1;
-                    foreach (var a in audios.EnumerateArray())
-                    {
-                        var bw = GetLong(a, "bandwidth");
-                        if (bw <= bestBw) continue;
-                        var acands = new List<string>();
-                        var abase = GetStr(a, "baseUrl");
-                        if (abase.Length > 0) acands.Add(abase);
-                        if (a.TryGetProperty("backupUrl", out var abu) && abu.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var u in abu.EnumerateArray())
-                            {
-                                var s = u.GetString();
-                                if (!string.IsNullOrEmpty(s)) acands.Add(s);
-                            }
-                        }
-                        if (acands.Count == 0) continue;
-                        bestBw = bw;
-                        // 音轨复用视频那次测速的结果, 不单独测速(见 SelectSecondaryUrl 的说明)
-                        audioUrl = CdnService.Instance.SelectSecondaryUrl(acands[0], acands);
-                        audioBackups = acands.OrderBy(CdnService.CandidateRank)
-                            .Where(c => !string.Equals(c, audioUrl, StringComparison.Ordinal))
-                            .Distinct(StringComparer.Ordinal).ToList();
-                        chosenAudio = a;
-                    }
-                }
+                var (audioUrl, audioBackups, chosenAudio) = SelectDashAudio(dash);
 
                 if (!string.IsNullOrEmpty(videoUrl))
                 {
@@ -2618,6 +2632,10 @@ public class ApiClient : IDisposable
                     null, new List<string>(), 0, qualities, 0, null, null);
             if (mQualities2.Count > 0) qualities = mQualities2;
             return (true, null, mUrl2, mBackups2, dur2, qualities, mQn2, null, null);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (false, "请求已取消", null, new(), 0, qualities, 0, null, null);
         }
         catch (Exception ex)
         {

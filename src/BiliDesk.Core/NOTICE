@@ -7,7 +7,7 @@ Services/SessionManager.cs, Services/CdnService.cs, Models/Models.cs,
 Models/CdnOption.cs, Models/QualityPreference.cs, Helpers/HttpDefaults.cs,
 Helpers/Hashing.cs, Helpers/DanmakuParser.cs.
 
-Mac-port changes: net8.0 portable project; UI-independent diagnostics and
+Mac-port changes: net10.0 portable project; UI-independent diagnostics and
 screen-resolution provider; Application Support paths with BILIDESK_DATA_DIR
 isolation; atomic 0600 session/settings storage; UI-free settings service;
 explicit cookie handling; WBI mixin truncated to 32 characters and previous

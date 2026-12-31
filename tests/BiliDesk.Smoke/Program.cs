@@ -1,3 +1,4 @@
+using BiliDesk.Helpers;
 using System.Text.Json;
 using BiliDesk.Services;
 
@@ -19,6 +20,41 @@ try
     Check("session-roundtrip", SessionManager.Instance.HasLogin && SessionManager.Instance.Current.SessData == "synthetic-fixture");
     Check("session-permissions", File.GetUnixFileMode(Path.Combine(AppPaths.DataDir,"session.json")) == (UnixFileMode.UserRead | UnixFileMode.UserWrite));
     SessionManager.Instance.Clear(); SessionManager.Instance.Load(); Check("session-logout", !SessionManager.Instance.HasLogin);
+
+    Check("fast-forward-presets", FastForwardSpeedPolicy.Presets.SequenceEqual(new[] { 1.5f, 2f, 3f })
+        && FastForwardSpeedPolicy.Presets.All(FastForwardSpeedPolicy.IsPreset)
+        && FastForwardSpeedPolicy.Presets.Select(FastForwardSpeedPolicy.LabelOf).SequenceEqual(new[] { "1.5×", "2.0×", "3.0×" }));
+    Check("fast-forward-normalize", !FastForwardSpeedPolicy.IsPreset(1.75f)
+        && FastForwardSpeedPolicy.Normalize(1.75f) == 2f && FastForwardSpeedPolicy.Normalize(float.NaN) == 2f
+        && FastForwardSpeedPolicy.Normalize(3f) == 3f && FastForwardSpeedPolicy.Normalize(1.5f) == 1.5f);
+    Check("mine-section-normalize", MineSectionPreference.Normalize(" History ") == "history"
+        && MineSectionPreference.Normalize("watchlater") == "watchlater"
+        && new string?[] { "overview", "", "invalid", null, "folders" }.All(v => MineSectionPreference.Normalize(v) == "folders"));
+    {
+        var path = Path.Combine(testDir, "settings.json");
+        var settings = SettingsStore.Instance;
+        Check("settings-defaults", settings.FastForwardRate == 2f && settings.MineDefaultPage == "folders");
+        settings.SetFastForwardRate(1.5f);
+        settings.SetMineDefaultPage("watchlater");
+        var reloaded = new SettingsStore();
+        reloaded.Load();
+        Check("settings-preference-roundtrip", reloaded.FastForwardRate == 1.5f && reloaded.MineDefaultPage == "watchlater");
+        var descriptor = new PlaybackDescriptor("", "", null, "", "").WithPlayerBar();
+        Check("fast-forward-descriptor", JsonSerializer.SerializeToElement(descriptor).GetProperty("fastForwardRate").GetSingle() == 1.5f);
+        File.WriteAllText(path, """{"FastForwardRate":9,"MineDefaultPage":"overview","PlayerVolume":42}""");
+        settings.Load();
+        Check("settings-load-sanitized", settings.FastForwardRate == 2f && settings.MineDefaultPage == "folders" && settings.PlayerVolume == 42);
+        settings.SetFastForwardRate(3f);
+        settings.SetMineDefaultPage("history");
+        settings.Load();
+        Check("settings-third-speed-history", settings.FastForwardRate == 3f && settings.MineDefaultPage == "history");
+        settings.SetFastForwardRate(float.PositiveInfinity);
+        settings.SetMineDefaultPage(null);
+        reloaded.Load();
+        Check("settings-save-sanitized", reloaded.FastForwardRate == 2f && reloaded.MineDefaultPage == "folders");
+        File.WriteAllText(path, "{}");
+        settings.Load();
+    }
 
     // 1. CDN: when all candidates are PCDN, prefer hosted edge nodes over mcdn./pcdn. peer nodes
     {
@@ -134,6 +170,22 @@ try
         }
         Check("get-video-single-flight-and-clone", viewRequests == 1 && clonedOk, new { viewRequests, clonedOk });
     }
+    {
+        var handler = new MockViewHandler(() => { });
+        using var client = new ApiClient(handler);
+        var session = PlaybackSession.ForApi(client, 64);
+        var start = await session.StartAsync("BV1MOCKSINGLE1");
+        Check("durl-no-eager-dash", start.audioUrl is null && start.videoUrl.EndsWith("mux.mp4") && handler.DashRequests == 0);
+        var listening = await session.SwitchAudioModeAsync(start.bvid, start.cid, true, 17);
+        Check("listen-supplements-dash", handler.DashRequests == 1 && listening.audioOnly && listening.audioUrl is null
+            && listening.videoUrl == "https://media.example/hi.m4s" && listening.resumeSeconds == 17
+            && listening.backupUrls?.SequenceEqual(new[] { "https://media.example/backup.m4s" }) == true);
+        var back = await session.SwitchAudioModeAsync(start.bvid, start.cid, false, 25);
+        Check("listen-back-to-durl", !back.audioOnly && back.videoUrl == start.videoUrl && handler.DashRequests == 1);
+        handler.NoAudio = true;
+        var fallback = await session.SwitchAudioModeAsync(start.bvid, start.cid, true, 27);
+        Check("listen-no-track-fallback", !fallback.audioOnly && fallback.videoUrl == start.videoUrl && handler.DashRequests == 2);
+    }
     if (args.Contains("--live"))
     {
         using var api = new ApiClient();
@@ -174,9 +226,28 @@ return failures > 0 ? 1 : 0;
 
 sealed class MockViewHandler(Action onView) : HttpMessageHandler
 {
+    public int DashRequests { get; private set; }
+    public bool NoAudio { get; set; }
+    private static HttpResponseMessage Json(string json) => new(System.Net.HttpStatusCode.OK)
+        { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var path = request.RequestUri?.AbsolutePath ?? "";
+        if (path == "/x/web-interface/nav")
+            return Json("""{"code":0,"data":{"wbi_img":{"img_url":"https://mock.example/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png","sub_url":"https://mock.example/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png"}}}""");
+        if (path == "/x/player/wbi/playurl")
+        {
+            var query = request.RequestUri!.Query.TrimStart('?').Split('&');
+            if (query.Contains("fnval=1"))
+                return Json("""{"code":0,"data":{"quality":64,"durl":[{"url":"https://media.example/mux.mp4"}]}}""");
+            if (query.Contains("fnval=4048"))
+            {
+                DashRequests++;
+                return Json(NoAudio ? """{"code":0,"data":{"dash":{"audio":[]}}}"""
+                    : """{"code":0,"data":{"dash":{"audio":[{"bandwidth":64000,"baseUrl":"https://media.example/lo.m4s"},{"bandwidth":192000,"base_url":"https://media.example/hi.m4s","backup_url":["https://media.example/hi.m4s","https://media.example/backup.m4s","https://media.example/backup.m4s"]},{"bandwidth":320000}]}}}""");
+            }
+        }
         if (path.Contains("/x/frontend/finger/spi"))
         {
             return new HttpResponseMessage(System.Net.HttpStatusCode.OK)

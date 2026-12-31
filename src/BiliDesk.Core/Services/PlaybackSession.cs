@@ -12,7 +12,8 @@ public sealed record PlaybackDescriptor(string title, string videoUrl, string? a
     List<string>? playerBarCenterItems = null, List<string>? playerBarRightItems = null,
     bool playerBarShowCenterLabels = true, string playerUiStyle = "web",
     List<string>? classicBarItems = null, bool classicBarShowLabels = true, string author = "",
-    List<SubtitleCuePayload>? localSubtitles = null, DanmakuPayload? localDanmaku = null)
+    List<SubtitleCuePayload>? localSubtitles = null, DanmakuPayload? localDanmaku = null,
+    float fastForwardRate = Helpers.FastForwardSpeedPolicy.Default)
 {
     public PlaybackDescriptor WithPlayerBar()
     {
@@ -20,6 +21,7 @@ public sealed record PlaybackDescriptor(string title, string videoUrl, string? a
         var (center, right) = PlayerBarDefaults.Sanitize(settings.PlayerBarCenterItems, settings.PlayerBarRightItems);
         return this with
         {
+            fastForwardRate = settings.FastForwardRate,
             playerUiStyle = settings.PlayerUiStyle,
             classicBarItems = ClassicBarDefaults.Sanitize(settings.ClassicBarItems),
             classicBarShowLabels = settings.ClassicBarShowLabels,
@@ -55,6 +57,7 @@ public sealed class PlaybackSession
     private readonly Func<long,long,long,Task>? report;
     private string? completedSeasonBvid;
     private readonly Func<string,long,int,Task<PlaybackDescriptor>>? qualityResolver;
+    private ApiClient? AudioApi { get; init; }
     private string? lastCloudReportKey;
     private long lastCloudReportPos = -10;
 
@@ -104,7 +107,7 @@ public sealed class PlaybackSession
             (bvid,cid) => Resolve(bvid,cid,selected),
             async bvid => { var r = await api.GetSeasonAsync(bvid); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取合集失败"); return r.data; },
             folderId.HasValue ? async pn => { var r = await api.GetFavResourcesAsync(folderId.Value,pn); if (!r.ok) throw new InvalidOperationException(r.err ?? "读取收藏夹失败"); return new FavoritePage(r.items ?? new(),r.hasMore); } : null,
-            folderTitle ?? "播放列表",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },ChangeQuality, initialQueue);
+            folderTitle ?? "播放列表",async (aid,cid,position) => { if (SettingsStore.Instance.MacReportCloudHistory) await api.ReportHistoryAsync(aid,cid,position); },ChangeQuality, initialQueue) { AudioApi = api };
     }
 
     public async Task<PlaybackDescriptor> SwitchAudioModeAsync(string bvid, long reportedCid, bool audioOnly, long position)
@@ -116,6 +119,12 @@ public sealed class PlaybackSession
             if (current is null || current.Bvid != bvid || cid != reportedCid) throw new InvalidOperationException("播放已切换，请重试");
             var value = await resolve(bvid, cid);
             int duration = current.Pages.FirstOrDefault(p => p.Cid == cid)?.DurationSec ?? current.DurationSec;
+            // ≤720P 通常是 durl 合流；只有主动切换听视频才额外请求 DASH。
+            if (audioOnly && string.IsNullOrWhiteSpace(value.audioUrl) && AudioApi is not null)
+            {
+                var track = await AudioApi.GetAudioOnlyUrlAsync(bvid, cid);
+                value = value with { audioUrl = track.audioUrl, audioBackupUrls = track.audioBackupUrls };
+            }
             if (audioOnly && !string.IsNullOrWhiteSpace(value.audioUrl))
             {
                 return value with
@@ -124,6 +133,7 @@ public sealed class PlaybackSession
                     videoUrl = value.audioUrl!,
                     audioUrl = null,
                     backupUrls = value.audioBackupUrls,
+                    audioBackupUrls = null, // 已转为主流的备选，重试时不能再挂一次音轨。
                     progressiveUrl = null,
                     autoAdvance = inQueue || current.Pages.Count > 1,
                     navigationLabel = Label,
@@ -572,6 +582,10 @@ public sealed class PlaybackBridge : IDisposable
                     result = new { enabled = false, bvid = state.currentBvid, cid = state.currentCid, segments = Array.Empty<object>() };
                 }
             }
+            else if (r.HttpMethod == "GET" && r.Url?.AbsolutePath == "/fast-forward-rate")
+            {
+                result = SettingsStore.Instance.FastForwardRate;
+            }
             else if (r.HttpMethod == "POST" && r.Url?.AbsolutePath == "/volume") {
                 if (r.ContentLength64 < 0 || r.ContentLength64 > 512) throw new ArgumentException("音量请求长度错误");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token); timeout.CancelAfter(TimeSpan.FromSeconds(3));
@@ -840,7 +854,9 @@ public sealed class PlaybackBridge : IDisposable
                     bool favOk = false;
                     if (favFoldersTask.Result.ok && favFoldersTask.Result.folders is { Count: > 0 } folders)
                     {
-                        var defaultFolder = folders[0];
+                        var defaultFolder = folders.FirstOrDefault(f => f.HasVideo)
+                            ?? folders.FirstOrDefault(f => f.Title.Contains("默认", StringComparison.Ordinal))
+                            ?? folders[0];
                         if (defaultFolder.HasVideo) favOk = true;
                         else
                         {

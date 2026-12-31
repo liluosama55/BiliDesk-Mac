@@ -6,6 +6,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using BiliDesk.Helpers;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
@@ -912,7 +913,17 @@ public sealed partial class FeaturePages
         var identity = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { avBorder, leftInfo } };
         var profileGrid = new WrapPanel { ItemSpacing = 24, LineSpacing = 12, Children = { identity, statsPanel, actionCol } };
         var strip = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
-        void Tile(string label, string section)
+        var configuredPage = MineSectionPreference.Normalize(SettingsStore.Instance.MineDefaultPage);
+        var selectedPage = configuredPage;
+        var tiles = new Dictionary<string, Button>();
+        var listHeader = Text(MineSectionPreference.LabelOf(selectedPage), 17, true);
+        var wall = new CardWallPanel { MinCardWidth = 195, ColumnGap = 14, RowGap = 14 };
+        var spinner = new LoadingRing(26) { HorizontalAlignment = HorizontalAlignment.Center };
+        int request = 0;
+        bool loading = false;
+        string? signature = null;
+
+        void Tile(string label, string section, string? page = null)
         {
             var tile = new Button { Content = label, Padding = new Thickness(14, 8), CornerRadius = new CornerRadius(9) };
             if (!SettingsStore.Instance.MacReduceMotion)
@@ -925,25 +936,39 @@ public sealed partial class FeaturePages
                 tile.PointerEntered += (_, _) => tile.Opacity = 1;
                 tile.PointerExited += (_, _) => tile.Opacity = .84;
             }
+            if (page is not null) tiles.Add(page, tile);
             tile.Click += async (_, _) =>
             {
-                if (section == "评论记录") openEmbedded?.Invoke(section, CommentRecords());
+                if (page is not null && page != selectedPage)
+                {
+                    selectedPage = page;
+                    await LoadSection(silent: false);
+                }
+                else if (section == "评论记录") openEmbedded?.Invoke(section, CommentRecords());
                 else if (navigateSection != null) await navigateSection(section, null, null);
             };
             strip.Children.Add(tile);
         }
-        Tile("观看历史", "历史");
-        Tile("我的收藏", "收藏");
-        Tile("稍后再看", "稍后再看");
+        Tile("观看记录", "历史", MineSectionPreference.History);
+        Tile("我的收藏", "收藏", MineSectionPreference.Folders);
+        Tile("稍后再看", "稍后再看", MineSectionPreference.WatchLater);
         Tile("下载与离线", "下载");
         Tile("评论记录", "评论记录");
         Tile("订阅合集", "订阅合集");
         root.Children.Add(CardBorder(new StackPanel { Spacing = 16, Children = { profileGrid, strip } }, new Thickness(20, 18)));
 
-        var favHeader = Text("我的收藏", 17, true);
-        favHeader.VerticalAlignment = VerticalAlignment.Center;
+        listHeader.VerticalAlignment = VerticalAlignment.Center;
         var all = new Button { Content = "查看全部" };
-        all.Click += async (_, _) => { if (navigateSection != null) await navigateSection("收藏", null, null); };
+        all.Click += async (_, _) =>
+        {
+            var destination = selectedPage switch
+            {
+                MineSectionPreference.History => "历史",
+                MineSectionPreference.WatchLater => "稍后再看",
+                _ => "收藏"
+            };
+            if (navigateSection != null) await navigateSection(destination, null, null);
+        };
         var header = new DockPanel();
         var privacy = IncognitoButton();
         DockPanel.SetDock(privacy, Dock.Right);
@@ -951,32 +976,19 @@ public sealed partial class FeaturePages
         all.Margin = new Thickness(0, 0, 8, 0);
         header.Children.Add(privacy);
         header.Children.Add(all);
-        header.Children.Add(favHeader);
-        var favWall = new CardWallPanel { MinCardWidth = 195, ColumnGap = 14, RowGap = 14 };
-        var spinner = new LoadingRing(26) { HorizontalAlignment = HorizontalAlignment.Center };
+        header.Children.Add(listHeader);
         root.Children.Add(header);
         root.Children.Add(spinner);
-        root.Children.Add(favWall);
+        root.Children.Add(wall);
 
-        string lastFoldersSignature = "";
-        bool initialMineLoaded = false;
-        bool mineLoading = false;
-
-        async Task LoadAll(bool silent = false)
+        async Task LoadProfile(PageScope localScope)
         {
-            if (mineLoading) return;
-            mineLoading = true;
-            var localScope = scope;
-            if (!silent) spinner.IsActive = true;
             try
             {
                 var uTask = api.GetUserStateAsync();
                 var stTask = api.GetUserNavStatAsync();
-                var favTask = api.GetFavFoldersAsync();
-                var coversTask = api.GetFavFoldersFullAsync();
-                await Task.WhenAll(uTask, stTask, favTask, coversTask);
+                await Task.WhenAll(uTask, stTask);
                 if (!localScope.Active) return;
-
                 if (uTask.Result.ok && uTask.Result.data is { } u)
                 {
                     nameLbl.Text = u.Name;
@@ -996,91 +1008,159 @@ public sealed partial class FeaturePages
                     statFan.Text = FormatCount(st.follower);
                 }
 
-                var covers = coversTask.Result.folders ?? new();
-                var folders = (favTask.Result.folders ?? covers).Where(f => f.Id > 0).ToList();
-                if (!favTask.Result.ok && !coversTask.Result.ok)
-                {
-                    if (!silent || favWall.Children.Count == 0)
-                    {
-                        favWall.Children.Clear();
-                        favWall.Children.Add(CardBorder(Text(favTask.Result.err ?? "收藏夹加载失败")));
-                    }
-                }
-                else
-                {
-                    favHeader.Text = $"我的收藏 ({folders.Count})";
-                    string sig = string.Join("||", folders.Select(f =>
-                    {
-                        var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
-                        return $"{f.Id}:{f.Title}:{f.MediaCount}:{f.PrivacyText}:{coverUrl}";
-                    }));
-                    if (silent && sig == lastFoldersSignature && (folders.Count > 0) == (favWall.Children.Count > 0))
-                        return;
-                    lastFoldersSignature = sig;
-
-                    favWall.Children.Clear();
-                    if (folders.Count == 0) favWall.Children.Add(CardBorder(Text("还没有收藏夹。打开喜欢的视频，点击「收藏」创建你的第一个收藏夹。")));
-                    foreach (var folder in folders)
-                    {
-                        var f = folder;
-                        var cov = new Image { Height = 108, Stretch = Stretch.UniformToFill };
-                        var covGrid = new Grid { Height = 108, ClipToBounds = true };
-                        covGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
-                        covGrid.Children.Add(cov);
-                        var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
-                        if (!string.IsNullOrWhiteSpace(coverUrl)) _ = LoadCoverAsync(coverUrl, cov, scope, 320);
-
-                        var countBadge = new Border
-                        {
-                            Background = Brush.Parse("#B812151E"), CornerRadius = new CornerRadius(5),
-                            Padding = new Thickness(6, 2), Margin = new Thickness(7),
-                            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-                            Child = new TextBlock { Text = $"📁  {f.MediaCount} 个视频", Foreground = Brushes.White, FontSize = 11 }
-                        };
-                        covGrid.Children.Add(countBadge);
-
-                        var cardBody = new StackPanel();
-                        cardBody.Children.Add(new Border { CornerRadius = new CornerRadius(9), ClipToBounds = true, Child = covGrid });
-                        var fTitle = Text(f.Title, 13.5, true);
-                        fTitle.MaxLines = 1; fTitle.TextTrimming = TextTrimming.CharacterEllipsis;
-                        fTitle.Margin = new Thickness(2, 7, 2, 0);
-                        cardBody.Children.Add(fTitle);
-                        cardBody.Children.Add(Text(f.PrivacyText, 11.5));
-
-                        var cardBtn = new Button
-                        {
-                            Content = cardBody,
-                            HorizontalAlignment = HorizontalAlignment.Stretch,
-                            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                            Padding = new Thickness(0)
-                        };
-                        cardBtn.Classes.Add("video-card");
-                        cardBtn.Click += async (_, _) =>
-                        {
-                            if (navigateSection is not null) await navigateSection("收藏", f.Id, f.Title);
-                        };
-                        favWall.Children.Add(cardBtn);
-                    }
-                }
-                initialMineLoaded = true;
             }
-            catch (Exception ex) { if (!silent && localScope.Active) nameLbl.Text = ex.Message; }
-            finally { if (!silent) spinner.IsActive = false; mineLoading = false; }
+            catch (Exception ex)
+            {
+                if (localScope.Active && !lvBadge.IsVisible) nameLbl.Text = ex.Message;
+            }
         }
 
-        _ = LoadAll(silent: false);
-        var scroller = new ScrollViewer { Content = root, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
-        scroller.Tag = (Func<Task>)(() =>
+        async Task LoadSection(bool silent)
+        {
+            var epoch = ++request;
+            var page = selectedPage;
+            var title = MineSectionPreference.LabelOf(page);
+            var localScope = scope;
+            bool Current() => localScope.Active && epoch == request;
+            loading = true;
+            spinner.IsActive = !silent;
+            if (!silent)
+            {
+                signature = null;
+                listHeader.Text = title;
+                wall.Children.Clear();
+                foreach (var (key, tile) in tiles) tile.Classes.Set("accent-btn", key == page);
+            }
+            try
+            {
+                if (page != MineSectionPreference.Folders)
+                {
+                    (bool ok, string? err, List<VideoItem>? items) result;
+                    if (page == MineSectionPreference.History)
+                        result = await api.GetCloudHistoryAsync(1);
+                    else
+                    {
+                        var later = await api.GetWatchLaterAsync();
+                        result = (later.ok, later.err, later.items);
+                    }
+                    if (!Current()) return;
+                    if (!result.ok || result.items == null) throw new InvalidOperationException(result.err ?? $"{title}加载失败");
+                    var videos = result.items.Where(v => !string.IsNullOrWhiteSpace(v.Bvid))
+                        .DistinctBy(v => v.Bvid).Take(30).ToList();
+                    var videoSignature = string.Join("||", videos.Select(v =>
+                        $"{v.Bvid}:{v.Title}:{v.Author}:{v.Cover}:{v.ProgressSec}:{v.DurationSec}:{v.ViewTimeText}"));
+                    if (silent && signature == videoSignature) return;
+                    signature = videoSignature;
+                    listHeader.Text = $"{title} ({videos.Count})";
+                    wall.Children.Clear();
+                    if (videos.Count == 0) wall.Children.Add(CardBorder(Text($"暂无{title}")));
+                    var actions = MakeCardActions();
+                    foreach (var video in videos)
+                        wall.Children.Add(new VideoCardControl(video, actions, localScope.Cancel.Token));
+                    return;
+                }
+
+                var favTask = api.GetFavFoldersAsync();
+                var coversTask = api.GetFavFoldersFullAsync();
+                await Task.WhenAll(favTask, coversTask);
+                if (!Current()) return;
+                if (!favTask.Result.ok && !coversTask.Result.ok)
+                    throw new InvalidOperationException(favTask.Result.err ?? "收藏夹加载失败");
+                var covers = coversTask.Result.folders ?? new();
+                var folders = (favTask.Result.folders ?? covers).Where(f => f.Id > 0).ToList();
+                listHeader.Text = $"我的收藏 ({folders.Count})";
+                string sig = string.Join("||", folders.Select(f =>
+                {
+                    var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
+                    return $"{f.Id}:{f.Title}:{f.MediaCount}:{f.PrivacyText}:{coverUrl}";
+                }));
+                if (silent && signature == sig) return;
+                signature = sig;
+
+                wall.Children.Clear();
+                if (folders.Count == 0) wall.Children.Add(CardBorder(Text("还没有收藏夹。打开喜欢的视频，点击「收藏」创建你的第一个收藏夹。")));
+                foreach (var folder in folders)
+                {
+                    var f = folder;
+                    var cov = new Image { Height = 108, Stretch = Stretch.UniformToFill };
+                    var covGrid = new Grid { Height = 108, ClipToBounds = true };
+                    covGrid[!Grid.BackgroundProperty] = new DynamicResourceExtension("PlaceholderBrush");
+                    covGrid.Children.Add(cov);
+                    var coverUrl = string.IsNullOrWhiteSpace(f.Cover) ? covers.FirstOrDefault(c => c.Id == f.Id)?.Cover : f.Cover;
+                    if (!string.IsNullOrWhiteSpace(coverUrl)) _ = LoadCoverAsync(coverUrl, cov, localScope, 320);
+
+                    var countBadge = new Border
+                    {
+                        Background = Brush.Parse("#B812151E"), CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(6, 2), Margin = new Thickness(7),
+                        HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+                        Child = new TextBlock { Text = $"📁  {f.MediaCount} 个视频", Foreground = Brushes.White, FontSize = 11 }
+                    };
+                    covGrid.Children.Add(countBadge);
+
+                    var cardBody = new StackPanel();
+                    cardBody.Children.Add(new Border { CornerRadius = new CornerRadius(9), ClipToBounds = true, Child = covGrid });
+                    var fTitle = Text(f.Title, 13.5, true);
+                    fTitle.MaxLines = 1; fTitle.TextTrimming = TextTrimming.CharacterEllipsis;
+                    fTitle.Margin = new Thickness(2, 7, 2, 0);
+                    cardBody.Children.Add(fTitle);
+                    cardBody.Children.Add(Text(f.PrivacyText, 11.5));
+
+                    var cardBtn = new Button
+                    {
+                        Content = cardBody,
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                        Padding = new Thickness(0)
+                    };
+                    cardBtn.Classes.Add("video-card");
+                    cardBtn.Click += async (_, _) =>
+                    {
+                        if (navigateSection is not null) await navigateSection("收藏", f.Id, f.Title);
+                    };
+                    wall.Children.Add(cardBtn);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Current() && !silent)
+                {
+                    signature = null;
+                    wall.Children.Clear();
+                    wall.Children.Add(CardBorder(Text(ex.Message)));
+                }
+            }
+            finally
+            {
+                if (Current()) { spinner.IsActive = false; loading = false; }
+            }
+        }
+
+        Task RefreshMine()
         {
             if (!scope.Active) scope = new PageScope();
-            return LoadAll(silent: initialMineLoaded);
-        });
-        scroller.AttachedToVisualTree += (_, _) =>
+            var preference = MineSectionPreference.Normalize(SettingsStore.Instance.MineDefaultPage);
+            if (configuredPage != preference)
+            {
+                configuredPage = selectedPage = preference;
+                signature = null;
+            }
+            else if (loading) return Task.CompletedTask;
+            return Task.WhenAll(LoadProfile(scope), LoadSection(silent: signature is not null));
+        }
+
+        var scroller = new ScrollViewer
         {
-            if (!scope.Active) scope = new PageScope();
-            _ = LoadAll(silent: initialMineLoaded);
+            Content = root, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Tag = (Func<Task>)RefreshMine
         };
-        scroller.DetachedFromVisualTree += (_, _) => { scope.Active = false; scope.Cancel.Cancel(); };
+        scroller.AttachedToVisualTree += (_, _) => _ = RefreshMine();
+        scroller.DetachedFromVisualTree += (_, _) =>
+        {
+            scope.Active = false;
+            scope.Cancel.Cancel();
+            loading = false;
+        };
         return scroller;
     }
 

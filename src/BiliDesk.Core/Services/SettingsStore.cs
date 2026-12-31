@@ -59,8 +59,22 @@ public sealed class SettingsStore : AppSettings
         }
     }
 
+    public void SetFastForwardRate(float value)
+    {
+        FastForwardRate = Helpers.FastForwardSpeedPolicy.Normalize(value);
+        Save();
+    }
+
+    public void SetMineDefaultPage(string? value)
+    {
+        MineDefaultPage = Helpers.MineSectionPreference.Normalize(value);
+        Save();
+    }
+
     public void Sanitize()
     {
+        FastForwardRate = Helpers.FastForwardSpeedPolicy.Normalize(FastForwardRate);
+        MineDefaultPage = Helpers.MineSectionPreference.Normalize(MineDefaultPage);
         if (!Enum.IsDefined(ImageViewerTheme)) ImageViewerTheme = ImageViewerThemeMode.FollowTheme;
         if (DownloadSaveFormat is not ("split" or "audio" or "cover")) DownloadSaveFormat = "mp4";
         if (SkeletonAnimationMode is not ("always" or "never")) SkeletonAnimationMode = "follow";

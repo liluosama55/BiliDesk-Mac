@@ -5,15 +5,13 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using BiliDesk.Helpers;
 using BiliDesk.Models;
 using BiliDesk.Services;
 
 namespace BiliDesk.Mac;
 
-/// <summary>
-/// Embedded 4-tab Settings view matching upstream SettingsPage (通用 / 播放与弹幕 / 数据与缓存 / 关于与更新)
-/// with instant-apply controls, accent presets + system follow, CardColumns, and CDN speed test.
-/// </summary>
+/// <summary>Searchable macOS settings. Each category owns its live settings controls.</summary>
 public sealed class SettingsView : Grid
 {
     private readonly ApiClient _api;
@@ -31,14 +29,16 @@ public sealed class SettingsView : Grid
         RowDefinitions = new RowDefinitions("Auto,*");
         Margin = new Thickness(0, 4, 0, 12);
 
-        var headerGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(0, 0, 16, 14) };
-        var tabBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var header = new StackPanel { Spacing = 10, Margin = new Thickness(0, 0, 16, 12) };
+        var actions = new WrapPanel { ItemSpacing = 8, LineSpacing = 6 };
+        var search = new TextBox { Watermark = "搜索设置、说明或分类", Width = 245 };
+        actions.Children.Add(search);
+        var clear = new Button { Content = "清除", IsVisible = false };
+        clear.Click += (_, _) => { search.Text = ""; search.Focus(); };
+        actions.Children.Add(clear);
         var topFeedbackBtn = new Button { Content = "问题反馈", Padding = new Thickness(14, 7), VerticalAlignment = VerticalAlignment.Center };
         topFeedbackBtn.Classes.Add("glass-chip");
         topFeedbackBtn.Click += (_, _) => MacStatusItem.OpenFeedback();
-        headerGrid.Children.Add(tabBar);
-        SetColumn(topFeedbackBtn, 1);
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         if (accounts != null)
         {
             var switcher = new Button { Content = "切换账号 / 添加账号" };
@@ -46,46 +46,96 @@ public sealed class SettingsView : Grid
             actions.Children.Add(switcher);
         }
         actions.Children.Add(topFeedbackBtn);
-        SetColumn(actions, 1);
-        headerGrid.Children.Add(actions);
+        var nav = new WrapPanel { ItemSpacing = 6, LineSpacing = 6 };
+        header.Children.Add(actions);
+        header.Children.Add(nav);
+        Children.Add(header);
 
-        var contentHost = new ContentControl();
-        var tabs = new List<(string Title, Func<Control> Builder, Button Btn)>();
-
-        void SelectTab(int index)
+        var pages = new StackPanel();
+        var empty = Label("没有匹配的设置，请换个关键词。");
+        pages.Children.Add(empty);
+        var scroll = new ScrollViewer
         {
-            for (int i = 0; i < tabs.Count; i++)
+            Content = pages,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
+        };
+        SetRow(scroll, 1);
+        Children.Add(scroll);
+        var categories = new List<(string Title, Button Button, StackPanel Page)>();
+        int selected = 0;
+
+        void Select(int index)
+        {
+            selected = index;
+            for (int i = 0; i < categories.Count; i++)
             {
-                bool active = i == index;
-                tabs[i].Btn.Classes.Set("accent-btn", active);
-                if (!active) tabs[i].Btn.Classes.Add("glass-chip");
-                else tabs[i].Btn.Classes.Remove("glass-chip");
+                var (_, button, page) = categories[i];
+                button.Classes.Set("accent-btn", i == index);
+                button.Classes.Set("glass-chip", i != index);
+                page.IsVisible = i == index;
             }
-            contentHost.Content = new ScrollViewer
-            {
-                Content = tabs[index].Builder(),
-                HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled
-            };
+            empty.IsVisible = index < 0;
+            scroll.Offset = default;
         }
 
-        void AddTab(string title, Func<Control> builder)
+        void Add(string title, StackPanel page)
         {
-            int idx = tabs.Count;
-            var btn = new Button { Content = title, Padding = new Thickness(16, 7) };
-            btn.Click += (_, _) => SelectTab(idx);
-            tabs.Add((title, builder, btn));
-            tabBar.Children.Add(btn);
+            var index = categories.Count;
+            var button = new Button { Content = title, Padding = new Thickness(12, 6), CornerRadius = new CornerRadius(16) };
+            button.Click += (_, _) => Select(index);
+            categories.Add((title, button, page));
+            nav.Children.Add(button);
+            pages.Children.Add(page);
         }
 
-        AddTab("通用与外观", BuildGeneralTab);
-        AddTab("播放与弹幕", BuildPlaybackTab);
-        AddTab("数据与缓存", BuildDataTab);
-        AddTab("关于与更新", BuildAboutTab);
+        Add("外观与显示", BuildAppearance());
+        Add("常规与行为", BuildGeneral());
+        Add("播放与画质", BuildPlayback());
+        Add("弹幕与跳过", BuildDanmaku());
+        Add("网络与解码", BuildNetwork());
+        Add("快捷键", BuildShortcuts());
+        Add("下载与缓存", BuildDownloads());
+        Add("关于与诊断", BuildAbout());
+        Select(0);
 
-        Children.Add(headerGrid);
-        SetRow(contentHost, 1);
-        Children.Add(contentHost);
-        SelectTab(0);
+        search.TextChanged += (_, _) =>
+        {
+            var term = search.Text?.Trim() ?? "";
+            clear.IsVisible = term.Length > 0;
+            bool Match(string? text) => text?.Contains(term, StringComparison.OrdinalIgnoreCase) == true;
+            foreach (var (title, button, page) in categories)
+            {
+                foreach (var card in page.Children.OfType<Border>())
+                {
+                    if (card.Child is not StackPanel rows) continue;
+                    var all = Match(title) || Match(((TextBlock)rows.Children[0]).Text);
+                    foreach (var row in rows.Children.Skip(1))
+                        row.IsVisible = all || Match(SearchText(row));
+                    card.IsVisible = rows.Children.Skip(1).Any(row => row.IsVisible);
+                }
+                button.IsEnabled = page.Children.Any(card => card.IsVisible);
+            }
+            Select(selected >= 0 && categories[selected].Button.IsEnabled
+                ? selected : categories.FindIndex(c => c.Button.IsEnabled));
+        };
+    }
+
+    // Index captions and descriptions, never editable values such as paths or block lists.
+    private static string SearchText(Control control) => control switch
+    {
+        TextBlock text => text.Text ?? "",
+        ContentControl { Content: string label } => label,
+        ContentControl { Content: Control child } => SearchText(child),
+        Border { Child: Control child } => SearchText(child),
+        Panel panel => string.Join(" ", panel.Children.Select(SearchText)),
+        _ => ""
+    };
+
+    private static StackPanel Group(params Control[] controls)
+    {
+        var group = new StackPanel { Spacing = 8 };
+        foreach (var control in controls) group.Children.Add(control);
+        return group;
     }
 
     private Window? OwnerWindow => TopLevel.GetTopLevel(this) as Window;
@@ -131,10 +181,20 @@ public sealed class SettingsView : Grid
         grid.Children.Add(left);
         SetColumn(control, 1);
         grid.Children.Add(control);
+        grid.RowDefinitions = new RowDefinitions("Auto,Auto");
+        grid.SizeChanged += (_, e) =>
+        {
+            bool compact = e.NewSize.Width < 540;
+            SetRow(control, compact ? 1 : 0);
+            SetColumn(control, compact ? 0 : 1);
+            SetColumnSpan(control, compact ? 2 : 1);
+            SetColumnSpan(left, compact ? 2 : 1);
+            grid.RowSpacing = compact ? 6 : 0;
+        };
         return grid;
     }
 
-    private Control BuildGeneralTab()
+    private StackPanel BuildAppearance()
     {
         var s = SettingsStore.Instance;
         var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
@@ -268,7 +328,7 @@ public sealed class SettingsView : Grid
             btn.Click += (_, _) => ApplyAccent(val);
             swatchWrap.Children.Add(btn);
         }
-        var hexRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var hexRow = new WrapPanel { ItemSpacing = 8, LineSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
         var applyHex = new Button { Content = "应用色值" };
         applyHex.Click += (_, _) =>
         {
@@ -391,10 +451,10 @@ public sealed class SettingsView : Grid
         resetFontBtn.Click += (_, _) => ApplyFontChoice("", notify: true);
 
         var fontRow = new StackPanel { Spacing = 8 };
-        var fontPickerLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var fontPickerLine = new WrapPanel { ItemSpacing = 8, LineSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
         fontPickerLine.Children.Add(fontCombo);
         fontPickerLine.Children.Add(resetFontBtn);
-        var fontCustomLine = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var fontCustomLine = new WrapPanel { ItemSpacing = 8, LineSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
         fontCustomLine.Children.Add(fontBox);
         fontCustomLine.Children.Add(applyFontBtn);
         fontRow.Children.Add(fontPickerLine);
@@ -403,7 +463,7 @@ public sealed class SettingsView : Grid
         // Text line height presets + live preview
         var lhPresets = new (int Pct, string Name)[] { (90, "紧凑 90%"), (100, "标准 100%"), (115, "宽松 115%"), (130, "舒展 130%") };
         var lhButtons = new List<(int Pct, Button Btn)>();
-        var lhRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var lhRow = new WrapPanel { ItemSpacing = 6, LineSpacing = 6, MaxWidth = 380 };
         var lhPreviewText = new TextBlock
         {
             Text = "行距实时预览：BiliDesk for Mac 专注纯净、流畅的 B 站桌面端观影与评论阅读体验。切换上方档位可立即查看多行评论、私信与简介文本的行间距变化。",
@@ -466,37 +526,36 @@ public sealed class SettingsView : Grid
             SettingRow("图片查看器主题", "图片预览窗口也可随时切换", imageTheme),
             SettingRow("卡片列数", "控制首页、分区、历史、收藏等视频墙的每行列数", colCombo),
             SettingRow("界面缩放", "80–150%，与系统 Retina 缩放独立", uiRow),
-            SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
-            lhPreviewCard,
+            Group(SettingRow("文字行距", "独立调节评论、私信与简介等正文的阅读行距，即时生效", lhRow),
+                lhPreviewCard),
             SettingRow("自定义字体", "选择系统已安装字体或手动输入字体名称，实时生效", fontRow),
             SettingRow("封面悬停预览", "鼠标停留在视频封面上时自动预览，左右移动可浏览不同画面", hoverPreview),
             SettingRow("减少动画", "关闭应用页面与卡片过渡动画，保留系统窗口动画", reduceMotion),
-            Label("主题强调色（支持预设、跟随系统或自定义 HEX）", 13.5, true),
-            accentRow));
+            Group(Label("主题强调色（HSV 调色盘、预设、跟随系统或自定义 HEX）", 13.5, true), accentRow)));
+        return root;
+    }
 
-        // Tray
+    private StackPanel BuildGeneral()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
+
+        string[] minePages = [MineSectionPreference.Folders, MineSectionPreference.History, MineSectionPreference.WatchLater];
+        var mine = new ComboBox
+        {
+            ItemsSource = minePages.Select(MineSectionPreference.LabelOf).ToArray(),
+            SelectedIndex = Array.IndexOf(minePages, s.MineDefaultPage), MinWidth = 150
+        };
+        mine.SelectionChanged += (_, _) =>
+        {
+            if (mine.SelectedIndex >= 0) s.SetMineDefaultPage(minePages[mine.SelectedIndex]);
+        };
+
         var record = new ToggleSwitch { IsChecked = s.RecordComments };
         record.IsCheckedChanged += (_, _) => { s.RecordComments = record.IsChecked == true; s.Save(); };
-        root.Children.Add(SectionCard("常规 / 隐私",
+        root.Children.Add(SectionCard("常规与隐私",
+            SettingRow("「我的」默认展示", "在资料卡下方显示我的收藏、观看记录或稍后再看", mine),
             SettingRow("记录评论", "本地保存自己发表的评论与回复，可在「我的 → 评论记录」查看", record)));
-
-        var pageNav = new ToggleSwitch { IsChecked = s.EnableMouseSideKeyPageNav };
-        pageNav.IsCheckedChanged += (_, _) => { s.EnableMouseSideKeyPageNav = pageNav.IsChecked == true; s.Save(); };
-        var sideKeys = new ToggleSwitch { IsChecked = s.EnableMouseSideKeys };
-        var mapping = new ComboBox { ItemsSource = new[] { "XButton1 返回 · XButton2 前进", "XButton2 返回 · XButton1 前进" },
-            SelectedIndex = s.MouseBackButton == "XButton1" ? 0 : 1, IsEnabled = s.EnableMouseSideKeys };
-        sideKeys.IsCheckedChanged += (_, _) => { mapping.IsEnabled = s.EnableMouseSideKeys = sideKeys.IsChecked == true; s.Save(); };
-        mapping.SelectionChanged += (_, _) =>
-        {
-            if (mapping.SelectedIndex < 0) return;
-            s.MouseBackButton = mapping.SelectedIndex == 0 ? "XButton1" : "XButton2";
-            s.MouseForwardButton = mapping.SelectedIndex == 0 ? "XButton2" : "XButton1";
-            s.Save();
-        };
-        root.Children.Add(SectionCard("快捷键 · 鼠标侧键",
-            SettingRow("启用鼠标侧键", "在图片预览和动态评论窗口中，任一侧键均可关闭窗口", sideKeys),
-            SettingRow("页面翻页", "关闭后返回侧键仅关闭弹层/返回上一级，前进侧键停用", pageNav),
-            SettingRow("主窗口导航", null, mapping)));
 
         var closeToTray = new ToggleSwitch { IsEnabled = _minimizeToTray is not null, IsChecked = s.CloseToTray, OnContent = "开", OffContent = "关" };
         closeToTray.IsCheckedChanged += (_, _) => { s.CloseToTray = closeToTray.IsChecked == true; s.Save(); };
@@ -514,10 +573,21 @@ public sealed class SettingsView : Grid
         return root;
     }
 
-    private Control BuildPlaybackTab()
+    private StackPanel BuildPlayback()
     {
         var s = SettingsStore.Instance;
         var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
+
+        var rates = FastForwardSpeedPolicy.Presets.ToArray();
+        var hold = new ComboBox
+        {
+            ItemsSource = rates.Select(FastForwardSpeedPolicy.LabelOf).ToArray(),
+            SelectedIndex = Array.IndexOf(rates, s.FastForwardRate), MinWidth = 150
+        };
+        hold.SelectionChanged += (_, _) =>
+        {
+            if (hold.SelectedIndex >= 0) s.SetFastForwardRate(rates[hold.SelectedIndex]);
+        };
 
         var qualityCombo = new ComboBox
         {
@@ -603,116 +673,20 @@ public sealed class SettingsView : Grid
             SettingRow("播放器界面风格", "自由切换新版网页端一体化底栏或旧版经典悬浮 HUD，下方自动显示对应专属配置", uiStyleCombo),
             SettingRow("默认画质", "高档画质取决于账号大会员权限及片源支持", qualityCombo),
             SettingRow("免登录 1080P 参数", "未登录时尝试请求 1080P（服务端可能自动降级）", noLogin),
+            SettingRow("默认长按倍速", "长按 → 或视频画面临时快进，松开恢复。常规速度已达到所选档位时自动升档，最高 3×。", hold),
             SettingRow("默认音量", "在播放器内调整音量也会自动同步到这里", volRow),
             SettingRow("悬浮控制栏自动隐藏", "0.5–6.0 秒无操作后隐藏底部控制栏", hideRow),
             SettingRow("打开视频时默认展开评论区", "开启后，每次进入视频播放器时自动打开右侧评论区", autoOpenComments),
             SettingRow("同步观看进度到 B 站云历史", "本地断点续播始终保存，关闭后不再上报云端", cloudHistory)));
 
-        root.Children.Add(webCustomizerCard);
-        root.Children.Add(classicInfoCard);
+        root.Children.Add(SectionCard("播放器底栏自定义", Group(webCustomizerCard, classicInfoCard)));
+        return root;
+    }
 
-        // SponsorBlock (community BiliFlashDrop server)
-        var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };
-        var sbSelected = SponsorBlockService.SplitCsv(s.SponsorBlockCategories);
-        var sbCatWrap = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = s.SponsorBlockEnabled, Margin = new Thickness(0, 4, 0, 0) };
-        foreach (var cat in SponsorCategories.All)
-        {
-            var cb = new CheckBox
-            {
-                Content = cat.Label,
-                IsChecked = sbSelected.Contains(cat.Key),
-                Margin = new Thickness(0, 0, 18, 6),
-                FontSize = 12.5
-            };
-            var catKey = cat.Key;
-            cb.IsCheckedChanged += (_, _) =>
-            {
-                if (cb.IsChecked == true) sbSelected.Add(catKey);
-                else sbSelected.Remove(catKey);
-                s.SponsorBlockCategories = string.Join(",", SponsorCategories.All.Where(c => sbSelected.Contains(c.Key)).Select(c => c.Key));
-                s.Save();
-                s.NotifySponsorBlockChanged();
-            };
-            sbCatWrap.Children.Add(cb);
-        }
-        sbEnabled.IsCheckedChanged += (_, _) =>
-        {
-            s.SponsorBlockEnabled = sbEnabled.IsChecked == true;
-            sbCatWrap.IsEnabled = s.SponsorBlockEnabled;
-            s.Save();
-            s.NotifySponsorBlockChanged();
-        };
-        var sbCatBlock = new StackPanel
-        {
-            Spacing = 4,
-            Children =
-            {
-                Label("跳过类别", 13.5, true),
-                Label("勾选需要自动跳过并在进度条高亮的片段类型", 12),
-                sbCatWrap
-            }
-        };
-        root.Children.Add(SectionCard("SponsorBlock 跳过赞助片段",
-            SettingRow("自动跳过社区标注片段", "开启后向第三方社区节点查询当前视频 BV/CID 的标注区间，不含账号 Cookie；可随时点击提示条撤回", sbEnabled),
-            sbCatBlock));
-
-        // CDN & Speed Test
-        var manualCombo = new ComboBox
-        {
-            ItemsSource = CdnOption.All.Select(c => c.Name).ToArray(),
-            SelectedIndex = Math.Max(0, Array.FindIndex(CdnOption.All, c => c.Id == s.CdnManualId)),
-            MinWidth = 190,
-            IsEnabled = s.CdnMode == CdnSelectMode.Manual
-        };
-        var cdnCombo = new ComboBox { ItemsSource = new[] { "自动测速", "手动指定", "跟随服务端" }, SelectedIndex = (int)s.CdnMode, MinWidth = 150 };
-        cdnCombo.SelectionChanged += (_, _) =>
-        {
-            if (cdnCombo.SelectedIndex < 0) return;
-            s.CdnMode = (CdnSelectMode)Math.Clamp(cdnCombo.SelectedIndex, 0, 2);
-            manualCombo.IsEnabled = s.CdnMode == CdnSelectMode.Manual;
-            s.Save();
-            s.NotifyCdnChanged();
-        };
-        manualCombo.SelectionChanged += (_, _) =>
-        {
-            if (manualCombo.SelectedIndex < 0) return;
-            s.CdnManualId = CdnOption.All[manualCombo.SelectedIndex].Id;
-            s.Save();
-            s.NotifyCdnChanged();
-        };
-        var blockPcdn = new ToggleSwitch { IsChecked = s.BlockPcdn, OnContent = "开", OffContent = "关" };
-        blockPcdn.IsCheckedChanged += (_, _) => { s.BlockPcdn = blockPcdn.IsChecked == true; s.Save(); s.NotifyCdnChanged(); };
-
-        var cdnStatus = Label(string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "点击测速检查各镜像线路下载速度（实时生效）" : CdnService.Instance.LastReport, 12);
-        var testCdnBtn = new Button { Content = "立即测速" };
-        testCdnBtn.Click += async (_, _) =>
-        {
-            testCdnBtn.IsEnabled = false;
-            cdnStatus.Text = "正在获取测试样本并并发测速…";
-            try
-            {
-                CdnService.Instance.InvalidateCache();
-                var pop = await _api.GetPopularAsync(1);
-                var first = pop.items?.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.Bvid));
-                if (first is null) { cdnStatus.Text = "获取测速样本失败，请检查网络连接"; return; }
-                var det = await _api.GetVideoAsync(first.Bvid);
-                if (!det.ok || det.data is null || det.data.Cid <= 0) { cdnStatus.Text = "获取样本视频详情失败"; return; }
-                var sample = await _api.GetCdnSampleUrlsAsync(det.data.Bvid, det.data.Cid, 80);
-                if (sample.Count == 0) { cdnStatus.Text = "未获取到测速线路样本"; return; }
-                await CdnService.Instance.RankAsync(sample);
-                cdnStatus.Text = string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "测速完成" : CdnService.Instance.LastReport;
-                _toast?.Invoke("CDN 测速完成");
-            }
-            catch (Exception ex) { cdnStatus.Text = "测速失败：" + ex.Message; }
-            finally { testCdnBtn.IsEnabled = true; }
-        };
-
-        root.Children.Add(SectionCard("CDN 线路与测速",
-            SettingRow("线路策略", "切换策略会自动清空旧测速缓存，下次起播立即生效", cdnCombo),
-            SettingRow("手动指定节点", "仅在「手动指定」模式下生效", manualCombo),
-            SettingRow("屏蔽 PCDN 节点", "跳过慢速/限流 PCDN，优先官方镜像", blockPcdn),
-            SettingRow("线路测速", null, testCdnBtn),
-            cdnStatus));
+    private StackPanel BuildDanmaku()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
 
         // Danmaku
         var dmEnabled = new ToggleSwitch { IsChecked = s.DanmakuEnabled, OnContent = "开", OffContent = "关" };
@@ -790,13 +764,155 @@ public sealed class SettingsView : Grid
             SettingRow("滚动速度", null, speedCombo),
             SettingRow("弹幕文字效果", null, effect),
             dmFlags,
-            ruleCountLbl,
-            kwBox));
+            Group(ruleCountLbl, kwBox)));
 
+
+        // SponsorBlock (community BiliFlashDrop server)
+        var sbEnabled = new ToggleSwitch { IsChecked = s.SponsorBlockEnabled, OnContent = "开", OffContent = "关" };
+        var sbSelected = SponsorBlockService.SplitCsv(s.SponsorBlockCategories);
+        var sbCatWrap = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Stretch, IsEnabled = s.SponsorBlockEnabled, Margin = new Thickness(0, 4, 0, 0) };
+        foreach (var cat in SponsorCategories.All)
+        {
+            var cb = new CheckBox
+            {
+                Content = cat.Label,
+                IsChecked = sbSelected.Contains(cat.Key),
+                Margin = new Thickness(0, 0, 18, 6),
+                FontSize = 12.5
+            };
+            var catKey = cat.Key;
+            cb.IsCheckedChanged += (_, _) =>
+            {
+                if (cb.IsChecked == true) sbSelected.Add(catKey);
+                else sbSelected.Remove(catKey);
+                s.SponsorBlockCategories = string.Join(",", SponsorCategories.All.Where(c => sbSelected.Contains(c.Key)).Select(c => c.Key));
+                s.Save();
+                s.NotifySponsorBlockChanged();
+            };
+            sbCatWrap.Children.Add(cb);
+        }
+        sbEnabled.IsCheckedChanged += (_, _) =>
+        {
+            s.SponsorBlockEnabled = sbEnabled.IsChecked == true;
+            sbCatWrap.IsEnabled = s.SponsorBlockEnabled;
+            s.Save();
+            s.NotifySponsorBlockChanged();
+        };
+        var sbCatBlock = new StackPanel
+        {
+            Spacing = 4,
+            Children =
+            {
+                Label("跳过类别", 13.5, true),
+                Label("勾选需要自动跳过并在进度条高亮的片段类型", 12),
+                sbCatWrap
+            }
+        };
+        root.Children.Add(SectionCard("SponsorBlock 跳过赞助片段",
+            SettingRow("自动跳过社区标注片段", "开启后向第三方社区节点查询当前视频 BV/CID 的标注区间，不含账号 Cookie；可随时点击提示条撤回", sbEnabled),
+            sbCatBlock));
         return root;
     }
 
-    private Control BuildDataTab()
+    private StackPanel BuildNetwork()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
+
+        // CDN & Speed Test
+        var manualCombo = new ComboBox
+        {
+            ItemsSource = CdnOption.All.Select(c => c.Name).ToArray(),
+            SelectedIndex = Math.Max(0, Array.FindIndex(CdnOption.All, c => c.Id == s.CdnManualId)),
+            MinWidth = 190,
+            IsEnabled = s.CdnMode == CdnSelectMode.Manual
+        };
+        var cdnCombo = new ComboBox { ItemsSource = new[] { "自动测速", "手动指定", "跟随服务端" }, SelectedIndex = (int)s.CdnMode, MinWidth = 150 };
+        cdnCombo.SelectionChanged += (_, _) =>
+        {
+            if (cdnCombo.SelectedIndex < 0) return;
+            s.CdnMode = (CdnSelectMode)Math.Clamp(cdnCombo.SelectedIndex, 0, 2);
+            manualCombo.IsEnabled = s.CdnMode == CdnSelectMode.Manual;
+            s.Save();
+            s.NotifyCdnChanged();
+        };
+        manualCombo.SelectionChanged += (_, _) =>
+        {
+            if (manualCombo.SelectedIndex < 0) return;
+            s.CdnManualId = CdnOption.All[manualCombo.SelectedIndex].Id;
+            s.Save();
+            s.NotifyCdnChanged();
+        };
+        var blockPcdn = new ToggleSwitch { IsChecked = s.BlockPcdn, OnContent = "开", OffContent = "关" };
+        blockPcdn.IsCheckedChanged += (_, _) => { s.BlockPcdn = blockPcdn.IsChecked == true; s.Save(); s.NotifyCdnChanged(); };
+
+        var cdnStatus = Label(string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "点击测速检查各镜像线路下载速度（实时生效）" : CdnService.Instance.LastReport, 12);
+        var testCdnBtn = new Button { Content = "立即测速" };
+        testCdnBtn.Click += async (_, _) =>
+        {
+            testCdnBtn.IsEnabled = false;
+            cdnStatus.Text = "正在获取测试样本并并发测速…";
+            try
+            {
+                CdnService.Instance.InvalidateCache();
+                var pop = await _api.GetPopularAsync(1);
+                var first = pop.items?.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.Bvid));
+                if (first is null) { cdnStatus.Text = "获取测速样本失败，请检查网络连接"; return; }
+                var det = await _api.GetVideoAsync(first.Bvid);
+                if (!det.ok || det.data is null || det.data.Cid <= 0) { cdnStatus.Text = "获取样本视频详情失败"; return; }
+                var sample = await _api.GetCdnSampleUrlsAsync(det.data.Bvid, det.data.Cid, 80);
+                if (sample.Count == 0) { cdnStatus.Text = "未获取到测速线路样本"; return; }
+                await CdnService.Instance.RankAsync(sample);
+                cdnStatus.Text = string.IsNullOrWhiteSpace(CdnService.Instance.LastReport) ? "测速完成" : CdnService.Instance.LastReport;
+                _toast?.Invoke("CDN 测速完成");
+            }
+            catch (Exception ex) { cdnStatus.Text = "测速失败：" + ex.Message; }
+            finally { testCdnBtn.IsEnabled = true; }
+        };
+
+        root.Children.Add(SectionCard("CDN 线路与测速",
+            SettingRow("线路策略", "切换策略会自动清空旧测速缓存，下次起播立即生效", cdnCombo),
+            SettingRow("手动指定节点", "仅在「手动指定」模式下生效", manualCombo),
+            SettingRow("屏蔽 PCDN 节点", "跳过慢速/限流 PCDN，优先官方镜像", blockPcdn),
+            Group(SettingRow("线路测速", null, testCdnBtn), cdnStatus)));
+
+
+        root.Children.Add(SectionCard("解码与兼容性",
+            Label("视频由 macOS AVKit 播放。可用的编码和 HDR 画质取决于片源、设备与系统支持。")));
+        return root;
+    }
+
+    private StackPanel BuildShortcuts()
+    {
+        var s = SettingsStore.Instance;
+        var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
+
+        var pageNav = new ToggleSwitch { IsChecked = s.EnableMouseSideKeyPageNav };
+        pageNav.IsCheckedChanged += (_, _) => { s.EnableMouseSideKeyPageNav = pageNav.IsChecked == true; s.Save(); };
+        var sideKeys = new ToggleSwitch { IsChecked = s.EnableMouseSideKeys };
+        var mapping = new ComboBox { ItemsSource = new[] { "XButton1 返回 · XButton2 前进", "XButton2 返回 · XButton1 前进" },
+            SelectedIndex = s.MouseBackButton == "XButton1" ? 0 : 1, IsEnabled = s.EnableMouseSideKeys };
+        sideKeys.IsCheckedChanged += (_, _) => { mapping.IsEnabled = s.EnableMouseSideKeys = sideKeys.IsChecked == true; s.Save(); };
+        mapping.SelectionChanged += (_, _) =>
+        {
+            if (mapping.SelectedIndex < 0) return;
+            s.MouseBackButton = mapping.SelectedIndex == 0 ? "XButton1" : "XButton2";
+            s.MouseForwardButton = mapping.SelectedIndex == 0 ? "XButton2" : "XButton1";
+            s.Save();
+        };
+        root.Children.Add(SectionCard("快捷键 · 鼠标侧键",
+            SettingRow("启用鼠标侧键", "在图片预览和动态评论窗口中，任一侧键均可关闭窗口", sideKeys),
+            SettingRow("页面翻页", "关闭后返回侧键仅关闭弹层/返回上一级，前进侧键停用", pageNav),
+            SettingRow("主窗口导航", null, mapping)));
+
+        root.Children.Add(SectionCard("播放器快捷键",
+            Label("空格  播放 / 暂停　　← / →  后退 / 前进 5 秒　　长按 →  临时倍速"),
+            Label("↑ / ↓  调节音量　　M  静音　　B  弹幕开关　　D  输入弹幕"),
+            Label("F  全屏　　T  置顶　　C  评论　　I  简介　　L  点赞　　U  UP 主空间")));
+        return root;
+    }
+
+    private StackPanel BuildDownloads()
     {
         var s = SettingsStore.Instance;
         var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
@@ -852,8 +968,7 @@ public sealed class SettingsView : Grid
         root.Children.Add(SectionCard("下载目录与默认保存格式",
             SettingRow("下载保存格式", "合并 MP4 可直接播放；音视频分轨保留原始轨道；也可只下载音频 (.m4a) 或只存封面图", saveFormat),
             saveDm, saveSubs, saveCover,
-            pathBox,
-            dirBtns));
+            Group(Label("下载目录"), pathBox, dirBtns)));
 
         var shortCache = new ToggleSwitch { IsChecked = s.MacShortVideoCache, OnContent = "开", OffContent = "关" };
         shortCache.IsCheckedChanged += (_, _) => { s.MacShortVideoCache = shortCache.IsChecked == true; s.Save(); };
@@ -876,26 +991,11 @@ public sealed class SettingsView : Grid
 
         root.Children.Add(SectionCard("本地缓存",
             SettingRow("3 分钟内短视频后台自动缓存", "总预算 1 GiB、单个 512 MiB、7 天自动淘汰，不阻塞起播", shortCache),
-            cacheStats,
-            cacheBtns));
-
-        var viewLog = new Button { Content = "查看实时日志" };
-        viewLog.Click += (_, _) => ShowLogViewer();
-        var exportLog = new Button { Content = "导出脱敏日志…" };
-        exportLog.Click += async (_, _) => await ExportLogAsync();
-        var openLogDir = new Button { Content = "打开日志目录" };
-        openLogDir.Click += (_, _) => { Directory.CreateDirectory(AppLogger.LogsDir); Process.Start(new ProcessStartInfo("/usr/bin/open", AppLogger.LogsDir) { UseShellExecute = false }); };
-        var logBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
-        logBtns.Children.Add(viewLog); logBtns.Children.Add(exportLog); logBtns.Children.Add(openLogDir);
-
-        root.Children.Add(SectionCard("诊断与排错",
-            Label("所有日志导出均会自动脱敏 Cookie、Token 等敏感凭据。", 12),
-            logBtns));
-
+            Group(cacheStats, cacheBtns)));
         return root;
     }
 
-    private Control BuildAboutTab()
+    private StackPanel BuildAbout()
     {
         var s = SettingsStore.Instance;
         var root = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 16, 24) };
@@ -949,10 +1049,9 @@ public sealed class SettingsView : Grid
             SettingRow("启动后自动匿名检查更新", "仅查询 GitHub Release 列表，不自动下载或执行安装器", autoUpd),
             SettingRow("更新通道", null, chanCombo),
             SettingRow("发布仓库", "仅匹配对应架构的 Mac 安装包", repoBox),
-            SettingRow("检查更新", null, checkBtn),
+            Group(SettingRow("检查更新", null, checkBtn), updateStatus),
             SettingRow("当前版本", null, notes),
-            SettingRow("个性化设置", null, wizard),
-            updateStatus));
+            SettingRow("个性化设置", null, wizard)));
 
         var linkBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
         if (_openAuthorSpace is not null)
@@ -975,6 +1074,19 @@ public sealed class SettingsView : Grid
             Label("本软件为非官方、非商业的第三方开源客户端，与哔哩哔哩官方无任何关联。所有视频、弹幕、评论与直播内容版权均归哔哩哔哩及原作者所有；您的账号凭证仅保存在本机 0600 私有文件中，不会上传到任何第三方服务器。", 12.5),
             linkBtns));
 
+
+        var viewLog = new Button { Content = "查看实时日志" };
+        viewLog.Click += (_, _) => ShowLogViewer();
+        var exportLog = new Button { Content = "导出脱敏日志…" };
+        exportLog.Click += async (_, _) => await ExportLogAsync();
+        var openLogDir = new Button { Content = "打开日志目录" };
+        openLogDir.Click += (_, _) => { Directory.CreateDirectory(AppLogger.LogsDir); Process.Start(new ProcessStartInfo("/usr/bin/open", AppLogger.LogsDir) { UseShellExecute = false }); };
+        var logBtns = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        logBtns.Children.Add(viewLog); logBtns.Children.Add(exportLog); logBtns.Children.Add(openLogDir);
+
+        root.Children.Add(SectionCard("诊断与排错",
+            Label("所有日志导出均会自动脱敏 Cookie、Token 等敏感凭据。", 12),
+            logBtns));
         return root;
     }
 

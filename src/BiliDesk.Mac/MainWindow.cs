@@ -67,7 +67,7 @@ public sealed class MainWindow : Window
     private int searchKindIndex;
     private readonly Dictionary<string, Control> featurePageCache = new(StringComparer.Ordinal);
     private Border? authorNavRail;
-    private readonly Dictionary<string, (Button Btn, TextBlock Label)> authorNavButtons = new();
+    private readonly Dictionary<string, (Button Btn, TextBlock Label, Border Indicator)> authorNavButtons = new();
     private bool authorRailCompact;
     private string lastHomeTab = "热门";
     private Border? partitionScrim;
@@ -1137,8 +1137,15 @@ public sealed class MainWindow : Window
                 CollapseAuthorSearch();
                 await onClick();
             };
-            authorNavButtons[key] = (btn, textBlock);
-            navStack.Children.Add(btn);
+            var indicator = new Border
+            {
+                Width = 3, Height = 26, CornerRadius = new CornerRadius(2),
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false, Opacity = 0
+            };
+            indicator[!Border.BackgroundProperty] = new DynamicResourceExtension("AccentBrush");
+            authorNavButtons[key] = (btn, textBlock, indicator);
+            navStack.Children.Add(new Grid { Children = { btn, indicator } });
         }
 
         const string upstreamWindmillGeom =
@@ -1177,7 +1184,7 @@ public sealed class MainWindow : Window
         {
             authorRailCompact = next;
             authorNavRail.Width = authorRailCompact ? 68 : 96;
-            foreach (var (_, (_, lbl)) in authorNavButtons)
+            foreach (var (_, (_, lbl, _)) in authorNavButtons)
                 lbl.IsVisible = !authorRailCompact;
         }
         if (authorSearchCard is not null)
@@ -1844,9 +1851,28 @@ public sealed class MainWindow : Window
             floatingQuickBar.IsVisible = section is not ("动态" or "消息" or "我的" or "设置" or "关注");
 
         string activeAuthorKey = CurrentAuthorNavKey();
-        foreach (var (key, (btn, lbl)) in authorNavButtons)
+        foreach (var (key, (btn, lbl, indicator)) in authorNavButtons)
         {
             bool active = key == activeAuthorKey;
+            if (SettingsStore.Instance.MacReduceMotion)
+            {
+                btn.Transitions = null;
+                indicator.Transitions = null;
+            }
+            else if (indicator.Transitions is null)
+            {
+                var duration = TimeSpan.FromMilliseconds(150);
+                btn.Transitions = new Avalonia.Animation.Transitions
+                {
+                    new Avalonia.Animation.BrushTransition { Property = TemplatedControl.BackgroundProperty, Duration = duration },
+                    new Avalonia.Animation.BrushTransition { Property = TemplatedControl.ForegroundProperty, Duration = duration }
+                };
+                indicator.Transitions = new Avalonia.Animation.Transitions
+                {
+                    new Avalonia.Animation.DoubleTransition { Property = Visual.OpacityProperty, Duration = duration }
+                };
+            }
+            indicator.Opacity = active ? 1 : 0;
             btn.Background = active ? MacTheme.BrushOf("GlassActiveBackground") : Brushes.Transparent;
             btn.Foreground = MacTheme.BrushOf(active ? "AccentBrush" : "MutedBrush");
             lbl.FontWeight = active ? FontWeight.SemiBold : FontWeight.Normal;
@@ -3465,12 +3491,11 @@ public sealed class MainWindow : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right, Children = { fetch, close } };
         const string highlights =
-            "• 仅音频 (.m4a) 与仅封面下载（#202）：下载管理新增「仅音频 (.m4a)」与「仅封面图片」模式，并支持随包「保存封面」；纯音频采用纯 C# 封装 iTunes MP4 标签（标题/UP 主/专辑/年份/链接/分P序号/600px 封面图），支持内置离线收听。\n\n" +
-            "• CDN 边缘优先排序 & 直播默认原画与缓冲看门狗：标准 CDN 优先于托管边缘节点与对等 mcdn/pcdn 节点；直播默认请求 10000 原画并启用 5–6 秒前向缓冲与 10 秒超时自动切线/刷新。\n\n" +
-            "• 网络并发单飞与起播提速：WBI 密钥刷新与视频详情 15 秒短缓存支持真单飞（按登录态与深拷贝隔离），-412 限流改为短抖动快速退避，已知 cid 时并发预取播放地址。\n\n" +
-            "• 收藏 / 历史 / 稍后再看 / 我的页无感返回刷新：切回个人列表页即时恢复快照与滚动位置并在后台静默对比刷新，彻底消除闪白屏与转圈。\n\n" +
-            "• HSV 可视化调色盘 & 首次引导重做：设置页新增交互式 SV 色彩面板 + 色相条（支持读取系统强调色与自定义 HEX）；首次引导升级为 8 步分段进度条，新增 SponsorBlock 选择页与极简收尾页。\n\n" +
-            "• 播放器细节打磨：小窗字幕字号与底部留白适配、进度条 30fps 丝滑推进、宽屏/全屏底栏 1180pt 居中上限。";
+            "• 听视频按需补音轨 & 小窗自适应布局：从 ≤720P 单流切入「听视频」时自动按需补拉 DASH 独立音轨（无可用音轨时友好提示不中断播放）；重写听视频画布布局，在窄屏/小窗下自动切换紧凑模式，保证进度条与播放键完整可见可点击。\n\n" +
+            "• 默认长按倍速（1.5× / 2.0× / 3.0×）与视频长按快进（#206）：支持在设置页自定义长按快进倍速，键盘 → 与视频画面左键长按共用并实时生效（常规倍速已达所选档位时自动升档，最高 3×）。\n\n" +
+            "• 「我的」页默认展示自定义（#206）：可在设置页将「我的」下方内容区默认切换为我的收藏、观看记录或稍后再看，支持页内快捷切换与静默返回刷新。\n\n" +
+            "• 设置页升级八分类 + 实时搜索 & 侧边栏微动效：设置页拆分为 8 个清晰分类卡片（外观与显示 / 常规与行为 / 播放与画质 / 弹幕与跳过 / 网络与解码 / 快捷键 / 下载与缓存 / 关于与诊断）并内置实时关键词搜索；主窗口左侧导航栏新增强调色竖条指示器与平滑过渡动画。\n\n" +
+            "• 一键三连默认收藏夹匹配优化（#208）：三连时优先识别已在收藏夹及默认收藏夹，避免误加到非默认首夹。";
         var body = BuildAnnouncement(prompt, header, highlights, buttons);
         fetch.Click += async (_, _) =>
         {

@@ -3,9 +3,9 @@
 > **致谢与来源声明**：本项目是基于原作者 **[ABING1111（B 站：_ABing_）](https://github.com/ABING1111)** 开源项目 **[ABING1111/BiliDesk](https://github.com/ABING1111/BiliDesk)** 的非官方 macOS 移植版，沿用 **GNU GPL v3.0** 协议开源。核心业务层源自上游项目，界面采用 Avalonia，播放器采用 macOS 原生 Swift / AVKit 重写。
 > 每三天对齐一次上游仓库，同时修复一些我自己测试出来的bug和优化体验
 
-**v1.2.8 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
+**v1.2.9 正式版 · Apple Silicon · macOS 13+。** 安装包自带 .NET 10 运行时，采用本地 ad-hoc 签名（未做 Apple Developer ID 公证）。
 
-👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.8-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
+👉 **[前往 Releases 下载 BiliDesk-Mac-1.2.9-arm64.dmg](https://github.com/liluosama55/BiliDesk-Mac/releases/latest)**
 
 ## 原作者主页与展示视频
 
@@ -16,6 +16,23 @@
   - [纯净，是底色；通透，是这次的新装（BV1LNHx6HE46）](https://www.bilibili.com/video/BV1LNHx6HE46/)
   - [BiliDesk v1.0.0—纯净、小巧、开源的第三方B站（BV1GHhd6sEAj）](https://www.bilibili.com/video/BV1GHhd6sEAj/)
   - [BiliDesk · 简约至上的 B 站桌面客户端（BV1wzeh62Edu）](https://www.bilibili.com/video/BV1wzeh62Edu/)
+
+## v1.2.9 更新内容
+
+同步上游 `ABING1111/BiliDesk`（至 `v2.0.8` / `7844a153`）全部适用 macOS 的最新功能与界面升级：
+
+- **听视频按需补 DASH 音轨与小窗自适应布局**：
+  - 从 `≤ 720P` 单流 `durl` 切入「听视频」时按需补拉 DASH 独立音轨（复用 CDN 边缘优先与备用线路），无可用独立音轨时友好提示并保持原视频播放。
+  - 重写原生播放器 `listenOverlay` 布局，当窗口宽度 `≤ 560pt` 或高度 `≤ 360pt` 自动切换为紧凑纵向布局并按高度渐进隐藏次要元素，确保进度条与播放按钮在窄屏/小窗下完整可见可交互。
+- **默认长按倍速（1.5× / 2.0× / 3.0×）与视频长按快进（#206）**：
+  - 设置页新增「默认长按倍速」配置，键盘 `→` 长按与视频画面左键长按快进共用，且支持已打开播放器窗口切回焦点时即时生效；当前常规倍速已达到所选档位时自动升档（最高 `3×`）。
+- **「我的」页默认展示内容自定义（#206）**：
+  - 支持在设置页将「我的」下方内容区默认切换为「我的收藏（默认）」「观看记录」或「稍后再看」，支持页内快捷切换与静默返回刷新。
+- **设置页八分类独立卡片 + 实时搜索 & 侧边栏选中态微动效**：
+  - 设置页重构为 8 个清晰分类（外观与显示 / 常规与行为 / 播放与画质 / 弹幕与跳过 / 网络与解码 / 快捷键 / 下载与缓存 / 关于与诊断），内置实时关键词搜索过滤与窄窗自适应换行。
+  - 主窗口左侧导航栏新增强调色竖条指示器与 150ms 平滑过渡动效（完整遵守「减少动画」设置）。
+- **一键三连默认收藏夹匹配优化（#208）**：
+  - 三连收藏优先识别已在收藏夹及默认收藏夹，避免误加到非默认首夹。
 
 ## v1.2.8 更新内容
 
